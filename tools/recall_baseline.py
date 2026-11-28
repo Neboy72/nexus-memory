@@ -11,6 +11,12 @@ Warum der Fingerabdruck: derselbe Aufruf muss zweimal dasselbe liefern, sonst
 taugt die Messung nichts (ein Reranker mit Zufall, ein schwaemmender Index
 oder eine unstetige Sortierung faellt damit sofort auf).
 
+Gemessen am 28.11.2026 gegen 0.22.80: Laeufe 2, 3 und 4 sind identisch
+(gleicher Fingerabdruck), der ERSTE Lauf nach einer Pause weicht ab — er
+verschiebt Nutzungszaehler, und die gehen in den dynamischen Score ein. Fuer
+einen eingefrorenen Stand heisst das: einmal warmlaufen lassen und den zweiten
+Lauf behalten (oder zwei Laeufe vergleichen und den ersten verwerfen).
+
 Fragen-Datei (JSON): eine Liste oder ``{"questions": [...]}`` mit
 ``{"question": "...", "target": "<kennung>"}`` je Eintrag; ``target`` ist die
 Kennung, die als richtig gilt (darf fehlen).
@@ -49,17 +55,24 @@ class ServiceError(RuntimeError):
 class McpClient:
     """Minimaler MCP-Client ueber HTTP — nur so viel, wie eine Abfrage braucht."""
 
-    def __init__(self, base: str, path: str = "/mcp", timeout: float = TIMEOUT):
+    def __init__(self, base: str, path: str = "/mcp", timeout: float = TIMEOUT,
+                 key: str = ""):
         self.url = base.rstrip("/") + path
         self.timeout = timeout
         self.session = ""
         self._id = 0
+        # Der Agentenschluessel gehoert in JEDEN Aufruf: /mcp antwortet sonst
+        # 401, auch auf initialize. Der Installationsschluessel oeffnet nur
+        # /enroll und taugt hier nicht (Befund 28.11.2026).
+        self.key = key
 
     def _post(self, payload: dict, expect_session: bool = False) -> dict:
         self._id += 1
         payload = {"jsonrpc": "2.0", "id": self._id, **payload}
         headers = {"Content-Type": "application/json",
                    "Accept": "application/json, text/event-stream"}
+        if self.key:
+            headers["x-nexus-service-key"] = self.key
         if self.session:
             headers["Mcp-Session-Id"] = self.session
         request = urllib.request.Request(
@@ -88,6 +101,15 @@ class McpClient:
         if "result" not in answer:
             raise ServiceError("initialize ohne result: %s" % json.dumps(answer)[:200])
         self._post({"method": "notifications/initialized", "params": {}})
+
+    def list_tools(self) -> list:
+        """Die Werkzeugnamen des Dienstes — vor dem ersten Aufruf geprueft."""
+        answer = self._post({"method": "tools/list", "params": {}})
+        if "error" in answer:
+            raise ServiceError("tools/list: %s" % json.dumps(answer["error"])[:200])
+        result = answer.get("result") or {}
+        return [t.get("name") for t in (result.get("tools") or [])
+                if isinstance(t, dict) and t.get("name")]
 
     def call_tool(self, name: str, arguments: dict):
         answer = self._post({"method": "tools/call",
@@ -130,6 +152,13 @@ def _hits_from(result) -> list:
                     data = json.loads(part["text"])
                 except ValueError:
                     continue
+                # Eine Ablehnung ist kein "keine Treffer": der Dienst sagt
+                # hier, dass die Rolle nicht abrufen darf (28.11.2026: die
+                # Rolle `work` des ds-bot-Schluessels bekommt genau das).
+                if isinstance(data, dict) and (data.get("error")
+                                               or data.get("status") in ("denied", "rejected")):
+                    raise ServiceError("Dienst lehnt die Abfrage ab: %s"
+                                       % (data.get("error") or data.get("status")))
                 return _hits_from(data)
     if isinstance(result, list):
         return result
@@ -179,7 +208,7 @@ def config_snapshot(base: str, limit: int, questions: str) -> dict:
     # Tastaufruf, lesend, veraendert nichts.
     try:
         payload = json.dumps({"text": "baseline probe", "is_query": True}).encode()
-        key = _service_key()
+        key = _agent_key() or _install_key()
         headers = {"Content-Type": "application/json"}
         if key:
             headers["x-nexus-service-key"] = key
@@ -194,7 +223,30 @@ def config_snapshot(base: str, limit: int, questions: str) -> dict:
     return snapshot
 
 
-def _service_key() -> str:
+def _agent_key(harness: str = "") -> str:
+    """Der AGENTENSCHLUESSEL — nur er oeffnet ``/mcp``.
+
+    Reihenfolge: ``NEXUS_AGENT_KEY`` (Umgebungsvariable), dann
+    ``<datenverzeichnis>/agent_keys/<harness>.key`` mit dem Harness aus
+    ``NEXUS_AGENT_HARNESS`` (Vorgabe ``ds-bot``). Der Installationsschluessel
+    (``service_auth.key``) oeffnet ausschliesslich ``/enroll`` und wird hier
+    bewusst NICHT gelesen: damit kam nur ein 401 mitten im Lauf heraus.
+    """
+    env = os.environ.get("NEXUS_AGENT_KEY", "").strip()
+    if env:
+        return env
+    name = (harness or os.environ.get("NEXUS_AGENT_HARNESS") or "ds-bot").strip()
+    data_dir = Path(os.environ.get("NEXUS_DATA_DIR")
+                    or os.path.expanduser("~/.nexus-memory"))
+    try:
+        return (data_dir / "agent_keys" / ("%s.key" % name)).read_text(
+            encoding="utf-8").strip()
+    except OSError:
+        return ""
+
+
+def _install_key() -> str:
+    """Installationsschluessel — nur der Tastaufruf auf /embed nutzt ihn."""
     for candidate in (os.environ.get("NEXUS_SERVICE_AUTH_KEY", ""),
                       os.path.expanduser("~/.nexus-memory/service_auth.key")):
         if not candidate:
@@ -210,33 +262,148 @@ def _service_key() -> str:
 
 
 def fingerprint(results: list) -> str:
-    """Fingerabdruck des Messwerts: gleiche Treffer, gleiche Reihenfolge."""
-    shape = [[h.get("id"), h.get("rank"), h.get("score")] for h in results]
+    """Fingerabdruck des Messwerts: gleiche Treffer, gleiche Reihenfolge.
+
+    Bewusst OHNE ``dynamic_score`` und ohne Laufzeit: die Messung ist die
+    Basis-Reihenfolge (siehe :func:`collect`).
+    """
+    # Der Fingerabdruck ist die RANGFOLGE (Kennung + Platz). Die Scores stehen
+    # als Messwerte in der Datei, zaehlen hier aber nicht: der Dienst liefert
+    # fuer denselben Punkt auf der dritten Stelle leicht andere Werte
+    # (28.11.2026: 0.7090 vs 0.7100 bei identischer Reihenfolge). Ein
+    # Float-Zittern ist keine Aenderung des Suchstands — eine verschobene
+    # Rangfolge schon, und die faellt hier auf.
+    shape = [[h.get("id"), h.get("rank")] for h in results]
     return hashlib.sha256(json.dumps(shape, sort_keys=True).encode()).hexdigest()[:16]
 
 
-def collect(client, questions: list, limit: int) -> list:
+def _base_score(hit: dict) -> float:
+    """Der reine Aehnlichkeitswert (Kosinus) — ohne Nutzung, Verfall, Normierung.
+
+    ``score`` im Treffer ist NICHT der Kosinus, sondern auf das Maximum der
+    Treffermenge normiert (``mcp_server.py``: ``round(score / max_raw, 3)``):
+    aendert sich die Menge, aendert sich jeder Wert — das war die Streuung.
+    Der Kosinus steht in ``relevance`` (``recall_policy.relevance``); er haengt
+    nur von Frage-Vektor und Punkt-Vektor ab, und beide sind stabil.
+    """
+    for feld in ("relevance", "score"):
+        wert = hit.get(feld)
+        if isinstance(wert, (int, float)):
+            return float(wert)
+    return 0.0
+
+
+def _dynamic_score(hit: dict):
+    wert = hit.get("dynamic_score")
+    return float(wert) if isinstance(wert, (int, float)) else None
+
+
+def _order_shift(base_order: list, dynamic_order: list) -> int:
+    """Wie viele Plaetze in der Top-Liste der dynamische Score verschiebt."""
+    return sum(1 for a, b in zip(base_order, dynamic_order) if a != b)
+
+
+def embed_query(base: str, key: str, text: str) -> list:
+    """Frage-Vektor vom Dienst — deterministisch (28.11.2026 zweimal geprueft)."""
+    payload = json.dumps({"text": text, "is_query": True}).encode("utf-8")
+    request = urllib.request.Request(
+        base.rstrip("/") + "/embed", data=payload, method="POST",
+        headers={"Content-Type": "application/json",
+                 "x-nexus-service-key": key})
+    with urllib.request.urlopen(request, timeout=60) as response:
+        return json.loads(response.read().decode("utf-8"))["embedding"]
+
+
+def collect_vector(base: str, qdrant: str, collection: str, key: str,
+                   questions: list, limit: int) -> list:
+    """Die Suche selbst messen: Kosinus, exakt, ohne Dynamik und ohne Schreiben.
+
+    Der Dienstpfad ist fuer eine Wiederholungsmessung nicht geeignet: jeder
+    Abruf schreibt ``use_count++``/``last_accessed`` an den Treffern
+    (``mcp_server.py`` F1 Access-Tracking), und der dynamische Anteil schneidet
+    die Kandidaten. Die Messung veraendert damit ihre eigene Grundlage. Hier
+    wird der Frage-Vektor einmal geholt (deterministisch) und die Sammlung
+    direkt und exakt abgefragt — gleiche Daten, gleicher Vektor, gleiches
+    Ergebnis.
+    """
+    # Benannte Vektoren (die Sammlung traegt genau einen): Qdrant verlangt
+    # seinen Namen in der Abfrage, sonst HTTP 400.
+    info = json.loads(urllib.request.urlopen(
+        "%s/collections/%s" % (qdrant.rstrip("/"), collection), timeout=30).read())
+    vectors = ((info.get("result") or {}).get("config") or {}).get("params", {}).get("vectors") or {}
+    named = [name for name, cfg in vectors.items()
+             if isinstance(cfg, dict) and "size" in cfg]
+    using = named[0] if len(named) == 1 else None
+
     rows = []
     for entry in questions:
         started = time.monotonic()
-        result = client.call_tool("nexus_recall", {"query": entry["question"],
-                                                   "limit": limit})
+        vector = embed_query(base, key, entry["question"])
+        body = {"query": vector, "limit": limit, "with_payload": False,
+                "params": {"exact": True}}
+        if using:
+            body["using"] = using
+        request = urllib.request.Request(
+            "%s/collections/%s/points/query" % (qdrant.rstrip("/"), collection),
+            data=json.dumps(body).encode("utf-8"), method="POST",
+            headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(request, timeout=120) as response:
+            roh = json.loads(response.read().decode("utf-8"))["result"]["points"]
         dauer = time.monotonic() - started
         hits = []
-        for rank, hit in enumerate(_hits_from(result)[:limit], start=1):
-            if not isinstance(hit, dict):
-                continue
+        for rank, hit in enumerate(roh[:limit], start=1):
+            pid = str(hit.get("id") or "")
+            hits.append({"rank": rank, "id": pid, "base_score": float(hit.get("score") or 0.0),
+                         "dynamic_score": None, "dynamic_rank": rank,
+                         "category": (hit.get("payload") or {}).get("category"),
+                         "target_hit": bool(entry["target"]) and pid == entry["target"]})
+        rows.append({"question": entry["question"], "target": entry["target"],
+                     "hits": hits, "duration_s": round(dauer, 3),
+                     "rank_shift_dynamic": 0})
+    return rows
+
+
+def collect(client, questions: list, limit: int, tool: str = "recall") -> list:
+    """Je Frage die Top-Treffer, sortiert nach BASIS-Score.
+
+    Der Dienst sortiert nach ``dynamic_score`` (Nutzung + Verfall, mcp_server
+    :2401) — damit sind zwei Laeufe Minuten auseinander nicht vergleichbar.
+    Fuer die Messung zaehlt der Basis-Score; beide Werte werden mitgeschrieben,
+    und die Zahl der Plaetze, die der dynamische Anteil verschiebt, steht dabei.
+    """
+    rows = []
+    # Der Dienst schneidet nach DYNAMISCHEM Score ab. Holt man nur `limit`
+    # Treffer, haengt die Basis-Reihenfolge davon ab, welche Punkte zufaellig
+    # in diese Auswahl geraten sind (28.11.2026: genau daran scheiterte die
+    # Wiederholbarkeit). Deshalb mehr holen und daraus die Basis-Top-`limit`.
+    abruf = max(limit, limit * 5)
+    for entry in questions:
+        started = time.monotonic()
+        result = client.call_tool(tool, {"query": entry["question"],
+                                         "limit": abruf})
+        dauer = time.monotonic() - started
+        roh = [h for h in _hits_from(result) if isinstance(h, dict)]
+        dynamisch = [str(h.get("id") or "") for h in roh[:limit]]
+        basis = sorted(roh, key=lambda h: (-_base_score(h), str(h.get("id") or "")))[:limit]
+        basis_ids = [str(h.get("id") or "") for h in basis]
+        hits = []
+        for rank, hit in enumerate(basis, start=1):
             payload = hit.get("payload") if isinstance(hit.get("payload"), dict) else {}
             hits.append({
                 "rank": rank,
                 "id": str(hit.get("id") or payload.get("id") or ""),
-                "score": hit.get("score"),
-                "category": payload.get("category"),
+                "base_score": _base_score(hit),
+                "score_normalized": hit.get("score"),
+                "dynamic_score": _dynamic_score(hit),
+                "dynamic_rank": (dynamisch.index(str(hit.get("id") or "")) + 1
+                                 if str(hit.get("id") or "") in dynamisch else None),
+                "category": hit.get("category") or payload.get("category"),
                 "target_hit": bool(entry["target"]) and
                                str(hit.get("id") or payload.get("id") or "") == entry["target"],
             })
         rows.append({"question": entry["question"], "target": entry["target"],
-                     "hits": hits, "duration_s": round(dauer, 3)})
+                     "hits": hits, "duration_s": round(dauer, 3),
+                     "rank_shift_dynamic": _order_shift(basis_ids, dynamisch)})
     return rows
 
 
@@ -249,6 +416,17 @@ def main(argv=None) -> int:
     ap.add_argument("--service", default=DEFAULT_SERVICE, help="Dienst-URL")
     ap.add_argument("--path", default="/mcp", help="MCP-Pfad am Dienst")
     ap.add_argument("--limit", type=int, default=DEFAULT_LIMIT)
+    ap.add_argument("--modus", choices=("dienst", "vektor"), default="dienst",
+                    help="dienst: Abruf ueber den Dienst (verändert Zustaende, "
+                         "zeitabhaengig); vektor: Frage einbetten und die Sammlung "
+                         "exakt abfragen (deterministisch, ohne Dynamik)")
+    ap.add_argument("--qdrant", default=os.environ.get("NEXUS_QDRANT_URL",
+                                                       "http://127.0.0.1:6333"))
+    ap.add_argument("--collection", default=os.environ.get("NEXUS_COLLECTION",
+                                                           "nexus_hf_test"))
+    ap.add_argument("--tool", default="recall",
+                    help="MCP-Werkzeug fuer den Abruf (Vorgabe recall); wird beim "
+                         "Start gegen tools/list geprueft")
     ap.add_argument("--gegen", default="", help="frueheren Stand vergleichen")
     args = ap.parse_args(argv)
 
@@ -267,12 +445,53 @@ def main(argv=None) -> int:
               % args.questions, file=sys.stderr)
         return 2
 
+    key = _agent_key()
+    if not key:
+        name = os.environ.get("NEXUS_AGENT_HARNESS") or "ds-bot"
+        print("FEHLER: kein Agentenschluessel gefunden — /mcp antwortet ohne ihn "
+              "mit 401. Gesucht: NEXUS_AGENT_KEY oder "
+              "~/.nexus-memory/agent_keys/%s.key. Der Installationsschluessel "
+              "(service_auth.key) hilft hier nicht, er oeffnet nur /enroll."
+              % name, file=sys.stderr)
+        return 2
     out = Path(args.out or "recall-baseline-%s.json"
                % time.strftime("%Y%m%d-%H%M%S"))
-    client = McpClient(args.service, args.path)
+    client = McpClient(args.service, args.path, key=key)
+    if args.modus == "vektor":
+        try:
+            rows = collect_vector(args.service, args.qdrant, args.collection,
+                                  key, questions, max(1, args.limit))
+        except Exception as exc:
+            print("FEHLER: Vektorbahn nicht messbar: %s" % exc, file=sys.stderr)
+            return 1
+        out = Path(args.out or "recall-baseline-%s.json" % time.strftime("%Y%m%d-%H%M%S"))
+        dokument = {
+            "config": {**config_snapshot(args.service, args.limit, args.questions),
+                       "modus": "vektor", "qdrant": args.qdrant,
+                       "collection": args.collection},
+            "results": rows,
+            "fingerprint": fingerprint([h for row in rows for h in row["hits"]]),
+        }
+        out.write_text(json.dumps(dokument, ensure_ascii=False, indent=2,
+                                  sort_keys=True), encoding="utf-8")
+        print("%d Frage(n) gemessen (Vektorbahn, exakt), Stand: %s"
+              % (len(rows), out))
+        print("Fingerabdruck: %s" % dokument["fingerprint"])
+        return 0
+
     try:
         client.initialize()
-        rows = collect(client, questions, max(1, args.limit))
+        # Der Werkzeugname wird GEPRUEFT, nicht angenommen: am 28.11.2026 lief
+        # ein Lauf mit `nexus_recall` gegen `Unknown tool` und schrieb eine
+        # leere Messung, ohne dass jemand es merkte.
+        vorhanden = client.list_tools()
+        if args.tool not in vorhanden:
+            print("FEHLER: der Dienst kennt kein Werkzeug %r. Vorhanden: %s"
+                  % (args.tool, ", ".join(sorted(vorhanden)) or "(keine)"),
+                  file=sys.stderr)
+            print("Mit --tool <name> den richtigen Namen setzen.", file=sys.stderr)
+            return 2
+        rows = collect(client, questions, max(1, args.limit), args.tool)
     except ServiceError as exc:
         print("FEHLER: %s" % exc, file=sys.stderr)
         return 1
@@ -282,7 +501,11 @@ def main(argv=None) -> int:
                 "fingerprint": fingerprint([h for row in rows for h in row["hits"]])}
     out.write_text(json.dumps(dokument, ensure_ascii=False, indent=2, sort_keys=True),
                    encoding="utf-8")
+    verschoben = sum(row["rank_shift_dynamic"] for row in rows)
+    plaetze = sum(len(row["hits"]) for row in rows)
     print("%d Frage(n) gemessen, Stand geschrieben: %s" % (len(rows), out))
+    print("Rangfolge: Basis-Score (stabil). Der dynamische Score verschiebt "
+          "%d von %d Plaetzen." % (verschoben, plaetze))
     print("Fingerabdruck: %s" % dokument["fingerprint"])
 
     if args.gegen:
@@ -293,6 +516,18 @@ def main(argv=None) -> int:
         print("UNTERSCHIED zu %s: %s vs %s"
               % (args.gegen, alt.get("fingerprint"), dokument["fingerprint"]),
               file=sys.stderr)
+        # Wieviel ist gleich geblieben? Ein reines "anders" sagt nichts
+        # darueber, ob der Abruf streut oder eine andere Rangfolge hat.
+        alt_rows = {row["question"]: row["hits"] for row in alt.get("results") or []}
+        for row in rows:
+            vorher = alt_rows.get(row["question"], [])
+            jetzt = {h["id"] for h in row["hits"]}
+            frueher = {h["id"] for h in vorher}
+            gemeinsam = len(jetzt & frueher)
+            print("  %-52s %2d/%-2d gleiche Kennungen%s"
+                  % (row["question"][:52], gemeinsam, max(len(jetzt), 1),
+                     "" if jetzt == frueher else "  (Menge verschieden)"),
+                  file=sys.stderr)
         return 1
     return 0
 
