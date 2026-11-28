@@ -1,4 +1,20 @@
+## [0.22.82] - 2026-11-28
+
+**The memory block shows fifteen short lines instead of three long ones — and the distiller no longer turns a structured answer into a truncated scrap.**
+
+The block that reaches an agent each turn carried three entries as full text (about 400 characters each). A measurement with 46 questions and a known target entry showed that the number of candidates matters more than their length: fifteen short lines answered 29 of 46 questions correctly, three full texts 23 of 46. A generated title was also tested and rejected — it answered 25 of 33 when the target was among the candidates, against 29 of 33 for the free extractive line, and would have cost about 20 million output tokens across the collection.
+
+- The prefetch block now renders up to 15 entries as one line each (`NEXUS_PREFETCH_COUNT`, default 15, clamped 1-30) using the existing extractive short title, at most 80 characters including the category marker.
+- The character budget is a hard limit and raised to 1400 (`NEXUS_PREFETCH_CHARS`, was 800): fifteen lines need 1215 characters plus the header. An entry that no longer fits is left out, never cut in the middle of a word.
+- Knowledge-graph entries follow the same form: `[graph:relation]` plus a short title, 80 characters, dropped when the budget is spent. They used to arrive as 240-character full texts, cut mid-word, and their length was counted without the line break.
+- The `score=` prefix disappeared from the block: it was a rank number, not an origin, and cost 15 characters per entry.
+- The distiller's parser now takes the text out of an object instead of stringifying it (`str(x)[:300]` turned `{"fact": …}` into `"{'fact': …}"`, truncated, without an error), and a sentence that is too long is dropped whole rather than cut.
+- A point that cannot be parsed is retried at most three times, then marked as a dead letter and reported, instead of being retried forever without a counter.
+
+Measured: 46 of 46 questions reproducible on the frozen test collection, and on the old commit 10 of the 12 new tests fail.
+
 ## [0.22.81] - 2026-11-28
+
 
 **The prefetch deadline now covers the whole chain — embedding, search and rerank.**
 
