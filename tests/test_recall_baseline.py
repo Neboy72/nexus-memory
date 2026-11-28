@@ -65,11 +65,20 @@ class _Handler(BaseHTTPRequestHandler):
                               extra_headers={"Mcp-Session-Id": "sitzung-1"})
         if methode == "notifications/initialized":
             return self._json({}, status=202)
+        if methode == "tools/list":
+            return self._json({"jsonrpc": "2.0", "id": anfrage.get("id"),
+                               "result": {"tools": [{"name": "recall"}]}})
         if methode == "tools/call":
             return self._json({"jsonrpc": "2.0", "id": anfrage.get("id"),
                                "result": {"content": [{"type": "text",
                                           "text": json.dumps({"hits": HITS})}]}})
         self._json({"error": "unbekannt"}, status=400)
+
+
+@pytest.fixture(autouse=True)
+def _schluessel(monkeypatch):
+    """Jeder Aufruf braucht den Agentenschluessel — in den Tests ein Platzhalter."""
+    monkeypatch.setenv("NEXUS_AGENT_KEY", "test-agent-key")
 
 
 @pytest.fixture()
@@ -133,3 +142,84 @@ def test_compare_against_an_earlier_run(dienst, tmp_path):
 def test_without_questions_it_stops_with_a_hint(capsys):
     assert baseline.main(["--out", "/tmp/x.json"]) == 2
     assert "Kein --questions" in capsys.readouterr().err
+
+
+def test_without_a_key_it_stops_before_the_first_call(tmp_path, capsys, monkeypatch):
+    """Kein Schluessel: klare Meldung, kein 401 mitten im Lauf."""
+    monkeypatch.delenv("NEXUS_AGENT_KEY", raising=False)
+    monkeypatch.setenv("NEXUS_AGENT_HARNESS", "gibt-es-nicht")
+    monkeypatch.setenv("NEXUS_DATA_DIR", str(tmp_path))
+    out = tmp_path / "stand.json"
+    assert baseline.main(["--questions", str(_fragen(tmp_path)), "--out", str(out),
+                          "--service", "http://127.0.0.1:9"]) == 2
+    err = capsys.readouterr().err
+    assert "kein Agentenschluessel" in err and "401" in err, err
+    assert "agent_keys/gibt-es-nicht.key" in err, err
+    assert not out.exists(), "es wurde trotzdem gemessen"
+
+
+def test_a_denied_recall_is_an_error_not_zero_hits(tmp_path, capsys, monkeypatch):
+    """Der Dienst darf "nicht erlaubt" sagen — das ist kein leeres Ergebnis."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def _json(self, payload, status=200, extra=None):
+            body = json.dumps(payload).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            for k, v in (extra or {}).items():
+                self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            self._json({"status": "ok"})
+
+        def do_POST(self):
+            n = int(self.headers.get("Content-Length") or 0)
+            req = json.loads(self.rfile.read(n) or b"{}")
+            if self.path == "/embed":
+                return self._json({"model": "m", "dim": 2})
+            if req.get("method") == "initialize":
+                return self._json({"jsonrpc": "2.0", "id": req.get("id"),
+                                   "result": {"protocolVersion": "2024-11-05"}},
+                                  extra={"Mcp-Session-Id": "s"})
+            if req.get("method") == "tools/list":
+                return self._json({"jsonrpc": "2.0", "id": req.get("id"),
+                                   "result": {"tools": [{"name": "recall"}]}})
+            if req.get("method") == "tools/call":
+                text = json.dumps({"status": "denied", "error": "not permitted: nexus_recall",
+                                   "role": "work"})
+                return self._json({"jsonrpc": "2.0", "id": req.get("id"),
+                                   "result": {"content": [{"type": "text", "text": text}],
+                                              "isError": False}})
+            self._json({}, status=202)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        out = tmp_path / "stand.json"
+        rc = baseline.main(["--questions", str(_fragen(tmp_path)), "--out", str(out),
+                            "--service", "http://127.0.0.1:%d" % server.server_address[1]])
+        assert rc == 1, "eine Ablehnung darf nicht als Erfolg durchgehen"
+        err = capsys.readouterr().err
+        assert "not permitted: nexus_recall" in err and "work" not in err.split("Dienst lehnt")[0]
+        assert not out.exists()
+    finally:
+        server.shutdown()
+
+
+def test_an_unknown_tool_stops_with_the_list(dienst, tmp_path, capsys):
+    """Der Werkzeugname wird geprueft, nicht angenommen."""
+    out = tmp_path / "stand.json"
+    rc = baseline.main(["--questions", str(_fragen(tmp_path)), "--out", str(out),
+                        "--service", dienst, "--tool", "nexus_recall"])
+    assert rc == 2
+    err = capsys.readouterr().err
+    assert "kein Werkzeug 'nexus_recall'" in err and "recall" in err, err
+    assert not out.exists(), "trotz unbekanntem Werkzeug wurde geschrieben"
