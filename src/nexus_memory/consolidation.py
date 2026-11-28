@@ -343,6 +343,75 @@ def _conflict_allowed(new_level: str, old_level: str) -> bool:
     return old_level in _ACCESS_CONFLICT_SCOPE.get(new_level, frozenset({"private"}))
 
 
+_FACT_TEXT_FIELDS = ("fact", "text", "content")
+_FACT_MAX_CHARS = 300
+# Wie oft ein Punkt mit unparsebarer Antwort gedreht werden darf, bevor er
+# als Dead-Letter markiert wird (28.11.2026).
+_MAX_CONSOLIDATION_ATTEMPTS = 3
+
+
+def _fact_text(item: Any) -> Optional[str]:
+    """Ein Element der ``facts``-Liste als Text — oder ``None``: verwerfen.
+
+    Bis 28.11.2026 lief jedes Element durch ``str()``: antwortete das Modell
+    ``{"fact": "...", "title": "..."}``, wurde die Python-Repraesentation
+    dieses Dicts gespeichert und auf 300 Zeichen geschnitten — 367 Punkte
+    tragen so einen Fetzen, ohne einen einzigen Fehler. Ein Objekt liefert
+    jetzt sein Textfeld; alles, was kein String ist, fliegt raus. Ein zu
+    langer Satz wird GANZ verworfen, nicht abgeschnitten: ein halber Satz ist
+    keine Erinnerung.
+    """
+    if isinstance(item, str):
+        text = item
+    elif isinstance(item, dict):
+        text = ""
+        for field in _FACT_TEXT_FIELDS:
+            value = item.get(field)
+            if isinstance(value, str) and value.strip():
+                text = value
+                break
+        if not text:
+            return None
+    else:
+        return None
+    text = " ".join(text.split())
+    if len(text) < 4 or len(text) > _FACT_MAX_CHARS:
+        return None
+    return text
+
+
+def _balanced_array_end(text: str, start: int) -> Optional[int]:
+    """Index der ``]``, die zu einer bei ``start-1`` geoeffneten Liste passt.
+
+    ``None``, wenn die Liste nie geschlossen wird. String-Inhalte und
+    Escapes werden mitgezaehlt, damit ein ``]`` im Satz die Grenze nicht
+    verschiebt.
+    """
+    depth = 1
+    in_string = False
+    escaped = False
+    for index in range(start, len(text)):
+        char = text[index]
+        if escaped:
+            escaped = False
+            continue
+        if in_string:
+            if char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+            continue
+        if char == '"':
+            in_string = True
+        elif char == "[":
+            depth += 1
+        elif char == "]":
+            depth -= 1
+            if depth == 0:
+                return index
+    return None
+
+
 def _parse_facts(raw: str) -> Optional[List[str]]:
     """Parse a distiller response into a fact list.
 
@@ -357,16 +426,23 @@ def _parse_facts(raw: str) -> Optional[List[str]]:
     try:
         d = json.loads(txt)
         if isinstance(d, dict) and isinstance(d.get("facts"), list):
-            return [str(x).strip()[:300] for x in d["facts"]
-                    if len(str(x).strip()) >= 4]
+            return [fact for fact in
+                    (_fact_text(x) for x in d["facts"]) if fact]
     except Exception:
         pass
     import re
-    m = re.search(r'"facts"\s*:\s*\[(.*)', txt, re.DOTALL)
+    m = re.search(r'"facts"\s*:\s*\[', txt)
     if m:
-        items = re.findall(r'"((?:[^"\\]|\\.)+)"', m.group(1))
-        return [it.replace('\\"', '"').strip()[:300] for it in items
-                if len(it.strip()) >= 4]
+        # Auf das ERSTE balancierte Array begrenzen: sonst zog der Notausgang
+        # bis ans Textende und sammelte jede weitere Zeichenkette mit ein.
+        # Ist die Liste gar nicht geschlossen (abgeschnittenes Modell), bleibt
+        # es beim alten, grosszuegigen Schnitt — der Retry-Zaehler sorgt dafuer,
+        # dass daraus kein Dauerzustand wird.
+        end = _balanced_array_end(txt, m.end())
+        body = txt[m.end():end] if end is not None else txt[m.end():]
+        items = re.findall(r'"((?:[^"\\]|\\.)+)"', body)
+        return [fact for fact in
+                (_fact_text(it.replace('\\"', '"')) for it in items) if fact]
     return None
 
 
@@ -503,12 +579,21 @@ class Consolidator:
                 if facts is None:
                     # Unparseable LLM response — NOT a valid "no facts"
                     # result. Do not mark the source consolidated: its
-                    # content would be lost forever. Leave it unmarked so
-                    # the next tick retries (fail-safe loop).
+                    # content would be lost forever. Retried on the next tick,
+                    # but only up to _MAX_CONSOLIDATION_ATTEMPTS: without the
+                    # counter (before 28.11.2026) a model that only ever
+                    # answered prose kept the point circulating forever — a
+                    # silent permanent jam, paid every tick.
                     failed += 1
+                    attempts = int(payload.get("consolidation_attempts") or 0) + 1
+                    dead = attempts >= _MAX_CONSOLIDATION_ATTEMPTS
                     log.warning(
                         "consolidation: point %s got unparseable LLM response "
-                        "(left unmarked for retry)", p.id)
+                        "(attempt %d/%d%s)", p.id, attempts,
+                        _MAX_CONSOLIDATION_ATTEMPTS,
+                        "; dead letter, no further retries" if dead else "")
+                    if not dry_run:
+                        self._mark_failed_attempt(p.id, attempts, dead)
                     continue
                 src_access = _normalize_access_level(payload)
                 batch_new_facts: List[str] = []
@@ -581,6 +666,28 @@ class Consolidator:
         return report
 
     # ── raw batch selection: not-yet-consolidated canonical sessions ──
+    def _mark_failed_attempt(self, point_id, attempts: int, dead: bool) -> None:
+        """Den fehlgeschlagenen Versuch am Punkt festhalten.
+
+        ``consolidation_attempts`` zaehlt die unparsebaren Antworten,
+        ``consolidation_dead_letter`` nimmt den Punkt aus der Auswahl. Ein
+        Fehler beim Markieren ist nicht fatal: der Punkt wird dann erneut
+        versucht, was vor dem Zaehler der Dauerzustand war.
+        """
+        payload = {
+            "consolidation_attempts": attempts,
+            "consolidation_last_attempt_at": time.strftime(
+                "%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        }
+        if dead:
+            payload["consolidation_dead_letter"] = "unparseable_llm_response"
+        try:
+            self._store.client.set_payload(
+                self._collection, payload=payload, points=[point_id])
+        except Exception as exc:
+            log.warning("consolidation: marking attempt for %s failed: %s",
+                        point_id, exc)
+
     def _next_raw_batch(self, limit: int) -> list:
         from qdrant_client.models import (Filter, FieldCondition, MatchValue,
                                           IsEmptyCondition, PayloadField)
@@ -592,6 +699,10 @@ class Consolidator:
                     FieldCondition(key="category", match=MatchValue(value="session")),
                     FieldCondition(key="lifecycle_status", match=MatchValue(value="canonical")),
                     IsEmptyCondition(is_empty=PayloadField(key="consolidated_by")),
+                    # Dead-Letter (28.11.2026): nach drei unparsebaren
+                    # Antworten bleibt der Punkt liegen, statt jede Runde
+                    # erneut ein Modell zu bezahlen.
+                    IsEmptyCondition(is_empty=PayloadField(key="consolidation_dead_letter")),
                 ]),
                 limit=min(limit - len(points), 64) or 1, offset=offset,
                 with_payload=True, with_vectors=False,

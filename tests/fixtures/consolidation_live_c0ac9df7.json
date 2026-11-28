@@ -1,0 +1,36 @@
+{
+  "_redaction": {
+    "original_length": 1123,
+    "raw_copy": "~/.nexus-memory/fixtures/consolidation_live_c0ac9df7.raw.json",
+    "reason": "the live turn carries private names; raw copy kept outside the repo"
+  },
+  "id": "c0ac9df7-acc1-4dc3-80fd-3cea46de6e5d",
+  "payload": {
+    "access_level": "private",
+    "agent": "hx7m2p",
+    "category": "session",
+    "consolidated_at": "2026-11-16T18:24:54Z",
+    "consolidated_by": "consolidation-v1",
+    "consolidated_facts": 0,
+    "content": "User: [session turn, redacted for the public repo — length 2454, category session]\nneutral filler sentence about a delivery on monday. neutral filler sentence about a delivery on monday. neutral filler sentence about a delivery on monday. neutral filler sentence about a delivery on monday. neutral filler sentence about a delivery on monday. neutral filler sentence about a delivery on monday. neutral filler sentence about a delivery on monday. neutral filler sentence about a delivery on monday. neutral filler sentence about a delivery on monday. neutral filler sentence about a delivery on monday. neutral filler sentence about a delivery on monday. neutral filler sentence about a delivery on monday. neutral filler sentence about a delivery on monday. neutral filler sentence about a delivery on monday. neutral filler sentence about a delivery on monday. neutral filler sentence about a delivery on monday. neutral filler sentence about a delivery on monday. neutral filler sentence about a delivery on monday. neutral filler sentence about a delivery on monday. neutral filler sentence about a delivery on monday. ",
+    "created_at": "2026-11-16T18:07:04Z",
+    "id": "c0ac9df7-acc1-4dc3-80fd-3cea46de6e5d",
+    "instance": "a9bd653dda02246b",
+    "lifecycle_status": "canonical",
+    "memory_injection_flag": false,
+    "provenance": {
+      "confidence": 0.5,
+      "created_by": "nexus-memory-provider",
+      "source": "hermes-plugin",
+      "source_type": "hermes-plugin",
+      "timestamp": "2026-11-16T18:07:04Z"
+    },
+    "salience": 0.1,
+    "scope": "hermes",
+    "source": "hermes-plugin",
+    "source_url": "",
+    "state_value": true,
+    "text": "User: [session turn, redacted for the public repo — length 2454, category session]\nneutral filler sentence about a delivery on monday. neutral filler sentence about a delivery on monday. neutral filler sentence about a delivery on monday. neutral filler sentence about a delivery on monday. neutral filler sentence about a delivery on monday. neutral filler sentence about a delivery on monday. neutral filler sentence about a delivery on monday. neutral filler sentence about a delivery on monday. neutral filler sentence about a delivery on monday. neutral filler sentence about a delivery on monday. neutral filler sentence about a delivery on monday. neutral filler sentence about a delivery on monday. neutral filler sentence about a delivery on monday. neutral filler sentence about a delivery on monday. neutral filler sentence about a delivery on monday. neutral filler sentence about a delivery on monday. neutral filler sentence about a delivery on monday. neutral filler sentence about a delivery on monday. neutral filler sentence about a delivery on monday. neutral filler sentence about a delivery on monday. ",
+    "use_count": 0
+  }
+}

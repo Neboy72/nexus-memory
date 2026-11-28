@@ -1767,6 +1767,52 @@ def _point_text(payload: Optional[Dict[str, Any]]) -> str:
     """
     pl = payload or {}
     return str(pl.get("content") or pl.get("text") or "")
+# ── Kurztext fuer Titel (28.11.2026) ────────────────────────────────────────
+# Kostenlos, deterministisch, ohne Modell: der erste brauchbare Satz eines
+# Punktes, hoechstens 80 Zeichen, an einer Wortgrenze geschnitten. Dieselbe
+# Grenze gilt spaeter fuer den KI-Titel, sonst vergleicht man Aepfel mit
+# Birnen.
+_TITLE_LIMIT = 80
+
+
+def _title_source(text: str) -> str:
+    """Text ohne Frontmatter, Code-Fences, URLs, Markdown-Zeichen und
+    ``[14 Oct][fact]``-Praefixe."""
+    import re
+
+    value = text or ""
+    value = re.sub(r"```.*?```", " ", value, flags=re.S)
+    value = re.sub(r"\A---\s*\n.*?\n---\s*\n", "", value, flags=re.S)
+    value = re.sub(r"https?://\S+", " ", value)
+    zeilen = []
+    for line in value.splitlines():
+        # Zwei Durchgaenge: "- ## [14 Oct][fact] …" hat drei Praefixe
+        # uebereinander, und ein einzelner Durchgang laesst das dritte stehen.
+        for _ in range(2):
+            line = re.sub(r"^\s*#{1,6}\s*", "", line)
+            line = re.sub(r"^\s*[-*+]\s+", "", line)
+            line = re.sub(r"^\s*(\[[^\]]{0,24}\]\s*)+", "", line)
+        zeilen.append(line)
+    return " ".join(" ".join(zeilen).split())
+
+
+def _short_title(payload: Optional[Dict[str, Any]], limit: int = _TITLE_LIMIT) -> str:
+    """Kurztext eines Punktes: hoechstens ``limit`` Zeichen, ganze Woerter."""
+    return _cut_at_word(_title_source(_point_text(payload)), limit)
+
+
+def _cut_at_word(text: str, limit: int = _TITLE_LIMIT) -> str:
+    if limit <= 0:
+        return ""
+    if len(text) <= limit:
+        return text
+    schnitt = text.rfind(" ", 0, limit + 1)
+    if schnitt <= 0:
+        # Ein einziges, laengeres Wort: hier gibt es keine Wortgrenze. Die
+        # harte Grenze gewinnt, sonst waere "hoechstens 80 Zeichen" gelogen.
+        return text[:limit]
+    return text[:schnitt].rstrip(" ,;:-–—")
+
 
 
 def _point_min_chars(payload: Optional[Dict[str, Any]]) -> int:
