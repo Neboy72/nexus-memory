@@ -550,8 +550,21 @@ class HttpStore {
         throw error
       })
     }
-    const message = HttpStore.parseRpc(response, id)
-    if (message.error) throw new Error(String(message.error.message ?? JSON.stringify(message.error)))
+    let message = HttpStore.parseRpc(response, id)
+    if (message.error) {
+      // Ein abgelaufener/ unbekannter Session-Kopf kommt als JSON-RPC-Fehler
+      // (nicht als HTTP-Fehler) zurueck — nach einem Dienstneustart genau der
+      // Fall. Dann einmal neu verhandeln und wiederholen (29.11.2026).
+      const text = String(message.error.message ?? JSON.stringify(message.error))
+      if (/\b404\b|session|expired|unknown/i.test(text)) {
+        this.sessionId = undefined
+        await this.ensureSession(signal)
+        message = HttpStore.parseRpc(await send(), id)
+      }
+      if (message.error) {
+        throw new Error(String(message.error.message ?? JSON.stringify(message.error)))
+      }
+    }
     const result = message.result ?? {}
     const text = textOf(result.content)
     if (!text) return result
@@ -630,6 +643,43 @@ class HttpStore {
   }
 
   dispose() {}
+}
+
+/**
+ * Warum ein Abruf nichts geliefert hat — in Worten, nicht als Stacktrace.
+ *
+ * 29.11.2026: Genau diese Unterscheidung fehlte. Ein Abruf, der nichts
+ * liefert, sah aus wie ein Abruf, der nicht stattfindet — es gab weder eine
+ * Zeile noch einen sichtbaren Grund.
+ */
+function recallFailureReason(error) {
+  const text = String(error?.message ?? error ?? '')
+  if (/\b401\b|rejected the agent key/i.test(text)) return 'Schluessel abgelehnt'
+  if (/\b404\b|session|expired|unknown/i.test(text)) return 'Sitzung ungueltig'
+  if (/timeout|timed out|abort/i.test(text)) return 'Zeitueberschreitung'
+  if (/ECONNREFUSED|ENOTFOUND|fetch failed|socket|network/i.test(text)) return 'Dienst nicht erreichbar'
+  return 'Fehler'
+}
+
+/** Eine Zeile je Abrufversuch — auch bei null Eintraegen oder Fehler. */
+function writeRecallLine(ctx, data) {
+  try {
+    // NEXUS_DATA_DIR gewinnt, damit Tests nicht in die echten Logs schreiben.
+    const basis = process.env.NEXUS_DATA_DIR || path.join(os.homedir(), '.nexus-memory')
+    const ordner = path.join(basis, 'logs')
+    mkdirSync(ordner, { recursive: true })
+    appendFileSync(
+      path.join(ordner, `dsh-recall-${new Date().toISOString().slice(0, 10)}.jsonl`),
+      JSON.stringify({ ts: new Date().toISOString(), ...data }) + '\n')
+  } catch {
+    /* fail-open: eine Logzeile darf den Turn nicht kippen */
+  }
+  const teile = [`entries=${data.entries ?? 0}`, `chars=${data.chars ?? 0}`,
+    `grund=${data.grund ?? '?'}`]
+  if (data.fehler) teile.push(`fehler=${String(data.fehler).slice(0, 120)}`)
+  const zeile = `nexus-memory: recall ${teile.join(' ')}`
+  if (typeof ctx.logger?.info === 'function') ctx.logger.info(zeile)
+  else ctx.logger?.warn?.(zeile)
 }
 
 /** stdio transport: drives `nexus_bridge.py`, which imports nexus_memory. */
@@ -945,7 +995,10 @@ export function apply(ctx, config = {}) {
       if (!recallEnabled || payload.step !== 1) return decision
       if (decision.kind === 'reject' || payload.signal.aborted) return decision
       const query = latestHumanText(decision.messages)
-      if (!isSubstantialQuery(query, recallMinChars, recallMinWords)) return decision
+      if (!isSubstantialQuery(query, recallMinChars, recallMinWords)) {
+        writeRecallLine(ctx, { entries: 0, chars: 0, grund: 'uebersprungen (kurze Frage)' })
+        return decision
+      }
       let memories
       try {
         memories = await withTimeout(
@@ -957,29 +1010,24 @@ export function apply(ctx, config = {}) {
           payload.signal,
         )
       } catch (error) {
-        ctx.logger?.warn(`nexus-memory: auto-recall skipped: ${String(error)}`)
+        const grund = recallFailureReason(error)
+        ctx.logger?.warn(`nexus-memory: auto-recall failed (${grund}): ${String(error)}`)
+        writeRecallLine(ctx, { entries: 0, chars: 0, grund, fehler: String(error) })
         return decision
       }
-      const text = renderMemories(Array.isArray(memories) ? memories : [], recallBudget)
-      if (!text) return decision
-      {
-        // Sichtbar machen, dass der Block wirklich eingespielt wurde: die
-        // App zeigt Plugin-Logs nicht zuverlaessig, deshalb zusaetzlich eine
-        // eigene Zeile je Einspielung (28.11.2026).
-        const eintraege = (Array.isArray(memories) ? memories : []).length
-        const zeile = `nexus-memory: recall block injected (${eintraege} entries, `
-          + `${text.length} chars, user message ${hostUserMessage ? 'host' : 'local'})`
-        if (typeof ctx.logger?.info === 'function') ctx.logger.info(zeile)
-        else ctx.logger?.warn?.(zeile)
-        try {
-          const ordner = path.join(os.homedir(), '.nexus-memory', 'logs')
-          mkdirSync(ordner, { recursive: true })
-          appendFileSync(
-            path.join(ordner, `dsh-recall-${new Date().toISOString().slice(0, 10)}.jsonl`),
-            JSON.stringify({ ts: new Date().toISOString(), entries: eintraege,
-                             chars: text.length, source: hostUserMessage ? 'host' : 'local' }) + '\n')
-        } catch { /* fail-open: eine Logzeile darf den Turn nicht kippen */ }
+      const gefunden = Array.isArray(memories) ? memories : []
+      const text = renderMemories(gefunden, recallBudget)
+      if (!text) {
+        writeRecallLine(ctx, {
+          entries: gefunden.length, chars: 0,
+          grund: gefunden.length > 0 ? 'alle gefiltert' : 'kein Treffer',
+        })
+        return decision
       }
+      writeRecallLine(ctx, {
+        entries: gefunden.length, chars: text.length, grund: 'eingespielt',
+        source: hostUserMessage ? 'host' : 'local',
+      })
       return {
         ...decision,
         messages: [
