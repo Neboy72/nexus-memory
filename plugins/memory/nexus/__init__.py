@@ -1608,6 +1608,23 @@ def _apple_silicon() -> bool:
     )
 
 
+def _embed_in_host_enabled() -> bool:
+    """True when the plugin embeds inside the host process, else via the service.
+
+    ONE decider for ``_Embedder.__init__`` and the health probe: an explicitly
+    named service always wins; otherwise the host embeds only when asked
+    (``NEXUS_EMBED_IN_HOST=1``) or when this is not Apple Silicon. On Apple
+    Silicon the host must not embed — PyTorch-MPS aborts the whole process
+    (Metal-Assertion, catalog rule 135493) — so the local service is the only
+    safe path there.
+    """
+    if os.environ.get("NEXUS_EMBED_SERVICE_URL", "").strip():
+        return False
+    in_host = (os.environ.get("NEXUS_EMBED_IN_HOST") or "").strip().lower() in (
+        "1", "true", "yes", "on")
+    return in_host or not _apple_silicon()
+
+
 class _Embedder:
     """Embed via the host's own provider when it can, else via the local service.
 
@@ -1626,7 +1643,6 @@ class _Embedder:
         self._service_dim: int = 0
         self._service_process: "Optional[subprocess.Popen]" = None
         self._local_error: str = ""
-        explicit_service = bool(os.environ.get("NEXUS_EMBED_SERVICE_URL", "").strip())
         # Der Wirt laedt nicht mehr von selbst ein Modell (gemessen 15.10.2026 im
         # Gateway-Log): auf Apple Silicon
         # loest sentence-transformers von selbst auf "mps" auf, und PyTorch-MPS
@@ -1636,12 +1652,10 @@ class _Embedder:
         # Genau EIN Prozess bettet
         # ein: der Dienst (POST /embed). NEXUS_EMBED_IN_HOST=1 bleibt der
         # ausdrueckliche Hebel fuer einen Wirt, der wirklich eine eigene Kopie will.
-        _in_host = (os.environ.get("NEXUS_EMBED_IN_HOST") or "").strip().lower() in (
-            "1", "true", "yes", "on")
-        # Auf Apple Silicon nicht mehr: dort waehlt die Bibliothek "mps", und
+        # Auf Apple Silicon nicht: dort waehlt die Bibliothek "mps", und
         # PyTorch-MPS bricht bei zwei gleichzeitigen Einbettungen den WIRT ab.
         # Ueberall sonst bleibt der Wirt wie bisher der naheliegende Weg.
-        if not explicit_service and (_in_host or not _apple_silicon()):
+        if _embed_in_host_enabled():
             try:
                 from nexus_memory.embeddings import EmbeddingProvider
                 self._impl = EmbeddingProvider()
@@ -2461,14 +2475,14 @@ class NexusMemoryProvider:
             return (
                 f"Nexus Memory provider is unavailable: {_mask_paths(cause)}. "
                 f"Interpreter: {_mask_paths(sys.executable)}. "
-                f"Fix: run `{_repair_command()}` and restart the agent."
+                f"Fix: run `{_repair_command(cause)}` and restart the agent."
             )
         except Exception as exc:
             return (
                 f"Nexus Memory provider self-check failed: "
                 f"{_mask_paths(f'{type(exc).__name__}: {exc}')}. "
                 f"Interpreter: {_mask_paths(sys.executable)}. "
-                f"Fix: run `{_repair_command()}`."
+                f"Fix: run `{_repair_command(str(exc))}`."
             )
 
     def initialize(self, session_id: str, **kwargs: Any) -> None:
@@ -2478,7 +2492,7 @@ class NexusMemoryProvider:
             logger.warning("Nexus provider initialize skipped: qdrant_client unavailable (%s)",
                            _QDRANT_IMPORT_ERROR)
             write_agent_selfcheck(False, _QDRANT_IMPORT_ERROR or "qdrant_client unavailable",
-                                  _repair_command())
+                                  _repair_command(_QDRANT_IMPORT_ERROR or "qdrant_client"))
             return
         try:
             self._session_id = session_id; self._hermes_home = kwargs.get("hermes_home", "")
@@ -2539,7 +2553,8 @@ class NexusMemoryProvider:
             # on disk, so the watchdog stayed silent about a dead provider.
             # Record the concrete cause before re-raising; the return contract
             # is unchanged (initialize() still propagates the error).
-            write_agent_selfcheck(False, f"{type(exc).__name__}: {exc}", _repair_command())
+            write_agent_selfcheck(False, f"{type(exc).__name__}: {exc}",
+                                  _repair_command(str(exc)))
             raise
         # Second (and last) self-report of the process: the provider is now
         # known-good, so clear any failure recorded at register() time.
@@ -5483,12 +5498,19 @@ def _mask_paths(text: str) -> str:
     return _ABS_PATH_RE.sub(_repl, str(text))
 
 
-def _repair_command() -> str:
-    """One copy-pasteable command that installs the plugin into ITS OWN venv.
+def _repair_command(cause: str = "") -> str:
+    """One copy-pasteable fix for the embedding path that is actually active.
 
-    The command NEVER points at ``sys.executable``: that is Hermes' host process,
-    managed externally and write-protected under a pipx/system install — the
-    recipient would damage their own Hermes (shipping rule in
+    Service path (the default, and the only safe one on Apple Silicon): the host
+    does not embed at all — it asks the local service on port 9122. Installing
+    the package into the host or its venv cannot fix that, so the fix is the
+    service start command. A Qdrant cause is the exception: no service start
+    repairs a missing ``qdrant_client``, so that keeps the install command.
+
+    In-host path (``NEXUS_EMBED_IN_HOST``): installs the plugin into ITS OWN
+    venv. The command NEVER points at ``sys.executable``: that is Hermes' host
+    process, managed externally and write-protected under a pipx/system install
+    — the recipient would damage their own Hermes (shipping rule in
     ``references/hermes-plugin-hardening.md``). The target is always the plugin's
     own venv under the data directory, which ``_try_import_qdrant()`` puts on the
     search path anyway.
@@ -5497,6 +5519,9 @@ def _repair_command() -> str:
     same minor version (C extensions are not ABI-stable), so a ``uv venv`` with
     uv's own default would be refused on some machines.
     """
+    if not _embed_in_host_enabled() and "qdrant" not in (cause or "").lower():
+        return (f"start the local embedder service on port {_serve_port()}: "
+                f"{_embedder_repair_command()}")
     venv = _plugin_venv_dir()
     python = venv / ("Scripts/python.exe" if os.name == "nt" else "bin/python3")
     py_ver = f"{sys.version_info.major}.{sys.version_info.minor}"
@@ -5543,7 +5568,14 @@ _DEP_MISSING_TTL_SEC = _env_float_bounded("NEXUS_DEP_MISSING_TTL_SEC", 60.0, 1.0
 
 
 def _probe_once() -> tuple[bool, str]:
-    """One real health round-trip (client + embedding-provider import)."""
+    """One real health round-trip, on the embedding path the plugin takes.
+
+    Service path: the embedder is the local service's ``/healthz``, NOT an
+    import of ``nexus_memory.embeddings`` in the host. Checking the import
+    there reported the provider as unavailable although the service answered —
+    Hermes then switched memory off for the session (agent.log 05.12.2026).
+    In-host path (``NEXUS_EMBED_IN_HOST``): the import is the correct check.
+    """
     client = None
     try:
         client = QdrantClient(host=_HOST, port=_PORT, timeout=_QDRANT_TIMEOUT_SEC)
@@ -5557,12 +5589,19 @@ def _probe_once() -> tuple[bool, str]:
         if client is not None:
             try: client.close()
             except Exception: pass
-    try:
-        from nexus_memory.embeddings import EmbeddingProvider  # noqa: F401
-    except Exception as exc:
+    if _embed_in_host_enabled():
+        try:
+            from nexus_memory.embeddings import EmbeddingProvider  # noqa: F401
+        except Exception as exc:
+            return False, (
+                f"the embedding provider is not importable "
+                f"({type(exc).__name__}: {exc})"
+            )
+        return True, ""
+    if not _embed_service_healthz():
         return False, (
-            f"the embedding provider is not importable "
-            f"({type(exc).__name__}: {exc})"
+            f"the local embedder service is not reachable at "
+            f"{_embed_service_base()} (port {_serve_port()})"
         )
     return True, ""
 
@@ -5639,7 +5678,7 @@ def _refresh_selfcheck_if_needed() -> None:
         _last_selfcheck_refresh = now
     try:
         ok, cause = _health_probe()
-        write_agent_selfcheck(ok, "" if ok else cause, _repair_command())
+        write_agent_selfcheck(ok, "" if ok else cause, _repair_command(cause))
     except Exception as exc:
         logger.debug("self-check refresh skipped (non-fatal): %s", exc)
 
@@ -5666,7 +5705,7 @@ def _status_section_content(_session_info: Any = None) -> str:
         section = (
             "⚠️ Nexus Memory self-check: NOT WORKING\n"
             f"Cause: {_mask_paths(cause)}\n"
-            f"Fix: {_repair_command()}\n"
+            f"Fix: {_repair_command(cause)}\n"
             "Your stored memories are safe and not lost — they remain in the "
             "memory database; only this agent's access is offline.\n"
             "Tell your user about this and offer to run the fix."
@@ -5721,7 +5760,7 @@ def _output_warning_block() -> str:
     ok_unused, cause = _health_probe()
     return "\n\n".join([
         f"⚠️ Nexus Memory is not working (Cause: {_mask_paths(cause)}). "
-        f"Fix: {_repair_command()}",
+        f"Fix: {_repair_command(cause)}",
         "Your stored memories are safe. This notice appears once per session.",
     ])
 
@@ -5776,7 +5815,7 @@ def register(ctx: Any) -> None:
     # and to the watchdog instead of silently losing memory for days.
     try:
         ok, reason = _health_probe()
-        write_agent_selfcheck(ok, reason, _repair_command())
+        write_agent_selfcheck(ok, reason, _repair_command(reason))
     except Exception as exc:
         logger.debug("nexus self-check write skipped: %s", exc)
     _register_status_section(ctx)
