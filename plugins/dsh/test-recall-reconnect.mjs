@@ -43,7 +43,7 @@ function treffer() {
   }
 }
 
-async function mitPlugin(run, { leer = false, kaputt = false } = {}) {
+async function mitPlugin(run, { leer = false, kaputt = false, rpcFehler = null } = {}) {
   const dataDir = mkdtempSync(path.join(os.tmpdir(), 'dsh-reconnect-'))
   writeFileSync(path.join(dataDir, 'service_auth.key'), INSTALL_KEY, { mode: 0o600 })
   const logPfad = path.join(dataDir, 'logs', `dsh-recall-${DATUM}.jsonl`)
@@ -51,7 +51,7 @@ async function mitPlugin(run, { leer = false, kaputt = false } = {}) {
   const originalData = process.env.NEXUS_DATA_DIR
   process.env.NEXUS_DATA_DIR = dataDir
 
-  const zustand = { gueltig: new Set(), init: 0, recall: 0 }
+  const zustand = { gueltig: new Set(), init: 0, recall: 0, rpcFehler: 0 }
   const handlers = new Map()
 
   globalThis.fetch = async (url, init = {}) => {
@@ -76,6 +76,15 @@ async function mitPlugin(run, { leer = false, kaputt = false } = {}) {
       return jsonResponse({ error: 'Session not found' }, {}, 404)
     }
     if (method === 'tools/call') {
+      // Der zweite Weg einer abgelaufenen Sitzung: HTTP 200, aber der Fehler
+      // steht im JSON-RPC-Umschlag. `einmalig` bildet den Dienst ab, der nach
+      // der neuen Verhandlung wieder antwortet; ohne `einmalig` bleibt der
+      // Fehler stehen.
+      if (rpcFehler && (!rpcFehler.einmalig || zustand.rpcFehler === 0)) {
+        zustand.rpcFehler += 1
+        const { code, message } = rpcFehler
+        return jsonResponse({ jsonrpc: '2.0', id: body.id, error: { code, message } })
+      }
       zustand.recall += 1
       const results = leer ? [] : [treffer()]
       return jsonResponse({ jsonrpc: '2.0', id: body.id,
@@ -135,6 +144,30 @@ fall('Neustart: ungueltige Sitzung -> neu verhandeln und wieder Eintraege', asyn
   assert.equal(zeilen[1].grund, 'eingespielt')
   assert.ok(zeilen[0].entries > 0)
 })
+
+fall('Sitzungsfehler als JSON-RPC-Fehler (HTTP 200) -> neu verhandeln und wiederholen', async (h) => {
+  const decision = await h.schritt('Wie sichere ich Nexus Memory auf die Synology?')
+  assert.equal(decision.messages.length, 2, 'nach der neuen Verhandlung kommt der Block')
+  assert.equal(h.zustand.rpcFehler, 1, 'der Stub antwortet genau einmal mit dem Sitzungsfehler')
+  assert.equal(h.zustand.init, 2, 'das Plugin muss sich neu verhandeln (initialize)')
+  assert.equal(h.zustand.recall, 1, 'der Aufruf wird genau einmal erfolgreich wiederholt')
+  const zeilen = h.zeilen()
+  assert.equal(zeilen.length, 1, zeilen)
+  assert.equal(zeilen[0].grund, 'eingespielt')
+  assert.ok(zeilen[0].entries > 0)
+}, { rpcFehler: { code: -32001, message: 'Session not found', einmalig: true } })
+
+fall('Fehler ohne Sitzungsbezug als JSON-RPC-Fehler -> keine neue Verhandlung', async (h) => {
+  const decision = await h.schritt('Wie sichere ich Nexus Memory auf die Synology?')
+  assert.equal(decision.messages.length, 1, 'ohne Ergebnis kommt kein Block')
+  assert.equal(h.zustand.rpcFehler, 1, 'der Stub antwortet mit dem Fehler')
+  assert.equal(h.zustand.init, 1, 'der Fehler ist nicht sitzungsbezogen: kein initialize')
+  assert.equal(h.zustand.recall, 0, 'kein erfolgreicher Abruf')
+  const zeilen = h.zeilen()
+  assert.equal(zeilen.length, 1, zeilen)
+  assert.equal(zeilen[0].grund, 'Fehler')
+  assert.match(zeilen[0].fehler, /invalid params/)
+}, { rpcFehler: { code: -32602, message: 'invalid params' } })
 
 fall('leerer Abruf schreibt eine Zeile mit Grund', async (h) => {
   const decision = await h.schritt('Wie sichere ich Nexus Memory auf die Synology?')
