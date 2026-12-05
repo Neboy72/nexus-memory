@@ -4533,7 +4533,10 @@ class NexusMemoryProvider:
                 flywheel.append((pid, pl.get("use_count", 0) or 0,
                                  pl.get("access_count", 0) or 0,
                                  (pl.get("lifecycle_status") or "canonical")))
-            results.append({"id": pid, "text": _point_text(pl)[:2000],
+            # display_text (Kurzzeile, 30.11.2026): bei Paperless-Belegen ist
+            # der Anfang des Volltexts nur der Briefkopf. Fehlt das Feld, gilt
+            # unveraendert _point_text(pl).
+            results.append({"id": pid, "text": (pl.get("display_text") or _point_text(pl))[:2000],
                             "score": round(float(p.score or 0.0), 3),
                             # Vergleichbare Punktzahl (Kosinus) — die Zahl,
                             # gegen die eine Mindestpunktzahl prueft.
@@ -5534,7 +5537,7 @@ def _repair_command(cause: str = "") -> str:
     # same revision ``[tool.uv.sources]`` names, not the tag `v0.22.28` that
     # will point at it: a tag can be moved, a sha cannot.
     _SRC = ("nexus-memory @ git+https://github.com/Neboy72/nexus-memory.git"
-            "@a8d125967359e0eb2701f143a5bb3a7527e66b29")
+            "@3f56591fa909e3bde6a02f9a19a3fccd0d2e0258")
     # A checkout of THIS repository may be reinstalled in editable mode — handy
     # while developing. It has to prove it is that repository, though: for a
     # catalog-installed plugin `__file__` lives under the Hermes plugin dir and

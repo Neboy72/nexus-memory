@@ -10,7 +10,7 @@
 # an index would install a stranger's code. The dependency resolves through
 # `[tool.uv.sources]` to our own repository at a pinned commit instead.
 name = "hermes-nexus-provider"
-version = "0.22.82"
+version = "0.22.83"
 description = "Hermes MemoryProvider runtime for Nexus Memory."
 requires-python = ">=3.11"
 
@@ -38,4 +38,4 @@ package = false
 # another review. The sha cannot move. `tests/test_pin_chain_is_closed.py`
 # proves both places name it and that the commit the catalog pins changes no
 # engine file over it.
-nexus-memory = { git = "https://github.com/Neboy72/nexus-memory.git", rev = "a8d125967359e0eb2701f143a5bb3a7527e66b29" }
+nexus-memory = { git = "https://github.com/Neboy72/nexus-memory.git", rev = "3f56591fa909e3bde6a02f9a19a3fccd0d2e0258" }
