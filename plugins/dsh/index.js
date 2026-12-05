@@ -28,6 +28,8 @@ import { fileURLToPath } from 'node:url'
 
 import { randomUUID } from 'node:crypto'
 
+import { buildSelfCheckWarning, writeSelfCheck } from './self-check.js'
+
 // The two host packages used to be hoisted into the plugin's reach. Since
 // DS Bot 0.4.0 loads this plugin from the checkout and keeps both inside
 // app.asar (`node_modules/@deepseek-ai/dsh-llm`, `.../schemastery`), neither
@@ -891,6 +893,21 @@ function resolveAgentHarness(config) {
   return harness
 }
 
+/**
+ * One copy-pasteable fix for the transport that is actually in use. The
+ * watchdog shows this line verbatim, so it names the real repair action for
+ * the path this process takes — not a generic "check your setup".
+ */
+function selfCheckFixFor(transport, baseUrl, errorText = '') {
+  if (transport === 'stdio') {
+    return 'check the Python that can import nexus_memory (python / pythonPath in the plugin config)'
+  }
+  if (!errorText || /ECONNREFUSED|ENOTFOUND|fetch failed|socket|network|healthz/i.test(errorText)) {
+    return `start the nexus-memory service (127.0.0.1:9122) and check ${baseUrl}/healthz`
+  }
+  return `check baseUrl in the plugin config (currently ${baseUrl})`
+}
+
 /** Build the transport selected by `transport`. */
 function createStore(ctx, config) {
   const agentHarness = resolveAgentHarness(config)
@@ -952,10 +969,32 @@ export function apply(ctx, config = {}) {
   const store = createStore(ctx, config)
   ctx.effect(() => () => store.dispose(), 'nexus-memory transport')
 
+  // Selbstmeldung (05.12.2026): DS-Bot war der einzige Kanal ohne
+  // agent-selfcheck-*.json — die Wache konnte ihn nicht sehen, ein Ausfall
+  // blieb still. Die Datei entsteht nach dem ersten ready() und bei einem
+  // Fehler, bevor der Fehler geloggt wird.
+  const transport = (config.transport ?? 'http').toLowerCase()
+  const fixFor = (errorText = '') =>
+    selfCheckFixFor(transport, config.baseUrl ?? 'http://127.0.0.1:9122', errorText)
+  let selfCheckBroken = false
+  const publishSelfCheck = (ok, reason = '') => {
+    writeSelfCheck(ok, ok ? '' : reason, fixFor(ok ? '' : reason))
+    if (!ok) {
+      const warnung = buildSelfCheckWarning()
+      if (warnung.length > 0) ctx.logger?.warn(warnung.join('\n'))
+    }
+    selfCheckBroken = !ok
+  }
+
   // Warm the path while the user is still typing.
-  store.ready().catch((error) => {
-    ctx.logger?.warn(`nexus-memory: store not ready: ${String(error)}`)
-  })
+  store
+    .ready()
+    .then(() => publishSelfCheck(true))
+    .catch((error) => {
+      const grund = String(error?.message ?? error)
+      publishSelfCheck(false, grund)
+      ctx.logger?.warn(`nexus-memory: store not ready: ${grund}`)
+    })
 
   const recallEnabled = config.recall !== false
   const captureEnabled = config.capture !== false
@@ -1011,11 +1050,17 @@ export function apply(ctx, config = {}) {
         )
       } catch (error) {
         const grund = recallFailureReason(error)
+        // Der erste gescheiterte Abruf heisst: das Gedaechtnis ist wirklich
+        // aus, nicht nur langsam. Die Wache erfaehrt es vor dem Log.
+        if (!selfCheckBroken) publishSelfCheck(false, `${grund}: ${String(error)}`)
         ctx.logger?.warn(`nexus-memory: auto-recall failed (${grund}): ${String(error)}`)
         writeRecallLine(ctx, { entries: 0, chars: 0, grund, fehler: String(error) })
         return decision
       }
       const gefunden = Array.isArray(memories) ? memories : []
+      // Ein geglueckter Abruf raeumt eine alte Stoerungsmeldung weg, damit die
+      // Wache nicht dauerhaft einen laengst behobenen Ausfall meldet.
+      if (selfCheckBroken) publishSelfCheck(true)
       const text = renderMemories(gefunden, recallBudget)
       if (!text) {
         writeRecallLine(ctx, {

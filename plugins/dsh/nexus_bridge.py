@@ -22,6 +22,7 @@ to stderr, and the real stdout is kept on a duplicated descriptor.
 from __future__ import annotations
 
 import asyncio
+import importlib.util
 import json
 import logging
 import os
@@ -47,7 +48,11 @@ ACCESS_LEVEL = os.environ.get("NEXUS_PLUGIN_ACCESS_LEVEL", "private").strip() or
 CAPTURE_CATEGORY = os.environ.get("NEXUS_PLUGIN_CAPTURE_CATEGORY", "session").strip() or "session"
 CAPTURE_MAX_CHARS = int(os.environ.get("NEXUS_PLUGIN_CAPTURE_MAX_CHARS", "1600"))
 CAPTURE_MIN_CHARS = int(os.environ.get("NEXUS_PLUGIN_CAPTURE_MIN_CHARS", "12"))
-QDRANT_URL = f"http://{os.environ.get('NEXUS_QDRANT_HOST', '127.0.0.1')}:{os.environ.get('NEXUS_QDRANT_PORT', '6333')}/healthz"
+QDRANT_BASE = f"http://{os.environ.get('NEXUS_QDRANT_HOST', '127.0.0.1')}:{os.environ.get('NEXUS_QDRANT_PORT', '6333')}"
+QDRANT_URL = f"{QDRANT_BASE}/healthz"
+# Same default the store binds to (mcp_server.COLLECTION_NAME).
+COLLECTION_NAME = os.environ.get("NEXUS_COLLECTION", "nexus")
+COLLECTION_URL = f"{QDRANT_BASE}/collections/{COLLECTION_NAME}"
 OLLAMA_URL = os.environ.get("NEXUS_OLLAMA_URL", "http://127.0.0.1:11434") + "/api/tags"
 LOG_DIR = Path(os.environ.get("NEXUS_PLUGIN_LOG_DIR", "") or Path.home() / ".nexus-memory" / "logs")
 
@@ -62,6 +67,14 @@ def reachable(url: str, timeout: float = 2.0) -> bool:
             return response.status < 400
     except Exception:
         return False
+
+
+def fetch_json(url: str, timeout: float = 1.5) -> object:
+    """Read-only GET; raises on a non-2xx answer so the caller can name it."""
+    with urllib.request.urlopen(url, timeout=timeout) as response:
+        if response.status >= 400:
+            raise RuntimeError(f"HTTP {response.status}")
+        return json.loads(response.read().decode("utf-8"))
 
 
 def spawn_detached(argv: list[str], name: str, cwd: str, env: dict[str, str]) -> None:
@@ -152,14 +165,40 @@ class Bridge:
             self._store = MemoryStore()
         return self._store
 
+    def health(self) -> dict:
+        """Ehrliche Auskunft statt Attrappe (05.12.2026).
+
+        Vorher antwortete ``op: health`` immer ``{"status": "ok"}`` — ein
+        kaputter Store war damit so "ok" wie ein gesunder. Geprueft wird nur,
+        was billig und rein lesend ist: das Paket ist importierbar, Qdrant
+        antwortet, und die Sammlung, an die der Store bindet, ist lesbar.
+        Kein ``MemoryStore()`` hier: dessen ``ensure()`` legt Sammlungen an
+        und laedt das Embedding-Modell.
+        """
+        if importlib.util.find_spec("nexus_memory") is None:
+            return {"status": "error",
+                    "reason": "python cannot import nexus_memory (check python / PYTHONPATH)"}
+        if not reachable(QDRANT_URL, timeout=1.0):
+            return {"status": "error", "reason": f"Qdrant not reachable at {QDRANT_URL}"}
+        try:
+            answer = fetch_json(COLLECTION_URL)
+        except Exception as error:  # noqa: BLE001 - der Grund gehoert in die Antwort
+            return {"status": "error",
+                    "reason": f"collection {COLLECTION_NAME!r} not loadable: {type(error).__name__}: {error}"}
+        result = answer.get("result") if isinstance(answer, dict) else None
+        if not isinstance(result, dict):
+            return {"status": "error",
+                    "reason": f"unexpected Qdrant answer for collection {COLLECTION_NAME!r}"}
+        return {"status": "ok", "accessLevel": ACCESS_LEVEL, "category": CAPTURE_CATEGORY}
+
     async def handle(self, request: dict) -> dict:
+        op = request.get("op")
+        if op == "health":
+            return self.health()
         # Spaet importiert wie alles aus Nexus (braucht env + Qdrant) — die
         # Ausnahme wird in den Schreibzweigen unten gefangen.
         from nexus_memory.agent_detect import MissingAgentIdError
 
-        op = request.get("op")
-        if op == "health":
-            return {"status": "ok", "accessLevel": ACCESS_LEVEL, "category": CAPTURE_CATEGORY}
         if op == "warmup":
             async with self._lock:
                 self.store()

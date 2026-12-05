@@ -11,6 +11,7 @@
   },
   "files": [
     "index.js",
+    "self-check.js",
     "nexus_bridge.py",
     "smoke-test.py",
     "smoke-test-http.py",
