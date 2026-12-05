@@ -115,13 +115,18 @@ def test_unavailable_reason_mentions_missing_package_and_fix():
 # 3: repair command
 # ---------------------------------------------------------------------------
 
-def test_repair_command_uses_own_venv_never_host_interpreter():
-    """Der Reparaturbefehl zielt auf das EIGENE venv, nie auf den Host.
+def test_repair_command_uses_own_venv_never_host_interpreter(monkeypatch):
+    """Im In-Host-Fall zielt der Reparaturbefehl auf das EIGENE venv.
 
     Der Host-Interpreter gehoert Hermes; bei pipx-/System-Installationen ist
     er fremdverwaltet. Ein Befehl gegen ``sys.executable`` wuerde bei
     Fremd-Usern Schaden anrichten (Auslieferungs-Regel).
+
+    Der Dienst-Pfad hat einen anderen Fix (Dienst starten, kein pip install);
+    diese Zusage gilt fuer den In-Host-Pfad, also hier explizit einschalten.
     """
+    monkeypatch.setenv("NEXUS_EMBED_IN_HOST", "1")
+    monkeypatch.delenv("NEXUS_EMBED_SERVICE_URL", raising=False)
     cmd = nexus_plugin._repair_command()
     assert "uv venv" in cmd
     assert str(_REPO_ROOT) in cmd
@@ -129,6 +134,107 @@ def test_repair_command_uses_own_venv_never_host_interpreter():
     assert "plugin-venv" in cmd
     # ... und NIE der Interpreter des Host-Prozesses.
     assert sys.executable not in cmd
+
+
+def test_repair_command_service_mode_starts_the_service_not_pip(monkeypatch):
+    """Im Dienst-Fall ist ``uv pip install`` der falsche Fix.
+
+    Der Wirt bettet gar nicht ein — er fragt den Dienst auf Port 9122. Ein
+    pip install in Host oder venv kann einen nicht erreichbaren Dienst nicht
+    reparieren (der angebotene Fix war bisher wirkungslos).
+    """
+    monkeypatch.delenv("NEXUS_EMBED_IN_HOST", raising=False)
+    monkeypatch.delenv("NEXUS_EMBED_SERVICE_URL", raising=False)
+    monkeypatch.setattr(nexus_plugin, "_apple_silicon", lambda: True)
+
+    cmd = nexus_plugin._repair_command()
+    assert "uv pip install" not in cmd
+    assert "uv venv" not in cmd
+    assert "embedder service" in cmd
+    assert str(nexus_plugin._serve_port()) in cmd
+
+
+# ---------------------------------------------------------------------------
+# 3b: the health probe follows the SAME embedding path as _Embedder
+# ---------------------------------------------------------------------------
+
+class _FakeQdrantClient:
+    def __init__(self, *args, **kwargs):
+        pass
+
+    def get_collections(self):
+        return None
+
+    def close(self):
+        pass
+
+
+def _block_nexus_memory_import(monkeypatch):
+    """Make ``from nexus_memory.embeddings import ...`` fail in this process."""
+    import builtins
+
+    real_import = builtins.__import__
+
+    def blocked(name, *args, **kwargs):
+        if name == "nexus_memory" or name.startswith("nexus_memory."):
+            raise ModuleNotFoundError("No module named 'nexus_memory'")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", blocked)
+
+
+def test_probe_checks_service_when_host_does_not_embed(monkeypatch):
+    """Service path: an import the host cannot do must NOT decide health.
+
+    Hermes' bundled Python cannot import ``nexus_memory``, yet the local
+    service answers /healthz. The probe still reported the provider
+    unavailable and Hermes disabled memory for the session
+    (agent.log 05.12.2026).
+    """
+    monkeypatch.delenv("NEXUS_EMBED_IN_HOST", raising=False)
+    monkeypatch.delenv("NEXUS_EMBED_SERVICE_URL", raising=False)
+    monkeypatch.setattr(nexus_plugin, "_apple_silicon", lambda: True)
+    monkeypatch.setattr(nexus_plugin, "QdrantClient", _FakeQdrantClient)
+    monkeypatch.setattr(nexus_plugin, "_embed_service_healthz",
+                        lambda timeout=2.0: True)
+    _block_nexus_memory_import(monkeypatch)
+
+    assert nexus_plugin._probe_once() == (True, "")
+
+
+def test_probe_keeps_import_check_when_host_embeds(monkeypatch):
+    """In-host path: the import IS the right check and must still fail loud."""
+    monkeypatch.setenv("NEXUS_EMBED_IN_HOST", "1")
+    monkeypatch.delenv("NEXUS_EMBED_SERVICE_URL", raising=False)
+    monkeypatch.setattr(nexus_plugin, "QdrantClient", _FakeQdrantClient)
+    service_calls: list = []
+    monkeypatch.setattr(
+        nexus_plugin, "_embed_service_healthz",
+        lambda timeout=2.0: service_calls.append(1) or True)
+    _block_nexus_memory_import(monkeypatch)
+
+    ok, cause = nexus_plugin._probe_once()
+    assert ok is False
+    assert "not importable" in cause
+    assert "ModuleNotFoundError" in cause
+    # The in-host path never consults the service for its embedder check.
+    assert service_calls == []
+
+
+def test_probe_reports_service_and_port_when_it_is_down(monkeypatch):
+    """The service-path message names the service and port, not an import."""
+    monkeypatch.delenv("NEXUS_EMBED_IN_HOST", raising=False)
+    monkeypatch.delenv("NEXUS_EMBED_SERVICE_URL", raising=False)
+    monkeypatch.setattr(nexus_plugin, "_apple_silicon", lambda: True)
+    monkeypatch.setattr(nexus_plugin, "QdrantClient", _FakeQdrantClient)
+    monkeypatch.setattr(nexus_plugin, "_embed_service_healthz",
+                        lambda timeout=2.0: False)
+
+    ok, cause = nexus_plugin._probe_once()
+    assert ok is False
+    assert "embedder service" in cause
+    assert str(nexus_plugin._serve_port()) in cause
+    assert "import" not in cause.lower()
 
 
 # ---------------------------------------------------------------------------
@@ -149,7 +255,7 @@ def test_status_section_warns_when_broken(monkeypatch):
     )
     out = nexus_plugin._status_section_content()
     assert "NOT WORKING" in out
-    assert nexus_plugin._repair_command() in out
+    assert nexus_plugin._repair_command("Qdrant at localhost:6333 is unreachable") in out
     assert "Tell your user" in out
     assert "safe and not lost" in out
 
@@ -290,8 +396,10 @@ def test_plugin_venv_site_packages_rejects_foreign_python(tmp_path):
     assert nexus_plugin._plugin_venv_site_packages(venv) == own
 
 
-def test_repair_command_pins_the_python_version():
-    """Der Reparaturbefehl fordert die laufende Minor-Version an."""
+def test_repair_command_pins_the_python_version(monkeypatch):
+    """Der In-Host-Reparaturbefehl fordert die laufende Minor-Version an."""
+    monkeypatch.setenv("NEXUS_EMBED_IN_HOST", "1")
+    monkeypatch.delenv("NEXUS_EMBED_SERVICE_URL", raising=False)
     cmd = nexus_plugin._repair_command()
     py_ver = f"{sys.version_info.major}.{sys.version_info.minor}"
     assert f"--python {py_ver}" in cmd
@@ -520,7 +628,7 @@ def test_output_hook_appends_cause_and_fix_when_broken(monkeypatch):
     assert out is not None
     assert out.startswith("Here is your answer.")
     assert "Qdrant at localhost:6333 is unreachable" in out
-    assert nexus_plugin._repair_command() in out
+    assert nexus_plugin._repair_command("Qdrant at localhost:6333 is unreachable") in out
     assert "Your stored memories are safe" in out
     assert len(out.splitlines()) <= 7  # answer + short block
 
