@@ -336,7 +336,7 @@ def test_pakete_installiert_in_allen_drei_umgebungen_und_prueft(monkeypatch):
     aufrufe = []
     # Ein echter Interpreter, dreimal unter anderem Namen: die Pruefung
     # verlangt, dass die Datei existiert (sonst "Interpreter fehlt").
-    echt = runner.REPO / ".venv/bin/python3"
+    echt = Path(sys.executable)
     monkeypatch.setattr(runner, "_umgebungen", lambda: (
         (echt, "repo .venv"), (echt, "Hermes-venv"), (echt, "OpenClaw-venv"),
     ))
@@ -353,7 +353,7 @@ def test_pakete_installiert_in_allen_drei_umgebungen_und_prueft(monkeypatch):
 
 def test_pakete_wird_rot_wenn_eine_umgebung_alt_bleibt(monkeypatch):
     """Weicht eine Umgebung ab, nennt der Schritt sie und beide Fassungen."""
-    echt = runner.REPO / ".venv/bin/python3"
+    echt = Path(sys.executable)
     monkeypatch.setattr(runner, "_umgebungen", lambda: (
         (echt, "repo .venv"), (echt, "Hermes-venv"),
     ))
@@ -394,6 +394,6 @@ def test_venv_version_wird_ausserhalb_des_repos_gemessen(monkeypatch):
     aufrufe = []
     monkeypatch.setattr(runner, "sh",
                         lambda cmd, **kw: aufrufe.append(kw) or (0, "0.22.82", ""))
-    echt = runner.REPO / ".venv/bin/python3"
+    echt = Path(sys.executable)
     assert runner._venv_version(echt) == "0.22.82"
     assert aufrufe and aufrufe[0].get("cwd") not in (None, str(runner.REPO)), aufrufe

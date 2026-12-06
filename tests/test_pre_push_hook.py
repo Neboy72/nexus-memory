@@ -262,6 +262,12 @@ def test_installer_keeps_an_existing_hook_and_runs_both(repo, tmp_path):
     env = dict(os.environ)
     env["NEXUS_PYTHON"] = sys.executable
     env["NEXUS_RELEASE_CHECK"] = str(stub)
+    # Der Privat-Abgleich gehoert zum Haken, haengt aber am Gedaechtnis des
+    # Rechners. Hier laeuft ein Stub, der durchlaesst — sonst waere der Test auf
+    # jeder Maschine ohne ~/.hermes rot (am 06.12. im CI aufgefallen).
+    privat_ok = _stub(tmp_path, "privat_ok.py", PRIVAT_OK_STUB)
+    env["NEXUS_PRIVAT_ABGLEICH"] = "1"
+    env["NEXUS_PRIVAT_PRUEFER"] = str(privat_ok)
     run = subprocess.run([str(hooks / "pre-push"), "origin", "http://example.invalid"],
                          cwd=str(repo), input="refs/heads/main abc refs/heads/main def\n",
                          capture_output=True, text=True, env=env)
