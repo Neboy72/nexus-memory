@@ -64,6 +64,11 @@ def _stub(tmp_path, name, body):
 
 
 def _run(repo, checker=None, verbose=False, env_extra=None, eingabe=""):
+    """Ruft den Haken ueber `sh` auf.
+
+    Windows kann ein Shell-Skript nicht direkt starten — der Aufruf endet mit
+    ``OSError [WinError 193]`` (im CI am 06.12.2026 aufgefallen, Linux war gruen).
+    """
     env = dict(os.environ)
     env["NEXUS_PYTHON"] = sys.executable
     # Diese Datei prueft das Release-Gate. Die Privat-Stufe wird hier gezielt
@@ -75,7 +80,7 @@ def _run(repo, checker=None, verbose=False, env_extra=None, eingabe=""):
     if verbose:
         env["NEXUS_PREPUSH_VERBOSE"] = "1"
     env.update(env_extra or {})
-    return subprocess.run([str(HOOK)], cwd=str(repo), input=eingabe,
+    return subprocess.run(["sh", str(HOOK)], cwd=str(repo), input=eingabe,
                           capture_output=True, text=True, env=env)
 
 
@@ -268,7 +273,7 @@ def test_installer_keeps_an_existing_hook_and_runs_both(repo, tmp_path):
     privat_ok = _stub(tmp_path, "privat_ok.py", PRIVAT_OK_STUB)
     env["NEXUS_PRIVAT_ABGLEICH"] = "1"
     env["NEXUS_PRIVAT_PRUEFER"] = str(privat_ok)
-    run = subprocess.run([str(hooks / "pre-push"), "origin", "http://example.invalid"],
+    run = subprocess.run(["sh", str(hooks / "pre-push"), "origin", "http://example.invalid"],
                          cwd=str(repo), input="refs/heads/main abc refs/heads/main def\n",
                          capture_output=True, text=True, env=env)
     assert run.returncode == 0, run.stderr
