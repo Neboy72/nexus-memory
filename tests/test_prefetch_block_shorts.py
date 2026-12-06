@@ -19,6 +19,7 @@ from types import SimpleNamespace
 
 import pytest
 
+import plugins.memory.nexus as _nx
 from plugins.memory.nexus import NexusMemoryProvider
 
 
@@ -45,6 +46,14 @@ def _provider(punkte, monkeypatch, **env):
     p._scope_centroids = SimpleNamespace(get=lambda: {})
     monkeypatch.setattr(p, "_graph_boost", lambda *a, **k: [])
     monkeypatch.setattr(p, "_embed_cached", lambda text, is_query=True: (1.0, 0.0))
+    # Isolation (06.12.2026): Ohne diese Zeile haengt der Test am Stichwortindex
+    # auf der Platte — der gehoert zur Produktionssammlung und schob echte
+    # Erinnerungen in den Block (gemessen: 15 Zeilen statt der erwarteten 3,
+    # zwei Tests rot, sobald dort Inhalt lag). Die Verschmelzung selbst prueft
+    # tests/test_prefetch_fts.py mit eigener Indexdatei; hier geht es nur um die
+    # Form des Blocks.
+    monkeypatch.setattr(_nx, "_keyword_candidates_from_index",
+                        lambda *a, **k: [])
     monkeypatch.delenv("NEXUS_PREFETCH_COUNT", raising=False)
     monkeypatch.delenv("NEXUS_PREFETCH_RESULTS", raising=False)
     monkeypatch.setenv("NEXUS_PREFETCH_CHARS", "2000")
