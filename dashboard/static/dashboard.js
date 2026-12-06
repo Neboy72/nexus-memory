@@ -25,6 +25,8 @@ const AGENT_LOGOS = {
   'paperless-sync': '/assets/agent-logos/paperless.svg',
   'paperless': '/assets/agent-logos/paperless.svg',
   'ds-bot': '/assets/agent-logos/ds-bot.png',
+  'openbot': '/assets/agent-logos/openbot.svg',
+  'yosha': '/assets/agent-logos/openbot.svg',
   'ds bot': '/assets/agent-logos/ds-bot.png',
   'dsbot': '/assets/agent-logos/ds-bot.png',
   'ayosha': '/assets/agent-logos/ds-bot.png',
