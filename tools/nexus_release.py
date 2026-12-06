@@ -534,21 +534,104 @@ def step_neustart(ctx) -> str:
 
 
 def _venv_version(python: Path):
+    """Die Fassung, die DIESE Umgebung installiert hat.
+
+    ``cwd`` liegt bewusst AUSSERHALB des Repos (28.11.2026): `python -c` legt
+    das aktuelle Verzeichnis an den Anfang von ``sys.path``, und im Repo liegt
+    ein veraltetes ``nexus_memory.egg-info``. Aus dem Repo gelesen meldeten
+    alle drei Umgebungen 0.22.81, waehrend sie tatsaechlich 0.22.82 hatten —
+    die Pruefung hat sich selbst belogen.
+    """
     if not python.exists():
         return None
     rc, out, err = sh([str(python), "-c",
                        "import importlib.metadata as m;print(m.version('nexus-memory'))"],
-                      timeout=60)
+                      timeout=60, cwd=tempfile.gettempdir())
     return out.strip() if rc == 0 else None
 
 
-def step_fassungen(ctx) -> str:
-    """Installierte Fassung in allen Umgebungen und am laufenden Dienst."""
-    umgebungen = (
+# Die drei Umgebungen, in denen nexus-memory installiert ist. EIN Ort, damit
+# `pakete` (schreiben) und `fassungen` (pruefen) nie auseinanderlaufen.
+def _umgebungen():
+    return (
         (REPO / ".venv/bin/python3", "repo .venv"),
         (Path.home() / ".hermes/hermes-agent/venv/bin/python3", "Hermes-venv"),
         (Path.home() / ".openclaw/nexus-venv/bin/python3", "OpenClaw-venv"),
     )
+
+
+def _mcp_server_version(base: str, timeout: float = 20.0) -> str:
+    """Die Fassung, die der LAUFENDE Dienst ueber MCP meldet.
+
+    ``/healthz`` traegt bewusst keine Version (Backlog #13); der MCP-Handschlag
+    nennt sie in ``serverInfo.version``. Verlangt einen Agentenschluessel —
+    /mcp antwortet sonst 401.
+    """
+    key = ""
+    harness = (os.environ.get("NEXUS_AGENT_HARNESS") or "ds-bot").strip()
+    data_dir = Path(os.environ.get("NEXUS_DATA_DIR")
+                    or os.path.expanduser("~/.nexus-memory"))
+    try:
+        key = (data_dir / "agent_keys" / ("%s.key" % harness)).read_text(
+            encoding="utf-8").strip()
+    except OSError:
+        key = ""
+    headers = {"Content-Type": "application/json",
+               "Accept": "application/json, text/event-stream"}
+    if key:
+        headers["x-nexus-service-key"] = key
+    payload = {"jsonrpc": "2.0", "id": 1, "method": "initialize",
+               "params": {"protocolVersion": "2024-11-05", "capabilities": {},
+                          "clientInfo": {"name": "nexus-release", "version": "1.0"}}}
+    request = urllib.request.Request(base.rstrip("/") + "/mcp",
+                                     data=json.dumps(payload).encode("utf-8"),
+                                     headers=headers, method="POST")
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        body = response.read().decode("utf-8", "replace")
+    if body.lstrip().startswith("event:") or "data:" in body[:40]:
+        for line in body.splitlines():
+            if line.startswith("data:"):
+                body = line[len("data:"):].strip()
+                break
+    answer = json.loads(body)
+    if "error" in answer:
+        raise RuntimeError("initialize: %s" % json.dumps(answer["error"])[:200])
+    info = (answer.get("result") or {}).get("serverInfo") or {}
+    return str(info.get("version") or "")
+
+
+def step_pakete(ctx) -> str:
+    """Die installierten Paketangaben auf die Release-Fassung bringen.
+
+    28.11.2026: Der Laeufer las die Fassungen nur und meldete Abweichungen — er
+    reparierte sie nicht. Nach jedem Release meldete der Dienst deshalb die
+    alte Fassung (heute dreimal: Repo 0.22.82, Dienst 0.22.80). Er hebt die
+    Version im Repo; die installierte Angabe in den drei Umgebungen bleibt alt,
+    bis jemand nachinstalliert. Dieser Schritt installiert.
+    """
+    falsch = []
+    for python, name in _umgebungen():
+        if not python.exists():
+            falsch.append("%s: Interpreter fehlt (%s)" % (name, python))
+            continue
+        rc, out, err = sh([str(python), "-m", "pip", "install", "--quiet",
+                           "--no-deps", "--no-build-isolation", "-e", str(REPO)],
+                          timeout=600)
+        must(rc == 0, "%s: pip install -e fehlgeschlagen: %s"
+             % (name, (err or out).strip()[-300:]))
+        ist = _venv_version(python)
+        if ist is None:
+            falsch.append("%s: Fassung nach der Installation nicht lesbar" % name)
+        elif ist != ctx.version:
+            falsch.append("%s: %s statt %s" % (name, ist, ctx.version))
+    must(not falsch, "Pakete stimmen nach der Installation nicht: %s"
+         % "; ".join(falsch))
+    return "3 Umgebungen installiert und auf %s geprueft" % ctx.version
+
+
+def step_fassungen(ctx) -> str:
+    """Installierte Fassung in allen Umgebungen und am laufenden Dienst."""
+    umgebungen = _umgebungen()
     falsch = []
     for python, name in umgebungen:
         ist = _venv_version(python)
@@ -565,12 +648,22 @@ def step_fassungen(ctx) -> str:
         raise StepFailed("Dienst antwortet nicht auf %s: %s" % (HEALTHZ, exc))
     must(health.get("status") == "ok",
          "Dienst meldet %r statt ok: %s" % (health.get("status"), health))
-    # /healthz traegt bewusst keine Version (nur status und qdrant, siehe
-    # mcp_server.healthz). Was sich pruefen laesst: der Dienst laeuft, und der
-    # Interpreter, aus dem er laeuft, hat die neue Fassung installiert — das
-    # ist die erste Zeile dieser Pruefung.
-    return ("3 Umgebungen auf %s; Dienst antwortet ok (healthz ohne Versionsfeld)"
-            % ctx.version)
+
+    # Die Fassung des LAUFENDEN Dienstes: nicht ueber /healthz (das nennt keine,
+    # siehe Backlog #13), sondern ueber den MCP-Handschlag. Ohne diese Pruefung
+    # meldet der Dienst nach jedem Release weiter die alte Fassung.
+    basis = HEALTHZ.split("/healthz")[0]
+    try:
+        dienst_version = _mcp_server_version(basis)
+    except Exception as exc:
+        raise StepFailed("Dienst-Fassung nicht lesbar (%s/mcp initialize): %s"
+                         % (basis, exc))
+    must(dienst_version == ctx.version,
+         "der laufende Dienst meldet %r statt %r — er laeuft mit alten "
+         "installierten Angaben (Schritt pakete bzw. Neustart pruefen)"
+         % (dienst_version or "?", ctx.version))
+    return ("3 Umgebungen auf %s; Dienst meldet %s (MCP serverInfo)"
+            % (ctx.version, dienst_version))
 
 
 def step_bilanz(ctx) -> str:
@@ -603,6 +696,9 @@ STEPS = (
      "clawhub package inspect"),
     ("katalog", "Katalog-PR auf die Version (offen oder gemergt)", step_katalog,
      "Release-Pruefer: check_catalog (state=all)"),
+    ("pakete", "installierte Paketangaben auf die Release-Fassung", step_pakete,
+     "pip install --quiet --no-deps --no-build-isolation -e <repo> in .venv, "
+     "Hermes-venv und OpenClaw-venv, danach Fassung je Umgebung pruefen"),
     ("neustart", "Dienst und beide Gateways neu starten", step_neustart,
      "launchctl kickstart -k ai.nexus.serve / ai.hermes.gateway / ai.openclaw.gateway"),
     ("fassungen", "installierte Fassungen und der laufende Dienst", step_fassungen,

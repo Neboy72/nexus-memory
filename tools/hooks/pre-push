@@ -1,0 +1,132 @@
+#!/bin/sh
+# Pre-Push-Gate: kein Push, solange die zuletzt ausgelieferte Version nicht
+# vollstaendig draussen ist (Hermes-Katalog + ClawHub).
+#
+# Warum: 0.22.79 ging mit Repo, Tag und Release raus — Katalog stand auf
+# 0.22.76, ClawHub auf 1.22.77. Aufgefallen ist das nur, weil der Pruefer
+# zufaellig von Hand lief. Dieser Haken ruft ihn auf, bevor etwas das Haus
+# verlaesst, und zwar fuer jede Push-Form (Branch, Tag, --tags): er wertet die
+# uebergebenen Refs gar nicht aus, sondern prueft immer.
+#
+# Geprueft wird die Version auf origin/main — das ist der Stand, der draussen
+# ist — und NICHT die im Arbeitsbaum. So blockiert der Haken auch den Push
+# der naechsten Version, solange die vorige nicht fertig ist.
+#
+# Ueberschreibbar (fuer Tests und fremde Rechner):
+#   NEXUS_RELEASE_CHECK  Pfad zum Pruefer
+#   NEXUS_PYTHON         Interpreter (Vorgabe: python3)
+#   NEXUS_PREPUSH_VERBOSE=1  auch bei Erfolg eine Zeile ausgeben
+#
+# Kein Block, wenn der Pruefer nicht laufen kann (kein Netz, Werkzeug fehlt,
+# Datei fehlt): dann eine deutliche Warnung und durch. Ein Haken, der bei
+# Netzproblemen blockt, wird umgangen und ist dann wertlos.
+set -u
+
+repo=$(git rev-parse --show-toplevel 2>/dev/null) || exit 0
+# Kein fester Benutzerpfad im oeffentlichen Repo (Pruefer: "privat: benutzer").
+checker=${NEXUS_RELEASE_CHECK:-$HOME/DeepSeek Bot/tools/nexus-release-check.py}
+python=${NEXUS_PYTHON:-python3}
+
+# ── Privat-Abgleich (Nebo, 06.12.2026 — Regel Nr. 1) ────────────────────────
+# Laeuft ZUERST: Nichts aus dem privaten Gedaechtnis darf das Haus verlassen,
+# auch nicht, wenn das Release-Gate ohnehin meckern wuerde. Die Refs-Eingabe
+# wird einmal gelesen; das Release-Gate braucht sie nicht (es prueft immer).
+# Fail-closed: fehlt der Pruefer, geht nichts raus.
+# Abschaltbar NUR fuer Tests: NEXUS_PRIVAT_ABGLEICH=0
+if [ "${NEXUS_PRIVAT_ABGLEICH:-1}" != "0" ]; then
+  eingabe=$(cat)
+  pruefer=${NEXUS_PRIVAT_PRUEFER:-$HOME/.hermes/scripts/privat-abgleich.py}
+  if [ ! -f "$pruefer" ]; then
+    echo "" >&2
+    echo "pre-push  BLOCKIERT: Privat-Abgleich fehlt ($pruefer)." >&2
+    echo "  Ohne diese Pruefung geht nichts raus (Regel Nr. 1)." >&2
+    exit 1
+  fi
+  neu=$(git rev-parse refs/remotes/origin/main 2>/dev/null || true)
+  printf '%s\n' "$eingabe" | while read -r lref sha rref rsha; do
+    case "$rref" in "(delete)") continue ;; esac
+    case "$sha" in ""|*0000000000000000000000000000000000000000) continue ;; esac
+    if [ -n "${rsha:-}" ] && [ "$rsha" != "0000000000000000000000000000000000000000" ] \
+       && git cat-file -e "$rsha" 2>/dev/null; then
+      bereich="$rsha..$sha"
+    elif [ -n "$neu" ]; then
+      basis=$(git merge-base "$neu" "$sha" 2>/dev/null) || basis="$sha^"
+      bereich="$basis..$sha"
+    else
+      bereich="$sha^..$sha"
+    fi
+    for c in $(git rev-list "$bereich" 2>/dev/null); do
+      if ! "$python" "$pruefer" --git-commit "$c" --still; then
+        echo "" >&2
+        echo "pre-push  BLOCKIERT: Commit $c enthaelt privates Material (siehe oben)." >&2
+        echo "  Regel Nr. 1: nichts Privates veroeffentlichen." >&2
+        exit 1
+      fi
+    done
+  done || exit 1
+fi
+
+warn() { echo "" >&2; echo "pre-push  WARNUNG: $*" >&2; }
+
+version=$(git show origin/main:pyproject.toml 2>/dev/null \
+          | sed -n 's/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' | head -1)
+if [ -z "$version" ]; then
+  warn "Version auf origin/main nicht lesbar — Release-Gate uebersprungen (Push nicht blockiert)."
+  exit 0
+fi
+
+if [ ! -f "$checker" ]; then
+  warn "Pruefer nicht gefunden: $checker — Release-Gate uebersprungen (Push nicht blockiert)."
+  exit 0
+fi
+if ! command -v "$python" >/dev/null 2>&1; then
+  warn "Interpreter '$python' nicht gefunden — Release-Gate uebersprungen (Push nicht blockiert)."
+  exit 0
+fi
+
+out=$("$python" "$checker" "$version" --nur katalog,clawhub 2>&1)
+rc=$?
+
+# Zusammenfassung des Pruefers: "  FEHLT: <Gruppe> / <Name> — <Detail>"
+fails=$(printf '%s\n' "$out" | sed -n 's/^[[:space:]]*FEHLT:[[:space:]]*//p')
+
+if [ "$rc" -eq 2 ]; then
+  warn "Pruefer konnte nicht messen (kein Netz oder Werkzeug fehlt) — Push nicht blockiert."
+  printf '%s\n' "$out" | grep -E 'NICHT PRUEFBAR|Pruefung abgebrochen|Pruefung fehlgeschlagen' | head -3 >&2
+  exit 0
+fi
+if [ "$rc" -ne 0 ] && [ "$rc" -ne 1 ]; then
+  warn "Pruefer endete mit Code $rc — Push nicht blockiert."
+  printf '%s\n' "$out" | tail -3 >&2
+  exit 0
+fi
+
+# Jede FEHLT-Zeile haelt den Push auf. "ClawHub / Source Commit" ist seit dem
+# 27.11.2026 ein echter Riegel: der Pruefer vergleicht das Paket gegen den
+# Commit hinter dem Tag v<version>, nicht mehr gegen HEAD — damit ist die
+# Zeile auch dann gruen, wenn der Arbeitsbaum weiter vorne steht.
+blocking=$(printf '%s\n' "$fails")
+
+if [ -z "$fails" ]; then
+  [ "${NEXUS_PREPUSH_VERBOSE:-0}" = "1" ] && \
+    echo "pre-push  OK: $version ist vollstaendig veroeffentlicht." >&2
+  exit 0
+fi
+
+patch=$(printf '%s' "$version" | awk -F. '{print $3}')
+echo "" >&2
+echo "pre-push  BLOCKIERT: $version (Stand auf origin/main) ist nicht vollstaendig veroeffentlicht." >&2
+printf '%s\n' "$blocking" | sed 's/^/  FEHLT: /' >&2
+echo "" >&2
+todo=""
+if printf '%s\n' "$blocking" | grep -q '^Katalog /'; then
+  todo="Katalog-PR auf $version stellen"
+fi
+if printf '%s\n' "$blocking" | grep -q '^ClawHub /'; then
+  todo="${todo:+$todo und }ClawHub auf 1.22.$patch mit Source Ref v$version bringen"
+fi
+[ -z "$todo" ] && todo="die genannten Punkte beheben"
+echo "Zu tun: $todo." >&2
+echo "Dann nachpruefen: python3 \"$checker\" $version --nur katalog,clawhub" >&2
+echo "Umgehen (nur mit Grund): git push --no-verify" >&2
+exit 1

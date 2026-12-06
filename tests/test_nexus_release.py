@@ -15,6 +15,7 @@ festgehalten wird, ist genau das, was ihn von einer Anleitung unterscheidet:
 from __future__ import annotations
 
 import importlib.util
+import json
 import sys
 from pathlib import Path
 
@@ -43,8 +44,8 @@ runner = _load(RUNNER_PATH, "nexus_release")
 def test_step_order_is_the_checklist():
     assert runner.STEP_NAMEN == (
         "vorpruefung", "version", "changelog", "commit", "pin", "push",
-        "tag", "release", "prueflauf", "clawhub", "katalog", "neustart",
-        "fassungen", "bilanz")
+        "tag", "release", "prueflauf", "clawhub", "katalog", "pakete",
+        "neustart", "fassungen", "bilanz")
 
 
 def test_there_is_no_force_and_no_skip_option():
@@ -328,3 +329,71 @@ def test_precheck_stops_on_a_second_failing_test(monkeypatch):
     with pytest.raises(runner.StepFailed) as fehler:
         runner.step_vorpruefung(runner.Ctx(NAECHSTE))
     assert "test_anderer" in str(fehler.value)
+
+
+def test_pakete_installiert_in_allen_drei_umgebungen_und_prueft(monkeypatch):
+    """Der Schritt installiert in JEDER Umgebung und prueft die Fassung danach."""
+    aufrufe = []
+    # Ein echter Interpreter, dreimal unter anderem Namen: die Pruefung
+    # verlangt, dass die Datei existiert (sonst "Interpreter fehlt").
+    echt = runner.REPO / ".venv/bin/python3"
+    monkeypatch.setattr(runner, "_umgebungen", lambda: (
+        (echt, "repo .venv"), (echt, "Hermes-venv"), (echt, "OpenClaw-venv"),
+    ))
+    monkeypatch.setattr(runner, "_venv_version", lambda py: "0.22.82")
+    monkeypatch.setattr(runner, "sh", lambda cmd, **kw: aufrufe.append(cmd) or (0, "", ""))
+    ctx = runner.Ctx("0.22.82")
+    detail = runner.step_pakete(ctx)
+    assert "3 Umgebungen" in detail
+    assert len(aufrufe) == 3, aufrufe
+    for cmd in aufrufe:
+        assert "pip" in cmd and "install" in cmd and "-e" in cmd
+        assert "--no-deps" in cmd and "--no-build-isolation" in cmd
+
+
+def test_pakete_wird_rot_wenn_eine_umgebung_alt_bleibt(monkeypatch):
+    """Weicht eine Umgebung ab, nennt der Schritt sie und beide Fassungen."""
+    echt = runner.REPO / ".venv/bin/python3"
+    monkeypatch.setattr(runner, "_umgebungen", lambda: (
+        (echt, "repo .venv"), (echt, "Hermes-venv"),
+    ))
+    stand = iter(["0.22.82", "0.22.80"])
+    monkeypatch.setattr(runner, "_venv_version", lambda py: next(stand))
+    monkeypatch.setattr(runner, "sh", lambda cmd, **kw: (0, "", ""))
+    with pytest.raises(runner.StepFailed) as fehler:
+        runner.step_pakete(runner.Ctx("0.22.82"))
+    assert "Hermes-venv" in str(fehler.value) and "0.22.80" in str(fehler.value)
+
+
+def test_fassungen_prueft_die_dienst_fassung_ueber_mcp(monkeypatch):
+    """Der Dienst muss die Release-Fassung melden — ueber den MCP-Handschlag."""
+    monkeypatch.setattr(runner, "_umgebungen", lambda: ())
+    monkeypatch.setattr(runner, "_mcp_server_version", lambda base: "0.22.82")
+    antwort = {"status": "ok", "qdrant": True}
+    monkeypatch.setattr(runner.urllib.request, "urlopen",
+                        lambda *a, **k: type("R", (), {
+                            "__enter__": lambda self: self,
+                            "__exit__": lambda self, *e: False,
+                            "read": lambda self: json.dumps(antwort).encode()})())
+    ctx = runner.Ctx("0.22.82")
+    detail = runner.step_fassungen(ctx)
+    assert "MCP serverInfo" in detail, detail
+
+    monkeypatch.setattr(runner, "_mcp_server_version", lambda base: "0.22.80")
+    with pytest.raises(runner.StepFailed) as fehler:
+        runner.step_fassungen(runner.Ctx("0.22.82"))
+    assert "0.22.80" in str(fehler.value) and "0.22.82" in str(fehler.value)
+
+
+def test_venv_version_wird_ausserhalb_des_repos_gemessen(monkeypatch):
+    """Sonst liest `python -c` das veraltete egg-info im Repo statt der venv-Angabe.
+
+    28.11.2026: aus dem Repo gemessen meldeten alle drei Umgebungen 0.22.81,
+    obwohl sie 0.22.82 installiert hatten.
+    """
+    aufrufe = []
+    monkeypatch.setattr(runner, "sh",
+                        lambda cmd, **kw: aufrufe.append(kw) or (0, "0.22.82", ""))
+    echt = runner.REPO / ".venv/bin/python3"
+    assert runner._venv_version(echt) == "0.22.82"
+    assert aufrufe and aufrufe[0].get("cwd") not in (None, str(runner.REPO)), aufrufe
