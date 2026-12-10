@@ -1,3 +1,17 @@
+## [0.22.84] - 2026-12-10
+
+**A service stays a service, and a live one is never deleted.**
+
+Two causes made a service appear as an agent card reading 0 of 0 in the dashboard.
+
+A consumer that only calls `/embed` — a document import, for instance — has no detector and no `config_dir`, so two of the cleanup's three deletion conditions were true for it from the start. Its `last_seen` stood still because `/embed` never refreshed it, so the entry was deleted after the grace period and the next write re-created it without the `kind` label: an agent card instead of a service row.
+
+- `/embed` refreshes the caller's `last_seen` (throttled, fail-open like every telemetry path — a registry problem never fails the embedding request).
+- The cleanup never touches an entry with `kind: service`, however quiet it is. There is no grace period on that exception: deleting a service that holds a valid key is the defect the exception exists to prevent, and a silent line is worse than a wrong one. What the run keeps is reported, so nothing disappears unseen; a service without traffic can appear there as a note, never as a deletion.
+- `enroll()` now sets the label on every enrolment, including a re-enrolment of an existing entry, so a re-enrolled service cannot come back as an agent.
+
+Tests: `tests/test_service_kind.py` — the label, the re-enrolment, the exception, and the counter-check that the same entry without the label is still cleaned up.
+
 ## [0.22.83] - 2026-12-05
 
 **The self-check now checks the embedding path the plugin actually uses — the false "provider unavailable" that switched memory off for the session is gone.**
