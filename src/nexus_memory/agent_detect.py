@@ -867,6 +867,15 @@ AGENT_ROLES = (ROLE_ADMIN, ROLE_WORK, ROLE_KNOW)
 #: Fail-closed: ein Eintrag ohne Aussage darf nicht verwalten.
 DEFAULT_AGENT_ROLE = ROLE_KNOW
 
+# Ein Dienst ist kein Agent (10.12.2026): ein Hintergrundjob wie der
+# Paperless-Import haelt einen eigenen Schluessel, hat aber keinen Detektor,
+# keinen ``config_dir`` und keine Sitzung. Das Dashboard stellt ihn in die
+# schmale Service-Zeile statt auf eine Agentenkarte, die dauerhaft 0/0 zeigt.
+# Das Etikett beschreibt die Bauart des Harness, nicht eine Nutzer-Einstellung.
+KIND_FIELD = "kind"
+KIND_SERVICE = "service"
+SERVICE_NOTE_FIELD = "service_note"
+
 
 def is_selftest() -> bool:
     """True when this process is a self-test, not a real agent access."""
@@ -1200,6 +1209,46 @@ def update_agent_seen(agent_id: Optional[str] = None) -> None:
     update_agent_stats(agent_id)
 
 
+def touch_last_seen(agent_id: str, min_interval_seconds: int = 3600) -> bool:
+    """Refresh ``last_seen`` of an EXISTING registry entry, rate-limited.
+
+    A consumer that only calls a data endpoint (``/embed``) has no detector
+    and no config_dir, so for it two of the three removal conditions in
+    ``cleanup_removed_agents`` are always true. If its ``last_seen`` is not
+    refreshed by actual use, the sweep drops a working agent after
+    ``AGENT_REMOVAL_GRACE_DAYS`` — the entry looks like a corpse while the
+    key is used every day.
+
+    Nothing is created here: an id that is not registered returns False. The
+    write only happens when the stored timestamp is missing or older than
+    ``min_interval_seconds`` (no fsync — this sits on a request path, same
+    reasoning as Nr 451 for ``update_agent_stats``). Returns True only when
+    the registry file was written.
+    """
+    now = datetime.now(timezone.utc)
+    with _registry_lock():
+        registry = _load_registry_unlocked()
+        for agent in registry.get("agents", []):
+            if agent.get("id") != agent_id:
+                continue
+            raw = agent.get("lastSeen") or agent.get("last_seen") or ""
+            try:
+                last_seen = datetime.fromisoformat(raw) if raw else None
+            except Exception:
+                last_seen = None
+            if last_seen is not None and last_seen.tzinfo is None:
+                # Hand-crafted timezone-less values are UTC, exactly as in
+                # ``cleanup_removed_agents`` — no naive/aware mix-up.
+                last_seen = last_seen.replace(tzinfo=timezone.utc)
+            if (last_seen is not None
+                    and (now - last_seen).total_seconds() < min_interval_seconds):
+                return False
+            agent["last_seen"] = now.isoformat()
+            _write_registry_unlocked_nofsync(registry)
+            return True
+        return False
+
+
 # An agent must be undetectable AND have lost its config dir for this many
 # days before the registry treats it as removed (protects against transient
 # detection hiccups and short uninstall/reinstall windows).
@@ -1331,6 +1380,17 @@ def cleanup_removed_agents(grace_days: int = AGENT_REMOVAL_GRACE_DAYS) -> dict:
 
         for agent in registry.get("agents", []):
             aid = agent.get("id", "")
+            # Ein Dienst wird hier NIE angefasst (10.12.2026): der
+            # Paperless-Import hat keinen Detektor und keinen ``config_dir``,
+            # also sind zwei der drei Loeschbedingungen fuer ihn immer wahr —
+            # der Lauf kann ihn nicht von einer Leiche unterscheiden. Ob er
+            # noch lebt, sagt sein Schluessel (und seit 10.12. auch das
+            # fortgeschriebene ``last_seen``), nicht die Erkennung. Ein Dienst
+            # verschwindet damit nur durch eine bewusste Entscheidung im
+            # Dashboard, nie durch Funkstille.
+            if str(agent.get(KIND_FIELD) or "").strip().lower() == KIND_SERVICE:
+                kept.append(aid)
+                continue
             # Review fix (MEDIUM :587): explicitly registered REMOTE agents
             # are never locally detectable and have no config_dir by design
             # (config_dir=None) — both regular cleanup conditions are ALWAYS

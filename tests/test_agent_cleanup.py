@@ -36,6 +36,11 @@ def _write_registry(path, agents):
     path.write_text(json.dumps({"agents": agents}), encoding="utf-8")
 
 
+def _entry(path, agent_id):
+    agents = json.loads(path.read_text(encoding="utf-8"))["agents"]
+    return next(a for a in agents if a["id"] == agent_id)
+
+
 def test_removed_agent_is_cleaned(registry_file, no_detection):
     """Ghost entry (undetected, dir gone, stale) -> removed."""
     _write_registry(registry_file, [{
@@ -117,3 +122,34 @@ def test_detect_error_is_fail_open(registry_file, monkeypatch):
     assert report["status"] == "error"
     ids = [a["id"] for a in agent_detect.load_agents_registry()["agents"]]
     assert ids == ["hermes"]
+
+
+def test_touch_last_seen_saves_detectorless_consumer(registry_file, no_detection):
+    """A pure-/embed consumer (no detector, config_dir None) that keeps
+    working must survive the sweep: its successful use refreshes last_seen.
+    The counter-check — the same entry without a touch is removed — is
+    test_removed_agent_is_cleaned above (same three conditions)."""
+    _write_registry(registry_file, [{
+        "id": "paperless-sync",
+        "config_dir": None,
+        "last_seen": _iso(20),
+    }])
+    assert agent_detect.touch_last_seen("paperless-sync") is True
+    report = agent_detect.cleanup_removed_agents(grace_days=14)
+    assert report["removed"] == []
+    ids = [a["id"] for a in agent_detect.load_agents_registry()["agents"]]
+    assert ids == ["paperless-sync"]
+
+
+def test_touch_last_seen_is_throttled(registry_file):
+    """A second touch inside the interval writes nothing: the timestamp is
+    unchanged and the call reports False."""
+    _write_registry(registry_file, [{
+        "id": "paperless-sync",
+        "config_dir": None,
+        "last_seen": _iso(20),
+    }])
+    assert agent_detect.touch_last_seen("paperless-sync") is True
+    first = _entry(registry_file, "paperless-sync")["last_seen"]
+    assert agent_detect.touch_last_seen("paperless-sync") is False
+    assert _entry(registry_file, "paperless-sync")["last_seen"] == first

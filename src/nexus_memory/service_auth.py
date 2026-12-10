@@ -83,6 +83,18 @@ AGENT_KEY_DIR = "agent_keys"
 #: The dashboard enrols like a plugin (it embeds through the service) but is
 #: not an agent: it never becomes the owner and never shows up in the list.
 DASHBOARD_HARNESS = "dashboard"
+#: Harnesses that enrol like a plugin but are NOT agents: a background job
+#: with a key of its own, no detector, no config_dir, no session. They carry
+#: ``kind: service`` plus a one-line note so the dashboard keeps them in the
+#: narrow service strip instead of a card that forever reads 0/0. The label
+#: describes the harness, not the user's choice — every enrolment re-applies
+#: it (10.12.2026: a re-enrolled paperless import reappeared as an agent card).
+SERVICE_HARNESSES: dict[str, str] = {
+    "paperless-sync": (
+        "Paperless import: reads embeddings here and writes documents "
+        "into the store."
+    ),
+}
 _HARNESS_PATTERN = re.compile(r"[a-z0-9._-]{1,64}")
 
 # What the movement log records about the credential of the CURRENT request.
@@ -610,6 +622,15 @@ def enroll(harness: str, label: str = "") -> dict:
             # der sie im Dashboard gesetzt hat.
             entry[HARNESS_FIELD] = name
             owner = entry.get(_ad.ROLE_FIELD) == _ad.ROLE_ADMIN
+        # Ein Dienst traegt sein Etikett bei JEDER Einschreibung (10.12.2026) —
+        # auch bei einem uebernommenen Eintrag und auch, wenn es jemand
+        # entfernt hat: es beschreibt die Bauart des Harness, nicht seinen
+        # Geschmack. Ohne diese Zeile landet ein Dienst nach jedem Re-Enroll
+        # wieder als Agentenkarte mit 0/0 im Dashboard.
+        service_note = SERVICE_HARNESSES.get(name)
+        if service_note:
+            entry[_ad.KIND_FIELD] = _ad.KIND_SERVICE
+            entry[_ad.SERVICE_NOTE_FIELD] = service_note
         entry[KEY_HASH_FIELD] = digest
         entry[KEY_ISSUED_FIELD] = now
         entry[ENROLLED_AT_FIELD] = now

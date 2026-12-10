@@ -5205,6 +5205,20 @@ def build_serve_app():
                 })
                 await send({"type": "http.response.body", "body": body})
                 return
+            # A caller whose key works is ALIVE. Consumers that only use
+            # /embed (paperless-sync and friends) have no detector and no
+            # config_dir, so without this refresh their last_seen stands
+            # still and cleanup_removed_agents() drops them after
+            # AGENT_REMOVAL_GRACE_DAYS despite daily use. Throttled inside
+            # touch_last_seen; a registry problem must never fail the
+            # embedding request (fail-open, like every telemetry path).
+            if path == "/embed" and not is_legacy:
+                try:
+                    from nexus_memory import agent_detect
+                    agent_detect.touch_last_seen(agent_id)
+                except Exception as exc:
+                    logging.debug("last_seen touch skipped for %s: %s",
+                                  agent_id, exc)
             if headers.get(AGENT_ID_HEADER.encode("ascii")):
                 # Old plugins still send it. It has no effect: the key names
                 # its agent, and a claim cannot outrank a credential.
