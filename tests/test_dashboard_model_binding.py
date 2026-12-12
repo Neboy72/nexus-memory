@@ -55,7 +55,7 @@ import server  # noqa: E402
 from starlette.testclient import TestClient  # noqa: E402
 
 HEADERS = {"X-Nexus-Dashboard": "1"}  # W30-3: local-origin guard
-SECRET = "sk-test-nur-fuer-den-test-123"
+SECRET = "nur-ein-testwert-123"  # kein Schluesselmuster: der Push-Audit soll nicht auf einen Testwert anschlagen
 LOCAL = "http://127.0.0.1:11434/v1"
 
 BASE_CONFIG = """\
