@@ -21,49 +21,50 @@ WURZEL = pathlib.Path(__file__).resolve().parents[1]
 PLUGIN = WURZEL / "plugins" / "memory" / "nexus" / "__init__.py"
 
 
+class _EinbetterAttrappe:
+    """Einbetter im Wirtsprozess — ohne Modell.
+
+    Die vier Tests hier pruefen die asyncio-Verpackung in ``_Embedder.embed``
+    (kein ``asyncio.run`` aus einem laufenden Loop), nicht die Rechenqualitaet
+    eines Modells. Ein echtes Modell im Testprozess ist deshalb nicht nur
+    unnoetig, sondern gefaehrlich: der Windows-Runner brach den ganzen Lauf mit
+    ``fatal exception: code 0xc000001d`` ab, sobald dieser Test dort zum ersten
+    Mal ueberhaupt lief (12.12.2026, Lauf zu 4a6feeb).
+    """
+
+    dim = 8
+    model_name = "test-attrappe"
+
+    async def embed(self, text: str, is_query: bool = True):
+        return [0.5] * self.dim
+
+
 @pytest.fixture(scope="module")
 def embedder():
-    """Der Wirt bettet hier SELBST ein — das ist der Kern, den die Datei prueft.
+    """Der Wirts-Pfad von ``_Embedder.embed``, mit einer Attrappe als Einbetter.
 
-    Seit 15.10.2026 laedt der Wirtsprozess auf Apple Silicon kein
-    Einbettungsmodell mehr: dort waehlt sentence-transformers von selbst "mps",
-    und PyTorch-MPS riss bei zwei gleichzeitigen Einbettungen den GANZEN Prozess
-    mit (neun harte Abbrueche in fuenf Tagen, gemessen im Gateway-Log). Auf
-    Apple Silicon kommt der Vektor deshalb vom lokalen Dienst — im Test laeuft
-    keiner, und die Datei stand dort ohne dieses Flag auf rot, obwohl der
-    Loop-Fehler, um den es geht, im Wirtspfad sitzt. Der Wirt wird hier also
-    ausdruecklich erlaubt (``NEXUS_EMBED_IN_HOST=1``), damit dieselbe Datei auf
-    jeder Maschine denselben Kern prueft. Die Plattform-Regel selbst deckt
-    ``plugins/memory/nexus/test_embed_host_never_loads_model.py`` ab.
+    Gebaut mit ``__new__`` statt ``__init__``: der Konstruktor entscheidet
+    selbst, ob er ein Modell laedt oder den lokalen Dienst startet — beides
+    gehoert nicht in einen Test. Gesetzt werden genau die Attribute, die
+    ``embed`` und ``dim`` lesen.
+
+    Die Plattform-Regel selbst (der Wirt laedt auf Apple Silicon kein Modell)
+    deckt ``plugins/memory/nexus/test_embed_host_never_loads_model.py`` ab.
     """
     if not PLUGIN.exists():
         pytest.skip("Nexus-Plugin nicht vorhanden")
-    # Der entfernte Einbetter ist NICHT das Testobjekt. Exportiert die Shell
-    # eine ``NEXUS_EMBED_SERVICE_URL`` (auf diesem Rechner der Dienst auf der
-    # K16), nimmt das Plugin den Dienstpfad und scheitert dort ohne
-    # Agentenschluessel — der Loop-Fehler, um den es hier geht, waere gar nicht
-    # mehr erreichbar (gemessen 12.12.2026: zehn rote Tests, davon vier hier,
-    # ohne jede Aenderung am Code). Also fuer die Dauer des Tests abstellen und
-    # danach wiederherstellen, genau wie mit ``NEXUS_EMBED_IN_HOST``.
-    zurueck: dict = {}
-    for name in ("NEXUS_EMBED_SERVICE_URL", "NEXUS_SERVICE_AUTH_KEY"):
-        zurueck[name] = os.environ.pop(name, None)
-    vorher = os.environ.get("NEXUS_EMBED_IN_HOST")
-    os.environ["NEXUS_EMBED_IN_HOST"] = "1"
-    try:
-        spec = importlib.util.spec_from_file_location("_nexus_plugin_under_test", PLUGIN)
-        mod = importlib.util.module_from_spec(spec)
-        sys.modules[spec.name] = mod
-        spec.loader.exec_module(mod)
-        yield mod._Embedder()
-    finally:
-        for name, wert in zurueck.items():
-            if wert is not None:
-                os.environ[name] = wert
-        if vorher is None:
-            os.environ.pop("NEXUS_EMBED_IN_HOST", None)
-        else:
-            os.environ["NEXUS_EMBED_IN_HOST"] = vorher
+    spec = importlib.util.spec_from_file_location("_nexus_plugin_under_test", PLUGIN)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    e = mod._Embedder.__new__(mod._Embedder)
+    e._impl = _EinbetterAttrappe()
+    e._service_ok = False
+    e._service_model = ""
+    e._service_dim = 0
+    e._service_process = None
+    e._local_error = ""
+    yield e
 
 
 def test_embed_ohne_laufenden_loop(embedder):
