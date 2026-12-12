@@ -1,3 +1,14 @@
+## [0.22.86] - 2026-12-12
+
+**The checks are green on both systems — this release carries only the test repairs that made it so.**
+
+0.22.85 shipped the dashboard work, but its check run came back red for reasons that had nothing to do with that work. Two test defects were in the way:
+
+- A test fixture wrote the configuration through the text mode. On Windows that turns every `\n` into `\r\n`, so four tests that compare "nothing was touched" byte for byte against the original reported a change that never happened. The fixture writes bytes now; the contract is the bytes.
+- Four embedding tests loaded a real model inside the test process. The Windows runner aborted the whole run with `fatal exception: code 0xc000001d` as soon as they first ran there. They check the asyncio wrapper in `_Embedder.embed`, not the quality of a model, so the fixture now builds the embedder with a stand-in: same check, no model, no service start, identical on all three systems.
+
+Both check jobs are green on this commit: audit (Linux) and audit-windows.
+
 ## [0.22.85] - 2026-12-12
 
 **One model entry feeds both tiles — and a refused save no longer leaves half a binding.**
