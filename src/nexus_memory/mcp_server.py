@@ -715,8 +715,60 @@ def _scope_should(bundle: str) -> list:
     ]
 
 
+_PAPERLESS_CACHE: dict = {}
+
+
+def _paperless_map(kind: str) -> dict:
+    """Paperless-Kennung -> Name (correspondents, document_types, tags).
+
+    Einmal je Stunde geholt, Fehler still: ohne Paperless zeigt die Belegsuche
+    weiter Belegnummern und Titel, nur ohne Absendernamen.
+    """
+    import time as _t
+    import urllib.request as _u
+    url = (os.environ.get("NEXUS_PAPERLESS_URL") or "http://127.0.0.1:8010").rstrip("/")
+    token = os.environ.get("NEXUS_PAPERLESS_TOKEN") or ""
+    if not token:
+        return {}
+    hit = _PAPERLESS_CACHE.get(kind)
+    if hit and _t.time() - hit[0] < 3600:
+        return hit[1]
+    try:
+        req = _u.Request(f"{url}/api/{kind}/?page_size=1000",
+                         headers={"Authorization": f"Token {token}",
+                                  "Accept": "application/json"})
+        with _u.urlopen(req, timeout=5) as resp:
+            data = json.loads(resp.read().decode())
+        mapping = {str(item.get("id")): (item.get("name") or item.get("slug") or "")
+                   for item in data.get("results", [])}
+        _PAPERLESS_CACHE[kind] = (_t.time(), mapping)
+        return mapping
+    except Exception as exc:
+        logging.debug(f"paperless map {kind} unavailable: {exc}")
+        return {}
+
+
+def _excluded_sources() -> list[str]:
+    """Herkunftsklassen, die nicht ins Gedaechtnis gehoeren (Belege).
+
+    ``NEXUS_RECALL_EXCLUDE_SOURCES`` als Komma-Liste, Vorgabe leer. Belege
+    werden nur ueber die Belegsuche gefunden, nie im Auto-Recall: Sie wuerden
+    sonst Plaetze im Kandidatenfenster belegen und die Fakten verdraengen.
+    """
+    raw = os.environ.get("NEXUS_RECALL_EXCLUDE_SOURCES", "")
+    return [part.strip().lower() for part in raw.split(",") if part.strip()]
+
+
+def _excluded_source_conditions() -> list[Any]:
+    return [qmodels.FieldCondition(key="source", match=qmodels.MatchValue(value=s))
+            for s in _excluded_sources()]
+
+
 def _scope_filter(bundle: str) -> Any:
     """Dieselben drei Bedingungen als Qdrant-Filter (ohne ``must``)."""
+    excluded = _excluded_source_conditions()
+    if excluded:
+        return qmodels.Filter(should=_scope_should(bundle), must_not=excluded)
     return qmodels.Filter(should=_scope_should(bundle))
 
 
@@ -730,6 +782,8 @@ def _scope_visible(payload: Any, bundle: str) -> bool:
     """
     if not isinstance(payload, dict):
         return True
+    if str(payload.get("source") or "").lower() in _excluded_sources():
+        return False                     # Belege gehoeren nicht ins Gedaechtnis
     scope = payload.get("scope")
     if scope is None:
         return True                      # Altbestand: kein Feld = gemeinsam
@@ -3035,6 +3089,80 @@ async def handle_list_tools(role: Optional[str] = None) -> list[types.Tool]:
             },
         ),
         types.Tool(
+            name="search_documents",
+            description=(
+                "Search the document archive (Paperless bills, invoices, contracts). "
+                "Documents are NOT part of the agent memory and are never auto-injected: "
+                "use this tool when a question is about papers (tax, spending, contracts). "
+                "Filterable by year, correspondent, document type, tag and amount; "
+                "group_by counts and sum_by sums the extracted totals per year, "
+                "correspondent or type. A document whose total could not be "
+                "extracted has no amount and is counted in without_amount."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "What to look for inside the documents",
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": "Max documents to return (1-25)",
+                        "default": 10,
+                        "minimum": 1,
+                        "maximum": 25,
+                    },
+                    "year_from": {
+                        "type": "integer",
+                        "description": "Only documents from this year on (inclusive)",
+                        "default": None,
+                    },
+                    "year_to": {
+                        "type": "integer",
+                        "description": "Only documents up to this year (inclusive)",
+                        "default": None,
+                    },
+                    "correspondent": {
+                        "type": "string",
+                        "description": "Sender or company, e.g. 'Böttcher'",
+                        "default": "",
+                    },
+                    "document_type": {
+                        "type": "string",
+                        "description": "Exact document type as stored in Paperless",
+                        "default": "",
+                    },
+                    "tag": {
+                        "type": "string",
+                        "description": "Exact Paperless tag",
+                        "default": "",
+                    },
+                    "group_by": {
+                        "type": "string",
+                        "description": "Optional counting: year, correspondent or document_type",
+                        "default": "",
+                    },
+                    "min_amount": {
+                        "type": "number",
+                        "description": "Only documents whose extracted total is at least this (EUR)",
+                    },
+                    "max_amount": {
+                        "type": "number",
+                        "description": "Only documents whose extracted total is at most this (EUR)",
+                    },
+                    "sum_by": {
+                        "type": "string",
+                        "description": ("Sum the extracted document totals, grouped by year, "
+                                        "correspondent or document_type. Returns per group: "
+                                        "count, sum_amount, with_amount, without_amount."),
+                        "default": "",
+                    },
+                },
+                "required": ["query"],
+            },
+        ),
+        types.Tool(
             name="forget",
             description="Delete a specific memory by ID.",
             inputSchema={
@@ -3725,6 +3853,281 @@ async def handle_call_tool(name: str, arguments: dict) -> list[types.TextContent
                 type="text",
                 text=json.dumps({"status": "error", "error": str(e)}),
             )]
+
+    elif name == "search_documents":
+        try:
+            query = str(arguments.get("query") or "").strip()
+            if not query:
+                return [types.TextContent(type="text", text=json.dumps(
+                    {"status": "error", "error": "query is required"}))]
+            limit = min(int(arguments.get("limit") or 10), 25)
+            year_from = arguments.get("year_from")
+            year_to = arguments.get("year_to")
+            group_by = str(arguments.get("group_by") or "").strip().lower()
+            sum_by = str(arguments.get("sum_by") or "").strip().lower()
+            if sum_by not in ("", "year", "correspondent", "document_type"):
+                sum_by = ""
+
+            # Belege sind privat: wer nur oeffentlich lesen darf, bekommt nichts.
+            if ACCESS_HIERARCHY.get(_caller_max_level(), 0) < ACCESS_HIERARCHY.get("private", 3):
+                return [types.TextContent(type="text", text=json.dumps({
+                    "status": "ok", "documents": [], "total": 0,
+                    "note": "documents are private, caller level too low"}))]
+
+            corr_map = _paperless_map("correspondents")
+            type_map = _paperless_map("document_types")
+            tag_map = _paperless_map("tags")
+
+            must = [qmodels.FieldCondition(key="source", match=qmodels.MatchValue(value="paperless"))]
+            correspondent = str(arguments.get("correspondent") or "").strip()
+            if correspondent:
+                # Name -> Paperless-Kennung, sonst bleibt es ein Worttreffer.
+                wanted = correspondent.lower()
+                corr_ids = [k for k, v in corr_map.items() if v.lower() == wanted]
+                if corr_ids:
+                    must.append(qmodels.FieldCondition(
+                        key="correspondent", match=qmodels.MatchValue(value=int(corr_ids[0]))))
+                else:
+                    must.append(qmodels.FieldCondition(
+                        key="correspondent", match=qmodels.MatchText(text=correspondent)))
+            # Paperless speichert document_type und tags als ZAHL (Kennung).
+            # Ein Name ("Rechnung") oder eine Zahl ("1") wird hier aufgeloest;
+            # sonst traefe der Filter nie und die Antwort waere still leer.
+            doc_type = str(arguments.get("document_type") or "").strip()
+            if doc_type:
+                type_id = None
+                if doc_type.isdigit():
+                    type_id = int(doc_type)
+                else:
+                    hits_type = [k for k, v in type_map.items()
+                                 if str(v).lower() == doc_type.lower()]
+                    if hits_type:
+                        type_id = int(hits_type[0])
+                if type_id is None:
+                    return [types.TextContent(type="text", text=json.dumps({
+                        "status": "error",
+                        "error": f"unknown document_type {doc_type!r}",
+                        "known_document_types": sorted(set(type_map.values())),
+                    }, ensure_ascii=False))]
+                must.append(qmodels.FieldCondition(
+                    key="document_type", match=qmodels.MatchValue(value=type_id)))
+            tag = str(arguments.get("tag") or "").strip()
+            if tag:
+                tag_id = None
+                if tag.isdigit():
+                    tag_id = int(tag)
+                else:
+                    hits_tag = [k for k, v in tag_map.items()
+                                if str(v).lower() == tag.lower()]
+                    if hits_tag:
+                        tag_id = int(hits_tag[0])
+                if tag_id is None:
+                    return [types.TextContent(type="text", text=json.dumps({
+                        "status": "error",
+                        "error": f"unknown tag {tag!r}",
+                    }, ensure_ascii=False))]
+                must.append(qmodels.FieldCondition(
+                    key="tags", match=qmodels.MatchValue(value=tag_id)))
+
+            # Betragsgrenzen. Belege ohne erkannten Betrag fallen dabei
+            # zwangslaeufig heraus; das ist gewollt und nicht still.
+            min_amount = arguments.get("min_amount")
+            max_amount = arguments.get("max_amount")
+            if min_amount is not None or max_amount is not None:
+                try:
+                    low = float(min_amount) if min_amount is not None else None
+                    high = float(max_amount) if max_amount is not None else None
+                    must.append(qmodels.FieldCondition(
+                        key="amount", range=qmodels.Range(gte=low, lte=high)))
+                except (TypeError, ValueError):
+                    return [types.TextContent(type="text", text=json.dumps(
+                        {"status": "error",
+                         "error": "min_amount/max_amount must be numbers"}))]
+
+            vector = await store._embed(query)
+            kwargs: dict[str, Any] = {
+                "collection_name": COLLECTION_NAME,
+                "query": vector,
+                # Beim Summieren zaehlt der ganze gefilterte Bestand, nicht
+                # nur die ersten Treffer, sonst waere jede Summe zu klein.
+                "limit": 4000 if sum_by else max(limit * 8, 400),
+                "query_filter": qmodels.Filter(must=must),
+                "with_payload": True,
+            }
+            if getattr(store, "vector_name", None):
+                kwargs["using"] = store.vector_name
+            response = store.client.query_points(**kwargs)
+
+            def _doc_date(payload: dict) -> str:
+                raw = payload.get("created")
+                if isinstance(raw, (int, float)) and raw > 0:
+                    from datetime import datetime as _dt, timezone as _tz
+                    try:
+                        return _dt.fromtimestamp(float(raw), tz=_tz.utc).strftime("%Y-%m-%d")
+                    except Exception:
+                        return ""
+                raw = raw or payload.get("display_text") or ""
+                return str(raw)
+
+            def _year(payload: dict) -> int | None:
+                import re as _re
+                m = _re.search(r"(19|20)\d{2}", _doc_date(payload))
+                return int(m.group(0)) if m else None
+
+            def _group_key(payload: dict, year: int | None) -> str:
+                import re as _re
+                if sum_by == "year" or group_by == "year":
+                    return str(year) if year else "(ohne Datum)"
+                field = sum_by or group_by
+                raw_key = str(payload.get(field) or "")
+                table = corr_map if field == "correspondent" else type_map
+                key = table.get(raw_key, "") or raw_key
+                return key.strip() or "(ohne Angabe)"
+
+            # Beim Summieren zaehlt nur, was zur Frage passt: die Vektorsuche
+            # zieht bei 2688 Belegen auch Nachbarn herein (Strom bei
+            # "Heizoel"), deshalb zusaetzlich ein Wortfilter auf Titel und
+            # Text. Ohne Stichwort im Aufruf summiert es ueber die Filter.
+            import re as _re
+            _STOP = {"alle", "allen", "alles", "auch", "aber", "bei", "bitte",
+                     "dass", "diese", "dieser", "dieses", "eine", "einen",
+                     "einer", "eines", "fuer", "für", "habe", "haben", "immer",
+                     "letzte", "letzten", "nach", "oder", "seit", "sind",
+                     "ueber", "über", "und", "viel", "viele", "von", "vom",
+                     "war", "waren", "was", "welche", "wenn", "wie", "wieder",
+                     "wird", "wurde", "zum", "zur", "zusammen",
+                     # Allgemeine Belegwoerter: dafuer gibt es die Filter
+                     # (document_type, year), sie sollen die Summe nicht
+                     # auf jede Rechnung ausweiten.
+                     "rechnung", "rechnungen", "beleg", "belege", "betrag",
+                     "betraege", "summe", "summen", "kosten", "ausgabe",
+                     "ausgaben", "jahr", "jahre", "monat", "monate"}
+            _stems = []
+            if sum_by:
+                for _w in _re.findall(r"[a-zA-ZäöüÄÖÜß]{4,}", query.lower()):
+                    if _w not in _STOP and _w[:5] not in _stems:
+                        _stems.append(_w[:5])
+
+            # Nicht jedes Stichwort ist gleich viel wert: "Lieferung" steht
+            # auf fast jeder Rechnung, "Heizoel" nur auf wenigen. Deshalb
+            # zaehlt beim Summieren das SELTENSTE Stichwort im Kandidaten-
+            # vorrat; ist auch das zu haeufig, summiert es ueber die Filter.
+            _word_stem = ""
+            if _stems:
+                _seen = {stem: 0 for stem in _stems}
+                for _pt in response.points:
+                    _pl = _pt.payload or {}
+                    _hay = (str(_pl.get("title") or "") + " "
+                            + str(_pl.get("content") or "")).lower()
+                    for _stem in _stems:
+                        if _stem in _hay:
+                            _seen[_stem] += 1
+                _rarest = min(_seen, key=_seen.get)
+                if _seen[_rarest] <= max(50, int(len(response.points) * 0.6)):
+                    _word_stem = _rarest
+
+            # Steht das Stichwort in mindestens drei Titeln, ist der Titel die
+            # engere und bessere Grenze: "Heizoel" im Titel sind Lieferungen,
+            # "Heizoel" im Text sind auch Betriebskosten und Versicherungen.
+            _word_in_title = False
+            if _word_stem:
+                _in_title = sum(
+                    1 for _pt in response.points
+                    if _word_stem in str((_pt.payload or {}).get("title") or "").lower())
+                _word_in_title = _in_title >= 3
+
+            def _matches_words(payload: dict) -> bool:
+                if not _word_stem:
+                    return True
+                if _word_in_title:
+                    return _word_stem in str(payload.get("title") or "").lower()
+                hay = (str(payload.get("title") or "") + " "
+                       + str(payload.get("content") or "")).lower()
+                return _word_stem in hay
+
+            hits, counts, sums = [], {}, {}
+            for point in response.points:
+                payload = point.payload or {}
+                year = _year(payload)
+                if year_from and (year is None or year < int(year_from)):
+                    continue
+                if year_to and (year is None or year > int(year_to)):
+                    continue
+                if group_by in ("year", "correspondent", "document_type"):
+                    if group_by == "year":
+                        key = str(year) if year else ""
+                    else:
+                        raw_key = str(payload.get(group_by) or "")
+                        table = corr_map if group_by == "correspondent" else type_map
+                        key = table.get(raw_key, "") or raw_key
+                    key = key.strip() or "(ohne Angabe)"
+                    counts[key] = counts.get(key, 0) + 1
+                if sum_by:
+                    if not _matches_words(payload):
+                        continue
+                    key = _group_key(payload, year)
+                    entry = sums.setdefault(key, {
+                        "count": 0, "sum_amount": 0.0,
+                        "with_amount": 0, "without_amount": 0})
+                    entry["count"] += 1
+                    amount = payload.get("amount")
+                    if isinstance(amount, (int, float)) and not isinstance(amount, bool):
+                        entry["sum_amount"] += float(amount)
+                        entry["with_amount"] += 1
+                    else:
+                        entry["without_amount"] += 1
+                    _qty = payload.get("quantity")
+                    _unit = str(payload.get("quantity_unit") or "")
+                    if isinstance(_qty, (int, float)) and not isinstance(_qty, bool) and _unit:
+                        _qtys = entry.setdefault("quantities", {})
+                        _qtys[_unit] = round(_qtys.get(_unit, 0.0) + float(_qty), 2)
+                if len(hits) >= limit:
+                    continue
+                amount = payload.get("amount")
+                hits.append({
+                    "doc_id": payload.get("doc_id"),
+                    "title": payload.get("title") or "",
+                    "correspondent": (corr_map.get(str(payload.get("correspondent")))
+                                      or payload.get("correspondent") or ""),
+                    "document_type": (type_map.get(str(payload.get("document_type")))
+                                      or payload.get("document_type") or ""),
+                    "tags": [tag_map.get(str(t), t) for t in (payload.get("tags") or [])],
+                    "created": _doc_date(payload),
+                    "url": payload.get("url") or "",
+                    "amount": round(float(amount), 2) if isinstance(amount, (int, float))
+                              and not isinstance(amount, bool) else None,
+                    "amount_currency": payload.get("amount_currency") or "",
+                    "amount_conf": payload.get("amount_conf") or "",
+                    "quantity": payload.get("quantity"),
+                    "quantity_unit": payload.get("quantity_unit") or "",
+                    "relevance": round(float(getattr(point, "score", 0.0) or 0.0), 3),
+                    "snippet": (payload.get("content") or "")[:400],
+                })
+
+            result = {"status": "ok", "query": query, "documents": hits,
+                      "total": len(hits), "candidates": len(response.points)}
+            if counts:
+                result["groups"] = dict(sorted(counts.items(), key=lambda kv: -(kv[1])))
+            if sums:
+                ordered = sorted(sums.items(), key=lambda kv: kv[0])
+                result["sum_by"] = sum_by
+                if _word_stem:
+                    result["sum_words"] = [_word_stem]
+                result["sums"] = [
+                    dict({"key": key,
+                          "count": val["count"],
+                          "sum_amount": round(val["sum_amount"], 2),
+                          "with_amount": val["with_amount"],
+                          "without_amount": val["without_amount"]},
+                         **({"quantities": val["quantities"]}
+                            if val.get("quantities") else {}))
+                    for key, val in ordered
+                ]
+            return [types.TextContent(type="text", text=json.dumps(result, ensure_ascii=False))]
+        except Exception as exc:
+            logging.warning(f"search_documents failed: {exc}")
+            return [types.TextContent(type="text", text=json.dumps(
+                {"status": "error", "error": str(exc)}))]
 
     elif name == "recall":
         try:

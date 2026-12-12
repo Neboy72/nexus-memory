@@ -41,6 +41,7 @@ FREMD = "8e2cb680-1111-4c7d-9e2f-1a2b3c4d5e6f"
 ALLE_WERKZEUGE = {
     "remember", "recall", "forget", "update", "fact_history", "health",
     "report", "list_reports", "resolve_report",
+    "search_documents",
     "subscribe", "unsubscribe", "list_subscriptions", "backup", "restore",
     "guardrail_check", "guardrail_override", "graph_traverse",
     "find_entities", "get_subgraph", "get_related", "cost_routing_stats",
@@ -49,7 +50,7 @@ ALLE_WERKZEUGE = {
 
 KNOW_WERKZEUGE = {
     "recall", "remember", "health", "guardrail_check", "fact_history",
-    "report", "forget", "update",
+    "report", "forget", "update", "search_documents",
 }
 
 WORK_WERKZEUGE = KNOW_WERKZEUGE | {

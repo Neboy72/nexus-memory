@@ -60,6 +60,9 @@ TOOL_MIN_ROLE = {
     # Melden statt Ueberschreiben (15.11.2026): wer lesen darf, darf seinen
     # Zweifel an einem Eintrag anhaengen — er aendert ihn dabei nicht.
     "report": ROLE_KNOW,
+    # Belege liegen im selben Bestand, sind aber ein eigener Vorrat: lesen
+    # darf jede Stufe, die Zugriffsstufe ``private`` entscheidet zusaetzlich.
+    "search_documents": ROLE_KNOW,
     # forget/update sind fuer alle drei Stufen offen; WELCHE Eintraege,
     # entscheidet is_owner() — nicht diese Tabelle.
     "forget": ROLE_KNOW,
