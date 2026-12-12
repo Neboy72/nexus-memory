@@ -1,3 +1,17 @@
+## [0.22.88] - 2026-12-13
+
+**The exclusion reaches the keyword index, and a count says what it counted.**
+
+0.22.87 kept documents out of the recall by origin, but only on the paths that build a Qdrant filter. The hybrid path builds a keyword index from the same collection and had no such rule, so a document could still arrive by word match; and `group_by` counted the candidate window while `sum_by` counted the filtered set, two numbers that looked alike and meant different things. Both were found in review before rollout, not in production.
+
+- The keyword index skips excluded origins twice: when it reads points and when it builds, so a document cannot come back through the word match either.
+- `group_by` reads the same wide pool as `sum_by`. Both report the pool size as `candidates`, so a count that stops at the pool limit is visible instead of silent.
+- The fulltext path checks the row itself when a hit arrives without a Qdrant payload; a row without a payload used to pass the origin check by default.
+- `tools/nexus_doc_amounts_backfill.py` documents the command that exists (`python tools/nexus_doc_amounts_backfill.py`), not a console script the package never registers.
+- The OpenClaw package declares 1.22.88, so a ClawHub publish carries the version it is approved under instead of repeating 1.22.82 with identical content.
+
+Tests: `tests/test_document_amounts.py` gains the keyword-index filter case (with and without the exclusion list) next to the extraction cases.
+
 ## [0.22.87] - 2026-12-12
 
 **A paper is not a memory: documents stay in the store, but they no longer take the seats that facts need.**
