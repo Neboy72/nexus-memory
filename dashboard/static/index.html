@@ -57,6 +57,8 @@
         </label>
       </div>
       <div class="stat-recall-hint" id="stat-fuel-hint">Sorts old memories with your own AI — a hard monthly cap applies.</div>
+      <button type="button" class="stat-connect-btn" id="fuel-connect-model"
+              style="display:none" onclick="ModelSetup.open()">Connect model</button>
     </div>
     <div class="stat-card stat-card--recall" id="recall-card">
       <div class="stat-value stat-value--name stat-recall-value">
@@ -70,6 +72,8 @@
         </label>
       </div>
       <div class="stat-recall-hint" id="stat-recall-hint">Loading…</div>
+      <button type="button" class="stat-connect-btn" id="recall-connect-model"
+              style="display:none" onclick="ModelSetup.open()">Connect model</button>
     </div>
   </div>
 
@@ -133,6 +137,48 @@
         <button class="insp-close" onclick="ServiceLog.close()">&times;</button>
       </div>
       <div class="insp-overlay__body" id="serviceLogBody"></div>
+    </div>
+  </div>
+
+  <!-- Connect a model: the one form that writes model.default + provider block -->
+  <div class="insp-overlay" id="modelOverlay" role="dialog" aria-label="Connect a model" aria-hidden="true">
+    <div class="insp-overlay__panel model-panel">
+      <div class="insp-overlay__header">
+        <span class="insp-overlay__title">Connect a model</span>
+        <span class="insp-overlay__hint">Optional — Nexus never calls a model on its own.</span>
+        <button class="insp-close" type="button" onclick="ModelSetup.close()">&times;</button>
+      </div>
+      <div class="insp-overlay__body">
+        <p class="model-intro">
+          Memory search and saving already work. A model adds smarter ordering of
+          results and automatic cleanup. It runs on your machine or your account —
+          one call per search.
+        </p>
+        <label class="model-field">
+          <span>Address</span>
+          <input class="insp-input" id="model-base-url" type="url" spellcheck="false" autocomplete="off">
+        </label>
+        <label class="model-field">
+          <span>Key</span>
+          <input class="insp-input" id="model-api-key" type="password" spellcheck="false" autocomplete="new-password">
+          <small>Leave empty for Ollama on this machine.</small>
+        </label>
+        <label class="model-field">
+          <span>Model name</span>
+          <input class="insp-input" id="model-name" type="text" spellcheck="false" autocomplete="off">
+          <small>The name your endpoint expects (for Ollama: the name you pulled).</small>
+        </label>
+        <label class="model-field model-field--check">
+          <input type="checkbox" id="model-fuel-sorting" checked>
+          <span>Also sort old memories with this model</span>
+          <small>Automatic cleanup uses the same model to reorder older memories. Turn off to keep this model only for search ordering.</small>
+        </label>
+        <div class="insp-actions">
+          <button class="insp-btn" type="button" id="model-test-btn" onclick="ModelSetup.test()">Test connection</button>
+          <button class="insp-btn insp-btn--primary" type="button" id="model-save-btn" onclick="ModelSetup.save()">Save</button>
+        </div>
+        <div class="model-status" id="model-status" role="status"></div>
+      </div>
     </div>
   </div>
 

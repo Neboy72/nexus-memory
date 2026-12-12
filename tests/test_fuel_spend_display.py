@@ -29,6 +29,15 @@ if DASH not in sys.path:
 
 import server  # noqa: E402
 
+
+@pytest.fixture(autouse=True)
+def _no_real_nexus_config(monkeypatch, tmp_path):
+    """Keep the developer's ~/.nexus-memory/config.json out of the tile test."""
+    from nexus_memory import fuel_chain  # noqa: E402  (path set by server)
+
+    monkeypatch.setattr(fuel_chain, "NEXUS_CONFIG_PATH", tmp_path / "nexus-config.json")
+
+
 TOTE_ADRESSE = "http://127.0.0.1:59999"
 
 

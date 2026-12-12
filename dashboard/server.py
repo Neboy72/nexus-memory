@@ -65,6 +65,13 @@ _logger = logging.getLogger(__name__)
 
 HERMES_CONFIG_PATH = Path.home() / ".hermes" / "config.yaml"
 
+# The second binding the "Connect a model" form writes: the fuel chain reads
+# its explicit custom station from here when the environment names none
+# (same file and location as chat_wizard._get_config_path()). One form, both
+# tiles — recall ordering reads the Hermes config, memory AI reads this one.
+NEXUS_CONFIG_PATH = Path.home() / ".nexus-memory" / "config.json"
+FUEL_CONFIG_KEY = "fuel"
+
 try:
     from fastapi import Depends, FastAPI, HTTPException, Request
     from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
@@ -488,6 +495,7 @@ def _fuel_status(ollama_base: str | None = None, probe=None) -> dict:
         "provider": "",
         "verified": False,
         "stations": [],
+        "config_error": "",
         "budget_usd": _env_float("NEXUS_FUEL_BUDGET_USD", "5.00"),
         "spent_usd": 0.0,
     }
@@ -755,6 +763,518 @@ async def api_set_settings_rerank(request: Request):
         raise HTTPException(status_code=500, detail=f"write failed: {exc}")
 
     return _load_rerank_state()
+
+
+# ── Model binding (model.default + provider block) ──────────────────────────
+# The reranker (``nexus_memory.reranker.resolve_llm_endpoint``) and the
+# consolidation model (``nexus_memory.consolidation.resolve_consolidation_model``)
+# both read the model from the Hermes config: ``model.default`` plus the block
+# ``providers.<provider>.{base_url,api_key}``. That is the ONE place a form has
+# to write to — no second configuration source is introduced. The key is never
+# returned to the browser and never logged.
+
+MODEL_PROVIDER_NAME = "nexus"  # only used when the config names no provider yet
+LOCAL_MODEL_BASE_URL = "http://127.0.0.1:11434/v1"
+_LOCAL_MODEL_KEY = "ollama"  # placeholder; Ollama ignores it (same as llm_endpoint_config)
+_LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1", "0.0.0.0"}
+
+NO_MODEL_HINT = (
+    "No AI model connected yet — search and saving already work; connecting "
+    "one adds smarter ordering and automatic cleanup."
+)
+
+
+def _validate_model_binding(payload: dict) -> tuple[str, str, str]:
+    """Return ``(base_url, api_key, model)`` or raise ``ValueError`` (-> HTTP 400).
+
+    A key is required for a remote address. On a loopback address an empty key
+    becomes the non-secret placeholder ``ollama`` — local Ollama ignores it, so
+    binding a local model needs nothing but the model name.
+    """
+    values = {}
+    for name in ("base_url", "api_key", "model"):
+        value = payload.get(name, "")
+        if value is None:
+            value = ""
+        if not isinstance(value, str):
+            raise ValueError(f"'{name}' must be a string")
+        values[name] = value.strip()
+
+    base_url = values["base_url"].rstrip("/")
+    model = values["model"]
+    if not model:
+        raise ValueError("model name is required")
+    if not base_url:
+        raise ValueError("address is required")
+    parsed = urlparse(base_url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise ValueError("address must be an http:// or https:// URL")
+
+    api_key = values["api_key"]
+    if not api_key:
+        if (parsed.hostname or "").lower() not in _LOOPBACK_HOSTS:
+            raise ValueError("key is required for a non-local address")
+        api_key = _LOCAL_MODEL_KEY
+    return base_url, api_key, model
+
+
+def _yaml_indent(line: str) -> int:
+    return len(line) - len(line.lstrip(" "))
+
+
+def _yaml_top_block(lines: list[str], key: str) -> tuple[int, int] | None:
+    """``(first, end)`` line indices of a top-level mapping entry, or None."""
+    start = next(
+        (i for i, line in enumerate(lines) if re.match(rf"{re.escape(key)}\s*:", line)),
+        None,
+    )
+    if start is None:
+        return None
+    # A block ends at the next line that starts a top-level key.
+    end = next(
+        (
+            i
+            for i in range(start + 1, len(lines))
+            if lines[i].strip() and not lines[i][:1].isspace()
+        ),
+        len(lines),
+    )
+    return start, end
+
+
+def _yaml_child_indent(lines: list[str], start: int, end: int, parent_indent: int) -> int:
+    """Indent of the block's direct children, or one level deeper when empty."""
+    for i in range(start + 1, end):
+        line = lines[i]
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        indent = _yaml_indent(line)
+        if indent > parent_indent:
+            return indent
+    return parent_indent + 2
+
+
+def _yaml_find_child(
+    lines: list[str], start: int, end: int, key: str, indent: int
+) -> int | None:
+    for i in range(start + 1, end):
+        line = lines[i]
+        if not line.strip() or _yaml_indent(line) != indent:
+            continue
+        if re.match(rf"{re.escape(key)}\s*:", line.lstrip()):
+            return i
+    return None
+
+
+def _yaml_insert_at(lines: list[str], start: int, end: int) -> int:
+    """Insertion point at the end of a block, before trailing blank lines."""
+    at = end
+    while at > start + 1 and not lines[at - 1].strip():
+        at -= 1
+    return at
+
+
+def _yaml_scalar(value: str) -> str:
+    """Quote a value so it can never alter the document's structure."""
+    return json.dumps(str(value))
+
+
+def _yaml_set_child(
+    lines: list[str], start: int, end: int, key: str, value: str
+) -> None:
+    """Set one scalar child of the block at ``lines[start]`` (comments stay)."""
+    indent = _yaml_child_indent(lines, start, end, _yaml_indent(lines[start]))
+    line = f"{' ' * indent}{key}: {_yaml_scalar(value)}\n"
+    existing = _yaml_find_child(lines, start, end, key, indent)
+    if existing is None:
+        lines.insert(_yaml_insert_at(lines, start, end), line)
+    else:
+        lines[existing] = line
+
+
+def _write_model_binding(base_url: str, api_key: str, model: str) -> None:
+    """Write the model binding into the Hermes config, atomically.
+
+    Line-precise like ``_write_rerank_flag``: comments and every foreign key
+    stay untouched. The edited text is re-parsed and compared against the
+    expected document before it replaces the original, so a mis-edit fails
+    closed instead of rewriting the user's config. Only the provider the
+    config already names is written to; a named provider is never repointed.
+    """
+    import yaml
+
+    original_text = (
+        HERMES_CONFIG_PATH.read_text(encoding="utf-8")
+        if HERMES_CONFIG_PATH.exists()
+        else ""
+    )
+    original = yaml.safe_load(original_text) or {}
+    if not isinstance(original, dict):
+        raise ValueError("config is not a mapping")
+    model_block = original.get("model") or {}
+    if not isinstance(model_block, dict):
+        raise ValueError("'model' is not a mapping")
+    providers = original.get("providers") or {}
+    if not isinstance(providers, dict):
+        raise ValueError("'providers' is not a mapping")
+
+    provider = str(model_block.get("provider") or "").strip()
+    if provider.startswith("custom:"):
+        provider_name = provider[len("custom:"):]
+    elif provider:
+        provider_name = provider
+    else:
+        provider_name = MODEL_PROVIDER_NAME
+        provider = f"custom:{MODEL_PROVIDER_NAME}"
+    if not provider_name:
+        raise ValueError("provider name is empty")
+    existing_block = providers.get(provider_name) or {}
+    if not isinstance(existing_block, dict):
+        raise ValueError(f"'providers.{provider_name}' is not a mapping")
+
+    lines = original_text.splitlines(keepends=True)
+    if lines and not lines[-1].endswith(("\n", "\r")):
+        lines[-1] += "\n"
+
+    block = _yaml_top_block(lines, "model")
+    if block is None:
+        lines.append("model:\n")
+        block = (len(lines) - 1, len(lines))
+    _yaml_set_child(lines, *block, "default", model)
+    block = _yaml_top_block(lines, "model")
+    _yaml_set_child(lines, *block, "provider", provider)
+
+    block = _yaml_top_block(lines, "providers")
+    if block is None:
+        lines.append("providers:\n")
+    start, end = _yaml_top_block(lines, "providers")
+    indent = _yaml_child_indent(lines, start, end, 0)
+    found = _yaml_find_child(lines, start, end, provider_name, indent)
+    if found is None:
+        at = _yaml_insert_at(lines, start, end)
+        pad = " " * indent
+        lines[at:at] = [
+            f"{pad}{provider_name}:\n",
+            f"{pad}  base_url: {_yaml_scalar(base_url)}\n",
+            f"{pad}  api_key: {_yaml_scalar(api_key)}\n",
+        ]
+    else:
+        p_end = next(
+            (
+                i
+                for i in range(found + 1, end)
+                if lines[i].strip() and _yaml_indent(lines[i]) <= indent
+            ),
+            end,
+        )
+        _yaml_set_child(lines, found, p_end, "base_url", base_url)
+        p_end = next(
+            (
+                i
+                for i in range(found + 1, end)
+                if lines[i].strip() and _yaml_indent(lines[i]) <= indent
+            ),
+            end,
+        )
+        _yaml_set_child(lines, found, p_end, "api_key", api_key)
+
+    new_text = "".join(lines)
+    expected = dict(original)
+    expected["model"] = {**model_block, "default": model, "provider": provider}
+    expected["providers"] = {
+        **providers,
+        provider_name: {**existing_block, "base_url": base_url, "api_key": api_key},
+    }
+    if yaml.safe_load(new_text) != expected:
+        raise ValueError("model edit did not round-trip; config left untouched")
+
+    HERMES_CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = HERMES_CONFIG_PATH.with_suffix(
+        HERMES_CONFIG_PATH.suffix + f".tmp-{os.getpid()}"
+    )
+    tmp_path.write_text(new_text, encoding="utf-8")
+    tmp_path.chmod(0o600)  # the file now carries an API key
+    os.replace(tmp_path, HERMES_CONFIG_PATH)
+
+
+def _read_nexus_config() -> dict:
+    """Read ``~/.nexus-memory/config.json``; corruption is an explicit error.
+
+    A silent ``{}`` would let the next write overwrite a recoverable file
+    (the same rule chat_wizard follows). A missing file is a fresh install.
+    """
+    if not NEXUS_CONFIG_PATH.exists():
+        return {}
+    try:
+        parsed = json.loads(NEXUS_CONFIG_PATH.read_text(encoding="utf-8"))
+    except Exception:
+        raise ValueError(
+            "config.json is corrupt and was NOT overwritten — fix or delete "
+            "~/.nexus-memory/config.json, then retry")
+    if not isinstance(parsed, dict):
+        raise ValueError(
+            "config.json is not a JSON object and was NOT overwritten")
+    return parsed
+
+
+def _fuel_sorting_enabled() -> bool:
+    """Whether ``config.json`` carries a fuel binding -> the form's checkbox.
+
+    A corrupt file reports ON: the checkbox must not silently opt the user out
+    of a binding that may still be recoverable.
+    """
+    try:
+        return isinstance(_read_nexus_config().get(FUEL_CONFIG_KEY), dict)
+    except ValueError:
+        return True
+
+
+def _write_fuel_binding(base_url: str, api_key: str, model: str, enabled: bool) -> bool:
+    """Write (or remove) the ``fuel`` block in the Nexus config, atomically.
+
+    Only reached when the form's "also sort old memories" checkbox is on;
+    turning it OFF removes the block so a stale credential can never keep
+    driving the fuel chain. The file is mode 600 (it carries a key), a
+    timestamped backup is kept, and a corrupt file is never overwritten.
+    Returns False when nothing had to be written.
+    """
+    original = _read_nexus_config()
+    config = dict(original)
+    if enabled:
+        config[FUEL_CONFIG_KEY] = {
+            "base_url": base_url,
+            "api_key": api_key,
+            "model": model,
+        }
+    else:
+        config.pop(FUEL_CONFIG_KEY, None)
+
+    if not NEXUS_CONFIG_PATH.exists() and not enabled:
+        return False  # fresh install, nothing to write and nothing to remove
+    if config == original:
+        return False  # unchanged: no backup, no rewrite
+    if NEXUS_CONFIG_PATH.exists():
+        backup = NEXUS_CONFIG_PATH.with_suffix(
+            NEXUS_CONFIG_PATH.suffix
+            + f".bak-{datetime.now().strftime('%Y%m%d-%H%M%S')}"
+        )
+        shutil.copy2(NEXUS_CONFIG_PATH, backup)
+        os.chmod(backup, 0o600)  # the backup carries the same key
+
+    NEXUS_CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = NEXUS_CONFIG_PATH.with_suffix(
+        NEXUS_CONFIG_PATH.suffix + f".tmp-{os.getpid()}"
+    )
+    # 0600 from the first byte: the file carries a key.
+    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(json.dumps(config, indent=2) + "\n")
+        handle.flush()
+        os.fsync(handle.fileno())
+    tmp_path.chmod(0o600)
+    os.replace(tmp_path, NEXUS_CONFIG_PATH)
+    return True
+
+
+def _load_model_state() -> dict:
+    """The model binding as the dashboard shows it — one resolver, one truth."""
+    cfg = load_rerank_config(str(HERMES_CONFIG_PATH))
+    configured = bool(cfg.get("llm_configured"))
+    return {
+        "configured": configured,
+        "model": str(cfg.get("llm_model") or ""),
+        "base_url": str(cfg.get("llm_base_url") or ""),
+        "local_base_url": LOCAL_MODEL_BASE_URL,
+        "hint": "" if configured else NO_MODEL_HINT,
+        "fuel_sorting": _fuel_sorting_enabled(),
+    }
+
+
+def _test_model_connection(
+    base_url: str, api_key: str, model: str, timeout: float = 12.0
+) -> tuple[bool, str]:
+    """One real chat-completion call. BLOCKING — call via ``asyncio.to_thread``.
+
+    Returns ``(ok, plain-language message)``. The key never appears in the
+    message (an endpoint-supplied error text is redacted first) and is never
+    logged: only the HTTP status or the transport error is named.
+    """
+    def _redact(text: str) -> str:
+        return text.replace(api_key, "***") if api_key else text
+
+    body = json.dumps(
+        {
+            "model": model,
+            "messages": [{"role": "user", "content": "Reply with the single word: ok"}],
+            "max_tokens": 16,
+            "temperature": 0,
+        }
+    ).encode("utf-8")
+    request = urllib.request.Request(
+        base_url.rstrip("/") + "/chat/completions",
+        data=body,
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+        },
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            data = json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        detail = ""
+        try:
+            payload = json.loads(exc.read().decode("utf-8", "replace"))
+            error = payload.get("error")
+            if isinstance(error, dict):
+                detail = str(error.get("message") or "")
+            elif error:
+                detail = str(error)
+            elif payload.get("message"):
+                detail = str(payload["message"])
+        except Exception:
+            detail = ""
+        detail = _redact(detail.strip())[:200]
+        if exc.code in (401, 403):
+            return False, f"The address answered, but it rejected the key (HTTP {exc.code})."
+        if detail:
+            return False, f"The address answered with HTTP {exc.code}: {detail}"
+        if exc.code == 404:
+            return False, (
+                "The address answered with HTTP 404 — check it; an OpenAI-compatible "
+                "endpoint usually ends in /v1."
+            )
+        return False, f"The address answered with HTTP {exc.code}."
+    except urllib.error.URLError as exc:
+        return False, _redact(f"The address is not reachable ({exc.reason}).")
+    except Exception as exc:
+        return False, f"The test failed ({type(exc).__name__})."
+
+    choices = data.get("choices")
+    if not isinstance(choices, list) or not choices:
+        return False, (
+            "The address answered, but not with a chat completion — is this an "
+            "OpenAI-compatible endpoint?"
+        )
+    return True, f"Connected — {model} answered."
+
+
+@app.get("/api/settings/model")
+async def api_get_settings_model():
+    """The model binding (no key), plus the plain-language hint when none is set."""
+    return await asyncio.to_thread(_load_model_state)
+
+
+@app.post("/api/settings/model/test", dependencies=[Depends(verify_local_mutation)])
+async def api_test_settings_model(request: Request):
+    """Try a real call with the values in the form; the result is the answer.
+
+    A negative result is a successful test (HTTP 200, ``ok: false``); invalid
+    input is a 400. The call is blocking and runs off the event loop.
+    """
+    try:
+        payload = await request.json()
+        if not isinstance(payload, dict):
+            raise ValueError("body must be a JSON object")
+        base_url, api_key, model = _validate_model_binding(payload)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"invalid input: {exc}")
+
+    ok, message = await asyncio.to_thread(
+        _test_model_connection, base_url, api_key, model
+    )
+    return {"ok": ok, "message": message}
+
+
+@app.post("/api/settings/model", dependencies=[Depends(verify_local_mutation)])
+async def api_set_settings_model(request: Request):
+    """Bind a model for BOTH tiles: search ordering and memory AI.
+
+    Validation first (a 400 leaves both files untouched), then a timestamped
+    backup and a line-precise write to the Hermes config that keeps every other
+    key and all comments. Unless ``fuel_sorting`` is false, the same address,
+    key and model are then written as the ``fuel`` block of the Nexus config,
+    which the fuel chain reads at call time (no restart). Both files end up
+    mode 600 — they carry an API key. A corrupt Nexus config fails closed
+    before the Hermes file is touched.
+    """
+    try:
+        payload = await request.json()
+        if not isinstance(payload, dict):
+            raise ValueError("body must be a JSON object")
+        base_url, api_key, model = _validate_model_binding(payload)
+        # Default ON: the whole point of the form is that one entry feeds both
+        # tiles. Only an explicit false removes the fuel binding.
+        fuel_sorting = payload.get("fuel_sorting", True)
+        if not isinstance(fuel_sorting, bool):
+            raise ValueError("'fuel_sorting' must be true or false")
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"invalid input: {exc}")
+
+    # Pre-flight the second destination before touching the first: a corrupt
+    # Nexus config must fail closed here, not after the Hermes write.
+    try:
+        await asyncio.to_thread(_read_nexus_config)
+    except ValueError as exc:
+        raise HTTPException(status_code=500, detail=f"write failed: {exc}")
+
+    # Back up only what exists. A fresh installation (an MCP-only or OpenClaw
+    # setup) may have no Hermes config yet; the write creates it with mode 600
+    # instead of refusing the one button that makes the feature usable.
+    backup: Path | None = None
+    if HERMES_CONFIG_PATH.exists():
+        backup = HERMES_CONFIG_PATH.with_suffix(
+            HERMES_CONFIG_PATH.suffix + f".bak-{datetime.now().strftime('%Y%m%d-%H%M%S')}"
+        )
+        try:
+            shutil.copy2(HERMES_CONFIG_PATH, backup)
+            os.chmod(backup, 0o600)  # the backup carries the same key
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"backup failed: {exc}")
+
+    try:
+        await asyncio.to_thread(_write_model_binding, base_url, api_key, model)
+    except ValueError as exc:
+        # Our own fail-closed verdicts name a key path, never a value.
+        raise HTTPException(status_code=500, detail=f"write failed: {exc}")
+    except Exception as exc:
+        # A YAML parser error quotes the offending line — that line may carry a
+        # credential, so only the exception type is reported.
+        raise HTTPException(status_code=500, detail=f"write failed ({type(exc).__name__})")
+
+    # Second destination: the fuel chain reads this at call time, so the
+    # "Memory AI" tile is served without re-enrolling or restarting.
+    # A failure here rolls the first file back. A binding that one tile accepts
+    # and the other refuses is the one state the caller cannot see and cannot
+    # undo — so the answer is a clean 500 with nothing written.
+    try:
+        await asyncio.to_thread(
+            _write_fuel_binding, base_url, api_key, model, fuel_sorting
+        )
+    except Exception as exc:
+        if isinstance(exc, ValueError):
+            detail = f"write failed: {exc}"
+        else:
+            detail = f"write failed ({type(exc).__name__})"
+        try:
+            if backup is not None:
+                shutil.copy2(backup, HERMES_CONFIG_PATH)
+                os.chmod(HERMES_CONFIG_PATH, 0o600)
+            else:
+                HERMES_CONFIG_PATH.unlink(missing_ok=True)
+        except Exception as rollback_exc:
+            raise HTTPException(
+                status_code=500,
+                detail=(
+                    f"{detail}; the Hermes config could not be restored "
+                    f"({type(rollback_exc).__name__})"
+                ),
+            )
+        raise HTTPException(status_code=500, detail=f"{detail} (Hermes config restored)")
+
+    state = await asyncio.to_thread(_load_model_state)
+    state["saved"] = True
+    return state
 
 
 @app.get("/api/agents")

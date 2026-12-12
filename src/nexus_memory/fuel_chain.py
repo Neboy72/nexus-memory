@@ -10,6 +10,13 @@ cheapness order, skipping dead ones, waiting (fail-safe) if all are closed:
   3. OpenAI-compatible keys  (OPENAI_API_KEY / NOUS_API_KEY / NEXUS_FUEL_BASE+KEY)
   4. all closed              -> None; caller sleeps and retries next tick
 
+The explicit custom station (NEXUS_FUEL_BASE+KEY+MODEL) has a SECOND source:
+the Nexus config (~/.nexus-memory/config.json, key "fuel"), which the dashboard
+form writes. The environment ALWAYS wins when it carries a fuel address or key,
+so existing installs and systemd units behave exactly as before. Config is
+read at CALL time (build_chain), never at import — a form save is visible to
+the running daemon without a restart.
+
 Cost guard: NEXUS_FUEL_BUDGET_USD (default 5.00/month). The tracker counts the
 provider-reported API usage per month in ~/.nexus-memory/fuel_spend.json
 (OpenRouter's actual cost wins when present; otherwise model-specific
@@ -114,6 +121,15 @@ FUEL_BUDGET_USD = _budget_from_env()
 MAX_PER_CALL_USD = _max_per_call_from_env()
 FUEL_STATE = Path(os.environ.get(
     "NEXUS_FUEL_STATE", str(Path.home() / ".nexus-memory" / "fuel_spend.json")))
+
+# Second source for the explicit custom station: the Nexus config the setup
+# form writes (same file/location as chat_wizard._get_config_path()). Read at
+# call time only — never bind its contents at import time.
+NEXUS_CONFIG_PATH = Path.home() / ".nexus-memory" / "config.json"
+
+# Config keys inside the "fuel" object. One place writes them (dashboard
+# server) and one place reads them (here), so both tiles share the binding.
+FUEL_CONFIG_KEY = "fuel"
 
 # Per-model reference prices (USD per 1M tokens, input/output) — used only
 # when the API does not report usage. Keyed by exact model id, lower-case.
@@ -636,6 +652,53 @@ def _ollama_reachable(ollama_base: str, timeout: float = 5) -> bool:
         return False
 
 
+def _fuel_from_nexus_config() -> Tuple[str, str, str, Optional[str]]:
+    """``(base, key, model, error)`` from the Nexus config's ``fuel`` object.
+
+    A missing file or a file without a fuel block is simply "no binding"
+    (``error is None``). An unreadable/corrupt config is an explicit error:
+    the caller must report it, never pretend there is no station. Values are
+    never logged — only the field names and the failure kind.
+    """
+    try:
+        raw = NEXUS_CONFIG_PATH.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return "", "", "", None
+    except Exception as exc:
+        return "", "", "", f"config.json unreadable ({type(exc).__name__})"
+    try:
+        config = json.loads(raw)
+    except Exception:
+        return "", "", "", "config.json is not valid JSON"
+    if not isinstance(config, dict):
+        return "", "", "", "config.json is not a JSON object"
+    fuel = config.get(FUEL_CONFIG_KEY)
+    if fuel is None:
+        return "", "", "", None
+    if not isinstance(fuel, dict):
+        return "", "", "", f"'{FUEL_CONFIG_KEY}' in config.json is not an object"
+    values = [fuel.get(name) for name in ("base_url", "api_key", "model")]
+    if any(value is not None and not isinstance(value, str) for value in values):
+        return "", "", "", f"'{FUEL_CONFIG_KEY}' values in config.json must be strings"
+    base, key, model = (value.strip() if value else "" for value in values)
+    return base, key, model, None
+
+
+def _fuel_binding() -> Tuple[str, str, str, Optional[str]]:
+    """The custom station's ``(base, key, model, error)``.
+
+    The environment wins whenever it names a base OR a key (the historical
+    behavior is kept exactly: a half env door is still no door). Only when the
+    environment carries neither is the Nexus config consulted.
+    """
+    env_base = os.environ.get("NEXUS_FUEL_BASE", "")
+    env_key = os.environ.get("NEXUS_FUEL_KEY", "")
+    env_model = os.environ.get("NEXUS_FUEL_MODEL", "")
+    if env_base or env_key:
+        return env_base, env_key, env_model, None  # env wins, always
+    return _fuel_from_nexus_config()
+
+
 def build_chain(ollama_base: str, ollama_model: str,
                 ollama_generate: Optional[Callable[[str], str]] = None) -> List[Station]:
     """Build the station list in cheapness order. Injected ollama_generate keeps
@@ -669,9 +732,12 @@ def build_chain(ollama_base: str, ollama_model: str,
         stations.append(_openai_compat_station(
             "nous", "https://portal.nousresearch.com/v1", nous_key,
             os.environ.get("NEXUS_FUEL_MODEL_NOUS", "gpt-5.6-luna")))
-    fuel_base = os.environ.get("NEXUS_FUEL_BASE", "")
-    fuel_key = os.environ.get("NEXUS_FUEL_KEY", "")
-    fuel_model = os.environ.get("NEXUS_FUEL_MODEL", "")
+    fuel_base, fuel_key, fuel_model, config_error = _fuel_binding()
+    if config_error:
+        # Honest, not silent: the station is missing because the config could
+        # not be read. station_status() surfaces the same text to the surface.
+        log.warning("fuel: %s — no custom station from the Nexus config",
+                    config_error)
     if fuel_base and fuel_key:  # explicit station always wins its place (after ollama)
         stations.insert(1, _openai_compat_station("custom", fuel_base, fuel_key,
                                                   fuel_model or "gpt-5.6-luna"))
@@ -879,7 +945,8 @@ def station_status(ollama_base: Optional[str] = None,
 
     Stations are listed in the order the chain tries them (cheapness order,
     see build_chain): local Ollama first, then the explicit
-    ``NEXUS_FUEL_BASE``+``NEXUS_FUEL_KEY`` station, then the keyed stations
+    ``NEXUS_FUEL_BASE``+``NEXUS_FUEL_KEY`` station (environment first, else the
+    ``fuel`` block in ``~/.nexus-memory/config.json``), then the keyed stations
     OpenRouter / OpenAI / Nous. Only Ollama is checkable up front; a key
     station is verified at call time, so it is at most "ready", never "open".
 
@@ -900,11 +967,19 @@ def station_status(ollama_base: Optional[str] = None,
         "provider": "",
         "verified": False,
         "stations": [],
+        "config_error": "",       # honest reason when config.json is unusable
     }
     try:
         out["enabled"] = _paid_enabled()
     except Exception:
         pass  # switch unreadable -> keep the default ON (as before)
+
+    # A broken Nexus config must be NAMED, not silently swallowed: otherwise a
+    # user who saved a model sees the same dead tile as someone who saved none.
+    try:
+        out["config_error"] = _fuel_binding()[3] or ""
+    except Exception:
+        pass
 
     base = ollama_base or os.environ.get("NEXUS_OLLAMA_BASE", "http://127.0.0.1:11434")
 

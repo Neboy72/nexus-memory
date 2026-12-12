@@ -28,6 +28,22 @@ footer .star a{color:var(--cyan)}
 <nav><a href="/handbook/index.html">← Handbook</a></nav>
 <h1>Everyday recipes</h1>
 
+<h2>Connect a model</h2>
+<p>Only needed if you want search results re-ordered and old memories sorted. Everything else
+works without it. In the dashboard, press <b>Connect model</b> on either card:</p>
+<ol>
+<li>Leave the address as it is if you run Ollama locally. Otherwise enter your provider's
+OpenAI-compatible address (ending in <code>/v1</code>).</li>
+<li>Leave the key empty for local Ollama. For a cloud provider, paste your key — it is stored
+in a file only your user can read (permissions 600), never in logs.</li>
+<li>Enter the model name exactly as the provider knows it (<code>ollama list</code> shows yours).</li>
+<li>Press <b>Test connection</b>. A real call goes out: you either get an answer or a plain
+reason. Nothing is saved when the test fails.</li>
+<li>Press <b>Save</b>. Both cards — Memory AI and Recall Ordering — use it from then on.</li>
+</ol>
+<p>To change or remove it later, open the same form. To use a different model for sorting than
+for search ordering, turn the sorting card off; nothing is deleted.</p>
+
 <h2>Save a memory</h2>
 <p>You rarely do this by hand, your agents call <code>remember</code> when they learn something
 worth keeping. If you want to add something yourself, just tell your agent in plain language:

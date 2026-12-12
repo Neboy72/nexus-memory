@@ -36,6 +36,8 @@ def ohne_tueren(monkeypatch, tmp_path):
     monkeypatch.setenv("NEXUS_FUEL_PAID", "0")
     monkeypatch.setattr(fuel_chain, "FUEL_TOGGLE_PATH", tmp_path / "paid_enabled")
     monkeypatch.setattr(fuel_chain, "FUEL_STATE", tmp_path / "fuel_spend.json")
+    # Second fuel source: a model saved through the dashboard must not leak in.
+    monkeypatch.setattr(fuel_chain, "NEXUS_CONFIG_PATH", tmp_path / "nexus-config.json")
     return monkeypatch
 
 

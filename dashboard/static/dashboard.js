@@ -187,8 +187,24 @@ async function loadStatus() {
       costEl.textContent = f.enabled ? `$${f.spent_usd.toFixed(2)} / $${f.budget_usd.toFixed(2)}` : '—';
       // Beschreibungszeile unter dem Schalter — Betrag aus derselben Quelle wie
       // die Kostenanzeige darüber (NEXUS_FUEL_BUDGET_USD), nicht hartkodiert.
+      // Ohne Station ist die ehrliche Aussage nicht der Preis, sondern dass
+      // nichts sortiert wird und die Suche trotzdem laeuft.
       const hintEl = document.getElementById('stat-fuel-hint');
-      if (hintEl) hintEl.textContent = `Sorts old memories with your own AI — hard $${f.budget_usd.toFixed(2)}/month cap.`;
+      if (hintEl) {
+        // "No AI model connected yet" waere hier zu viel behauptet: eine Kette
+        // ohne Station kann auch heissen, dass ein Modell eingetragen, aber
+        // nicht erreichbar ist. Wahr ist in beiden Faellen: nichts sortiert.
+        hintEl.textContent = f.config_error
+          ? `Your model settings could not be read — ${f.config_error}. Search works anyway.`
+          : (f.provider
+            ? `Sorts old memories with your own AI — hard $${f.budget_usd.toFixed(2)}/month cap.`
+            : 'Nothing sorts your memories yet — search works anyway. Connect a model to sort them automatically.');
+      }
+      // Der Knopf erscheint nur, wo wirklich etwas fehlt (und die Kachel an ist).
+      const fuelConnectEl = document.getElementById('fuel-connect-model');
+      if (fuelConnectEl) {
+        fuelConnectEl.style.display = (f.enabled && !f.provider) ? '' : 'none';
+      }
       const toggleEl = document.getElementById('fuel-toggle');
       if (toggleEl) {
         toggleEl.checked = f.enabled;
@@ -235,8 +251,15 @@ document.getElementById('fuel-toggle')?.addEventListener('change', async (e) => 
 
 // ── Recall ordering toggle ──
 async function loadRecallOrdering() {
-  const data = await fetchAPI('/api/settings/rerank');
+  // Zwei Antworten, zwei Aufgaben: /rerank traegt den Schalter,
+  // /settings/model den Klartext-Hinweis (er lebt EINMAL im Server, damit
+  // Kachel und Formular nicht zwei verschiedene Saetze behaupten).
+  const [data, modelState] = await Promise.all([
+    fetchAPI('/api/settings/rerank'),
+    fetchAPI('/api/settings/model'),
+  ]);
   if (!data) return;
+  const configured = modelState ? modelState.configured : data.llm_configured;
   const modelEl = document.getElementById('stat-recall-model');
   const toggle = document.getElementById('recall-toggle');
   const card = document.getElementById('recall-card');
@@ -245,23 +268,31 @@ async function loadRecallOrdering() {
     // Fixed 13px from CSS (DESIGN.md: mono data 11.5-13px) — never shrunk.
     // Angezeigt wird nur der Modellname; die Hermes-Kennung bleibt in
     // title/data-full.
-    const model = modelName(data.llm_model);
-    modelEl.textContent = model.shown;
-    modelEl.title = model.full;
-    modelEl.dataset.full = model.full;
+    if (configured) {
+      const model = modelName(data.llm_model);
+      modelEl.textContent = model.shown;
+      modelEl.title = model.full;
+      modelEl.dataset.full = model.full;
+    } else {
+      modelEl.textContent = 'no model';
+      modelEl.removeAttribute('title');
+      delete modelEl.dataset.full;
+    }
   }
   if (toggle) {
     toggle.checked = data.enabled;
     toggle.disabled = false;
   }
   if (card) {
-    card.classList.toggle('stat-card--warning', !data.llm_configured);
+    card.classList.toggle('stat-card--warning', !configured);
   }
   if (hint) {
-    hint.textContent = data.llm_configured
+    hint.textContent = configured
       ? 'Reordering uses tokens of your own model — one call per search.'
-      : 'Model not configured — old order stays, no calls made.';
+      : (modelState && modelState.hint) || 'No AI model connected yet.';
   }
+  const connectEl = document.getElementById('recall-connect-model');
+  if (connectEl) connectEl.style.display = configured ? 'none' : '';
 }
 
 document.getElementById('recall-toggle')?.addEventListener('change', async (e) => {
@@ -282,6 +313,123 @@ document.getElementById('recall-toggle')?.addEventListener('change', async (e) =
     showToast('Recall toggle failed: ' + err.message, 'error');
     e.target.disabled = false;
   }
+});
+
+// ── Connect a model ──────────────────────────────────────────
+// Ein Eintrag, beide Kacheln: das Formular schreibt dorthin, wo Rerank und
+// Konsolidierung lesen (model.default + providers.<provider>.{base_url,api_key}
+// in der Hermes-Config) UND — mit Haken — in den "fuel"-Block der
+// Nexus-Config, den die Fuel-Kette zur Aufrufzeit liest.
+// Der Schluessel wird nie zurueckgelesen (das Feld ist beim Oeffnen leer) und
+// nie geloggt; Fehler nennen nur HTTP-Status oder Transportfehler.
+const ModelSetup = {
+  async open() {
+    const overlay = document.getElementById('modelOverlay');
+    if (!overlay) return;
+    overlay.classList.add('insp-overlay--open');
+    overlay.setAttribute('aria-hidden', 'false');
+    document.body.style.overflow = 'hidden';
+    this._status('', '');
+    const state = await fetchAPI('/api/settings/model');
+    const base = document.getElementById('model-base-url');
+    const model = document.getElementById('model-name');
+    const key = document.getElementById('model-api-key');
+    const fuel = document.getElementById('model-fuel-sorting');
+    if (base) base.value = (state && state.base_url) || (state && state.local_base_url) || '';
+    if (model) model.value = (state && state.model) || '';
+    if (key) key.value = '';
+    // Default ON; an explicit "off" from an earlier save stays off.
+    if (fuel) fuel.checked = !state || state.fuel_sorting !== false;
+    (model || base)?.focus();
+  },
+
+  close() {
+    const overlay = document.getElementById('modelOverlay');
+    if (overlay) {
+      overlay.classList.remove('insp-overlay--open');
+      overlay.setAttribute('aria-hidden', 'true');
+    }
+    document.body.style.overflow = '';
+  },
+
+  _values() {
+    const value = (id) => (document.getElementById(id)?.value || '').trim();
+    const fuel = document.getElementById('model-fuel-sorting');
+    return {
+      base_url: value('model-base-url'),
+      api_key: value('model-api-key'),
+      model: value('model-name'),
+      // One entry, both tiles: this flag stores the SAME binding for the
+      // Memory AI tile (fuel chain) that recall ordering already gets.
+      fuel_sorting: fuel ? fuel.checked : true,
+    };
+  },
+
+  _status(message, kind) {
+    const el = document.getElementById('model-status');
+    if (!el) return;
+    el.textContent = message;
+    el.className = 'model-status' + (kind ? ' model-status--' + kind : '');
+  },
+
+  // Test und Speichern teilen sich den Weg; beide Antworten nennen den Grund
+  // im Klartext, statt nur "failed" zu sagen.
+  async _post(path) {
+    const res = await fetch(path, {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json', 'X-Nexus-Dashboard': '1'},
+      body: JSON.stringify(this._values()),
+    });
+    let data = {};
+    try { data = await res.json(); } catch (_) { data = {}; }
+    return {res, data};
+  },
+
+  async test() {
+    const btn = document.getElementById('model-test-btn');
+    if (btn) btn.disabled = true;
+    this._status('Testing…', 'busy');
+    try {
+      const {res, data} = await this._post('/api/settings/model/test');
+      if (!res.ok) {
+        this._status(data.detail || `The test could not run (HTTP ${res.status}).`, 'error');
+      } else {
+        this._status(data.message || (data.ok ? 'Connected.' : 'Not connected.'), data.ok ? 'ok' : 'error');
+      }
+    } catch (err) {
+      this._status('The test could not run: ' + err.message, 'error');
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  },
+
+  async save() {
+    const btn = document.getElementById('model-save-btn');
+    if (btn) btn.disabled = true;
+    this._status('Saving…', 'busy');
+    try {
+      const {res, data} = await this._post('/api/settings/model');
+      if (!res.ok) {
+        this._status(data.detail || `Could not save (HTTP ${res.status}).`, 'error');
+        return;
+      }
+      this.close();
+      showToast('Model connected — recall ordering and memory AI can use it now.', 'success');
+      loadRecallOrdering();
+      loadStatus();
+    } catch (err) {
+      this._status('Could not save: ' + err.message, 'error');
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  },
+};
+
+document.getElementById('modelOverlay')?.addEventListener('click', (e) => {
+  if (e.target.id === 'modelOverlay') ModelSetup.close();
+});
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') ModelSetup.close();
 });
 
 // ── Agents ───────────────────────────────────────────────────

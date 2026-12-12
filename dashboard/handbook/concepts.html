@@ -83,6 +83,19 @@ Nothing to configure if you have any one of these running.</p>
 <b>When to use OFF:</b> if you have no Ollama and no keys, or you simply want zero external
 calls. When ON makes sense: you want the auto-sorting and accept a few cents a month.</div>
 
+<h2>🔎 Recall ordering, the second opinion on search</h2>
+<p>When you search, Nexus first collects candidates by meaning and by keyword. <b>Recall ordering</b>
+lets a chat model look at those candidates and put the most useful one on top. It changes the
+<b>order only</b>, never the content, and if the model answers with something unusable the
+search keeps its normal order.</p>
+<table>
+<tr><th>State</th><th>What happens</th></tr>
+<tr><td>OFF (default)</td><td>results keep the order the search found them in. Nothing is sent anywhere.</td></tr>
+<tr><td>ON</td><td>one model call per search, the candidate list is re-ordered. Uses your own model tokens.</td></tr>
+</table>
+<p>It needs a chat model — the same one the <a href="/handbook/howto.html">recipes</a> describe under
+"Connect a model". Without one the switch stays quiet and search works exactly as before.</p>
+
 <h2>🚪 Quality gates, what gets remembered at all</h2>
 <p>Not everything said in a conversation deserves a permanent spot in memory. Nexus checks
 new candidates at the door, like a doorkeeper with four questions:</p>

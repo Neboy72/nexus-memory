@@ -35,6 +35,8 @@ from nexus_memory.fuel_chain import (FuelUnavailableError, budget_exhausted,
 
 def _clean_state(tmp_path, monkeypatch):
     monkeypatch.setattr(fuel_chain, "FUEL_STATE", tmp_path / "fuel.json")
+    # Second fuel source: never read the developer's real Nexus config here.
+    monkeypatch.setattr(fuel_chain, "NEXUS_CONFIG_PATH", tmp_path / "nexus-config.json")
     monkeypatch.setattr(fuel_chain, "FUEL_BUDGET_USD", 1.00)
     monkeypatch.setattr(fuel_chain, "MAX_PER_CALL_USD", 0.01)
     monkeypatch.setattr(fuel_chain, "_persist_failed", False)

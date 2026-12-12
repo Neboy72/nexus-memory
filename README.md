@@ -73,6 +73,22 @@ Older points without either field are normal and stay exactly as they are: no mi
 
 ## 🤖 Quick Start
 
+### What you need
+
+**Required:** Python 3.11+ and a running Qdrant (next section). Nothing else — memory
+search, saving and recall work without an AI model, because embeddings run locally.
+
+**Optional:** a chat model — only if you want search results re-ordered and old memories
+sorted automatically. Without one both features stay quiet and nothing breaks. To connect
+it: open the dashboard → **Connect model** → address (pre-filled for local Ollama), key
+(empty is fine for Ollama), model name → **Test connection** → **Save**. One entry feeds
+both tiles: search ordering reads `model.default` plus a provider block in
+`~/.hermes/config.yaml` (mode 600), and — unless you untick "Also sort old memories" —
+the same address, key and model are stored under `fuel` in `~/.nexus-memory/config.json`
+(mode 600). The Memory AI tile reads that at call time, so no restart is needed. The
+environment still wins: a `NEXUS_FUEL_*` value in the service's environment overrides
+the stored binding.
+
 ### Tell your agent to install it
 
 Send this prompt to any MCP-compatible agent:

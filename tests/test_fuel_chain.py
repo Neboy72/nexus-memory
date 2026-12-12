@@ -14,6 +14,9 @@ from nexus_memory.fuel_chain import (Station, budget_exhausted, build_chain,
 
 def _clean_state(tmp_path, monkeypatch):
     monkeypatch.setattr(fuel_chain, "FUEL_STATE", tmp_path / "fuel.json")
+    # Second fuel source: keep the real ~/.nexus-memory/config.json out of the
+    # test — a model saved through the dashboard must not change these results.
+    monkeypatch.setattr(fuel_chain, "NEXUS_CONFIG_PATH", tmp_path / "nexus-config.json")
     monkeypatch.setattr(fuel_chain, "FUEL_BUDGET_USD", 1.00)
     # Paid stations are opt-IN (catalog review 05.10.2026). These tests exercise
     # the paid path on purpose, so they opt in explicitly instead of relying on

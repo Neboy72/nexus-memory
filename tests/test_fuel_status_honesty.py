@@ -35,6 +35,7 @@ Damit ist der Nulllfall ehrlich: keine Station -> model "" -> die Kachel darf
 KEINEN Modellnamen zeigen.
 """
 
+import json
 import os
 import sys
 
@@ -52,6 +53,15 @@ if DASH not in sys.path:
     sys.path.insert(0, DASH)
 
 import server  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _no_real_nexus_config(monkeypatch, tmp_path):
+    """Keep the developer's ~/.nexus-memory/config.json out of the tile test."""
+    from nexus_memory import fuel_chain  # noqa: E402  (path set by server)
+
+    monkeypatch.setattr(fuel_chain, "NEXUS_CONFIG_PATH", tmp_path / "nexus-config.json")
+
 
 TOTE_ADRESSE = "http://127.0.0.1:59999"   # kein Ollama dahinter
 FUEL_KEYS = ("OPENROUTER_API_KEY", "OPENAI_API_KEY", "NOUS_API_KEY",
@@ -86,6 +96,26 @@ def test_ohne_ollama_und_ohne_schluessel_bleibt_kein_modellname(monkeypatch):
     assert st["provider"] == ""
     assert st["verified"] is False
     assert st["stations"] and st["stations"][0]["state"] == "zu"
+
+
+def test_gespeichertes_modell_erscheint_auf_der_kachel(monkeypatch, tmp_path):
+    """Ein im Formular gespeichertes Modell versorgt die Kachel ohne Neustart."""
+    _ohne_schluessel(monkeypatch)
+    (tmp_path / "nexus-config.json").write_text(
+        json.dumps({"fuel": {
+            "base_url": "https://my.example/v1",
+            "api_key": "cfg-key",
+            "model": "cfg-model",
+        }}),
+        encoding="utf-8",
+    )
+
+    st = _status(ollama_base=TOTE_ADRESSE, probe=lambda name: False)
+
+    assert st["provider"] == "custom", st
+    assert st["model"] == "cfg-model", st
+    assert [s["name"] for s in st["stations"]] == ["ollama", "custom"]
+    assert st["config_error"] == ""
 
 
 def test_offenes_lokales_ollama_gilt_als_geprueft(monkeypatch):

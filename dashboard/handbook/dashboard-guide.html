@@ -45,7 +45,34 @@ footer .star a{color:var(--cyan)}
 <tr><td><b>Embedding Provider</b></td><td>which "fingerprinting" engine is active. Local providers (like Ollama) keep everything on your machine; cloud providers may cost per use but are usually higher quality.</td></tr>
 <tr><td><b>Access Levels</b></td><td>the distribution of public / trusted / private across your memories, your privacy mix at a glance.</td></tr>
 <tr><td><b>Memory AI (Fuel)</b></td><td>which AI currently sorts old memories, and this month's spend against the $5 cap. The switch next to it turns memory-sorting on or off, see <a href="/handbook/concepts.html">Fuel</a> for when to flip it.</td></tr>
+<tr><td><b>Recall Ordering</b></td><td>which model re-orders your search results. One call per search, uses your model's tokens. Without a model the card says so and search keeps its normal order, see <a href="/handbook/concepts.html">Recall ordering</a>.</td></tr>
 </table>
+
+<h2>Connecting a model</h2>
+<p>Both cards above need a chat model. If none is connected the cards say so plainly and
+<b>everything else keeps working</b> — memory, search, saving, all local. The button <b>Connect
+model</b> on the card opens a small form:</p>
+<table>
+<tr><th>Field</th><th>What to put in</th></tr>
+<tr><td>Address</td><td>pre-filled for a local Ollama (<code>http://127.0.0.1:11434/v1</code>). For a cloud provider use its OpenAI-compatible address.</td></tr>
+<tr><td>Key</td><td>empty for local Ollama, your provider key for anything in the cloud.</td></tr>
+<tr><td>Model</td><td>the model name as the provider calls it, e.g. what <code>ollama list</code> shows.</td></tr>
+</table>
+<p><b>Test connection</b> is a real call: it either answers or tells you what failed. <b>Save</b>
+writes the settings to the same place your agent reads its model from, with a backup and
+restrictive permissions first. One entry serves both cards — Fuel and Recall ordering.</p>
+
+<h2>Agents and services</h2>
+<table>
+<tr><th>Badge</th><th>Meaning</th></tr>
+<tr><td><b>PLUGIN + MCP</b></td><td>the agent is wired into its own core (plugin) and also speaks to Nexus directly (MCP). Both paths carry memories to the same brain.</td></tr>
+<tr><td><b>MCP + PLUGIN (Open Code)</b></td><td>same, but the plugin is the Open Code engine, so the badge names it.</td></tr>
+<tr><td><b>LOCAL / REMOTE</b></td><td>whether the agent runs on the machine that hosts the dashboard (local) or somewhere else (remote). The seat badge next to it names that machine.</td></tr>
+<tr><td><b>Access / Role</b></td><td>the two dials per agent: which access level it writes at, and what it is allowed to do.</td></tr>
+</table>
+<p><b>Services</b> is a separate row underneath, not a mixed-in agent: long-running helpers like
+a document sync that only write into memory. They have a name, an id, the machine they run on
+and their counters, but no access dials — a service is not an agent.</p>
 
 <h2>The action bar</h2>
 <table>
