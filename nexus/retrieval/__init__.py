@@ -17,7 +17,7 @@ Requirements: bm25s (pip install bm25s)
 """
 
 from __future__ import annotations
-import json, logging, re
+import json, logging, os, re
 
 from nexus.config import is_success
 from collections import defaultdict
@@ -204,6 +204,27 @@ def _session_bucket(payload: dict, point_id: str) -> str:
     return f"point:{point_id}"
 
 
+def _excluded_sources() -> set[str]:
+    """Herkunftsklassen, die nur auf Zuruf gesucht werden (Belege, nicht Gedaechtnis).
+
+    Konfiguration: NEXUS_RECALL_EXCLUDE_SOURCES als Komma-Liste, Vorgabe leer.
+    Belege (Paperless) sollen weder im Wortindex noch im Vektorvorrat des
+    Gedaechtnisses stehen: Sie belegen sonst Plaetze im 20er-Fenster, fuer das
+    sie nicht gedacht sind, und verdraengen die wenigen Fakten, die zaehlen.
+    """
+    raw = os.environ.get("NEXUS_RECALL_EXCLUDE_SOURCES", "")
+    return {part.strip().lower() for part in raw.split(",") if part.strip()}
+
+
+def _memory_filter() -> dict:
+    """Nur Gedaechtnis-Punkte: type=memory, ohne konfigurierte Beleg-Quellen."""
+    condition: dict = {"must": [{"key": "type", "match": {"value": "memory"}}]}
+    excluded = _excluded_sources()
+    if excluded:
+        condition["must_not"] = [{"key": "source", "match": {"value": s}} for s in sorted(excluded)]
+    return condition
+
+
 class HybridRetriever:
     """Hybrid BM25 + Vector search with RRF and source-tier boosting."""
 
@@ -339,6 +360,13 @@ class HybridRetriever:
             offset = data.get("next_page_offset")
             if offset is None:
                 break
+
+        excluded = _excluded_sources()
+        if excluded:
+            points = [
+                p for p in points
+                if str(((p.get("payload") or {}).get("source") or "")).strip().lower() not in excluded
+            ]
 
         self._ids = []
         self._texts = []
@@ -945,9 +973,7 @@ class HybridRetriever:
             ),
             "limit": top_k,
             "with_payload": True,
-            "filter": {
-                "must": [{"key": "type", "match": {"value": "memory"}}]
-            },
+            "filter": _memory_filter(),
         }
         r = requests.post(
             f"{self.qdrant_url}/collections/{self.collection}/points/search",

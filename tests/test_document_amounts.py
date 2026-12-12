@@ -133,3 +133,25 @@ def test_fulltext_path_skips_documents_too(monkeypatch):
         {"source": "paperless", "scope": "default"}, "default") is False
     assert mcp_server._scope_visible(
         {"source": "memory", "scope": "default"}, "default") is True
+
+# ── Wortindex: Belege auch dort draussen ─────────────────────────────────────
+
+def test_word_index_filter_excludes_documents(monkeypatch):
+    """Der Hybrid-Pfad baut seinen Index aus denselben Punkten: ohne diese
+    Bedingung kaeme ein Beleg ueber den Wortindex zurueck."""
+    import sys as _sys
+    from pathlib import Path as _P
+    root = _P(__file__).resolve().parents[1]
+    pkg = root / "nexus"
+    if str(pkg) not in _sys.path:
+        _sys.path.insert(0, str(pkg))
+
+    from retrieval import _memory_filter
+
+    monkeypatch.setenv("NEXUS_RECALL_EXCLUDE_SOURCES", "paperless")
+    flt = _memory_filter()
+    assert {"key": "type", "match": {"value": "memory"}} in flt["must"]
+    assert flt["must_not"] == [{"key": "source", "match": {"value": "paperless"}}]
+
+    monkeypatch.delenv("NEXUS_RECALL_EXCLUDE_SOURCES", raising=False)
+    assert "must_not" not in _memory_filter()

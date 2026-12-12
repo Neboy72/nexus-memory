@@ -8,9 +8,9 @@ Betrag und ohne Menge. Dieses Skript liest den gespeicherten Text und setzt
 Es schreibt nur Felder, die sich aendern, und laesst Punkte in Ruhe, die
 schon die aktuelle Extraktionsversion tragen (``amounts_extract_v``).
 
-Aufruf:
-    nexus-doc-amounts                      # ein Lauf ueber alle Belege
-    NEXUS_QDRANT_URL=... NEXUS_COLLECTION=... nexus-doc-amounts
+Aufruf (aus dem Repo, mit der Umgebung des Dienstes):
+    python tools/nexus_doc_amounts_backfill.py
+    NEXUS_QDRANT_URL=... NEXUS_COLLECTION=... python tools/nexus_doc_amounts_backfill.py
 
 Gedacht fuer einen systemd-Timer kurz nach dem Paperless-Sync. Ein Lauf
 ueber rund 2.700 Belege dauert wenige Sekunden, weil nur Payload-Felder

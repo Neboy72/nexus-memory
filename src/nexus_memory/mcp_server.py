@@ -2314,7 +2314,7 @@ class MemoryStore:
             # der Aehnlichkeits-Rueckfall bei fehlgeschlagener Anreicherung)
             # keinen Filter mitbringt — fremde Protokolle sind auch fuer einen
             # ausdruecklichen recall() Ballast.
-            if not _scope_visible(r.get("_payload"), bundle):
+            if not _scope_visible(r.get("_payload") or r, bundle):
                 continue
 
             doc_id = r.get("doc_id") or r.get("id")
@@ -3950,7 +3950,7 @@ async def handle_call_tool(name: str, arguments: dict) -> list[types.TextContent
                 "query": vector,
                 # Beim Summieren zaehlt der ganze gefilterte Bestand, nicht
                 # nur die ersten Treffer, sonst waere jede Summe zu klein.
-                "limit": 4000 if sum_by else max(limit * 8, 400),
+                "limit": 4000 if (sum_by or group_by) else max(limit * 8, 400),
                 "query_filter": qmodels.Filter(must=must),
                 "with_payload": True,
             }
