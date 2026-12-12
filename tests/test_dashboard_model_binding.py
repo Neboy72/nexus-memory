@@ -88,7 +88,11 @@ def config_file(tmp_path, monkeypatch):
     ):
         monkeypatch.delenv(name, raising=False)
     path = tmp_path / "config.yaml"
-    path.write_text(BASE_CONFIG, encoding="utf-8")
+    # Byte-genau, nicht ueber den Textmodus: auf Windows uebersetzt write_text
+    # jedes \n in \r\n, und die vier Tests, die "nichts wurde angefasst" gegen
+    # BASE_CONFIG pruefen, verglichen dann \r\n mit \n — der CI-Lauf zu 0.22.85
+    # war genau daran rot (12.12.2026). Die Bytes sind hier der Vertrag.
+    path.write_bytes(BASE_CONFIG.encode("utf-8"))
     path.chmod(0o600)
     monkeypatch.setattr(server, "HERMES_CONFIG_PATH", path)
     return path
