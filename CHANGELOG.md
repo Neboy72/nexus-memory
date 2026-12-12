@@ -1,3 +1,14 @@
+## [0.22.89] - 2026-12-13
+
+**A query spelled without its umlaut finds the same papers.**
+
+`Heizoel` returned nothing while `Heizöl` returned nineteen invoices: the word that narrows a sum was compared letter for letter, so the spelling without the umlaut never matched the stored text. That is the spelling a person types when they do not want to hunt for the key.
+
+- Both sides are folded before the comparison: lower case, `ä ö ü ß` become `ae oe ue ss`, so `Heizoel` and `Heizöl` are one word.
+- A word that appears in no candidate is no longer used as a limit. Before, a stem with zero hits emptied the whole answer, which looked like "no such documents" rather than "the filter was wrong".
+
+Tests: `tests/test_document_amounts.py` covers the extraction and the exclusion; the spelling parity is checked against the live collection in the rollout probe (Heizoel and Heizöl return the same sums).
+
 ## [0.22.88] - 2026-12-13
 
 **The exclusion reaches the keyword index, and a count says what it counted.**
