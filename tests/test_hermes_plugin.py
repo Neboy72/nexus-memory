@@ -69,8 +69,15 @@ def _host_embedder_opted_in(monkeypatch):
     ausdruecklich erlaubt — so prueft dieselbe Datei auf jeder Maschine
     denselben Kern. Die Plattform-Regel selbst deckt
     ``test_embed_host_never_loads_model.py`` ab.
+
+    Der entfernte Einbetter gehoert NICHT dazu: exportiert die Shell eine
+    ``NEXUS_EMBED_SERVICE_URL`` (auf diesem Rechner der Dienst auf der K16),
+    nimmt das Plugin den Dienstpfad und scheitert dort ohne Agentenschluessel —
+    sechs Tests wurden rot, ohne dass am Code etwas kaputt war (12.12.2026).
     """
     monkeypatch.setenv("NEXUS_EMBED_IN_HOST", "1")
+    monkeypatch.delenv("NEXUS_EMBED_SERVICE_URL", raising=False)
+    monkeypatch.delenv("NEXUS_SERVICE_AUTH_KEY", raising=False)
 
 
 @pytest.fixture

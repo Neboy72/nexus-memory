@@ -38,6 +38,16 @@ def embedder():
     """
     if not PLUGIN.exists():
         pytest.skip("Nexus-Plugin nicht vorhanden")
+    # Der entfernte Einbetter ist NICHT das Testobjekt. Exportiert die Shell
+    # eine ``NEXUS_EMBED_SERVICE_URL`` (auf diesem Rechner der Dienst auf der
+    # K16), nimmt das Plugin den Dienstpfad und scheitert dort ohne
+    # Agentenschluessel — der Loop-Fehler, um den es hier geht, waere gar nicht
+    # mehr erreichbar (gemessen 12.12.2026: zehn rote Tests, davon vier hier,
+    # ohne jede Aenderung am Code). Also fuer die Dauer des Tests abstellen und
+    # danach wiederherstellen, genau wie mit ``NEXUS_EMBED_IN_HOST``.
+    zurueck: dict = {}
+    for name in ("NEXUS_EMBED_SERVICE_URL", "NEXUS_SERVICE_AUTH_KEY"):
+        zurueck[name] = os.environ.pop(name, None)
     vorher = os.environ.get("NEXUS_EMBED_IN_HOST")
     os.environ["NEXUS_EMBED_IN_HOST"] = "1"
     try:
@@ -47,6 +57,9 @@ def embedder():
         spec.loader.exec_module(mod)
         yield mod._Embedder()
     finally:
+        for name, wert in zurueck.items():
+            if wert is not None:
+                os.environ[name] = wert
         if vorher is None:
             os.environ.pop("NEXUS_EMBED_IN_HOST", None)
         else:
