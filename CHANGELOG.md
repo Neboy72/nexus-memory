@@ -1,3 +1,18 @@
+## [0.22.87] - 2026-12-12
+
+**A paper is not a memory: documents stay in the store, but they no longer take the seats that facts need.**
+
+Half of the twenty candidates behind one recall were invoices. The papers were never *stored* wrongly; they were *retrieved* wrongly: the candidate window filled up with paper, the relevance filter had nothing left to pick from, and a question about a person's setup answered with a tax bill. Splitting them off into a second collection would have cost a second word index, a second backup chain and a graph whose document edges go dead. Instead the origin label does the splitting: documents carry `source=paperless`, and the recall path excludes that origin before the candidate window exists.
+
+- `NEXUS_RECALL_EXCLUDE_SOURCES` (comma list, default empty) adds a `must_not` on `source` to the recall filter, and the fulltext path applies the same rule in Python — so a reindex that puts documents back into the word index cannot leak them into a prefetch either.
+- New tool `search_documents`: filters by year, correspondent, document type, tag and amount range, counts with `group_by` and sums with `sum_by`. Sums run over the whole filtered set, not over the returned page, and documents whose total could not be extracted are reported as `without_amount` instead of silently counting as zero.
+- `document_amounts` extracts the total from the OCR text in three stages (strong total label, weak label, currency) and never takes a coverage or limit line. A quantity (litres, kWh) is only accepted when the counter-check holds: quantity times unit price has to equal the line total; tank sizes and price-per-litre lines are rejected.
+- `tools/nexus_doc_amounts_backfill.py` writes those fields after the nightly Paperless sync, without re-embedding and without a model call.
+
+Measured on the live instance with `tools/recall_baseline.py` over 40 questions: 27 of 40 first-three hits before, 30 of 40 after (67.5 to 75 percent), zero documents in auto-recall, word index 69,015 to 66,379 entries.
+
+Tests: `tests/test_document_amounts.py` covers the extraction cases that were wrong in the first draft (dates read as amounts, five-digit OCR numbers, coverage sums, tax lines, "noch zu zahlen"), the table-row counter-check, the tank-size rejection, and both exclusion paths (Qdrant filter and fulltext).
+
 ## [0.22.86] - 2026-12-12
 
 **The checks are green on both systems — this release carries only the test repairs that made it so.**
