@@ -748,6 +748,18 @@ def _paperless_map(kind: str) -> dict:
         return {}
 
 
+def _fold(text: str) -> str:
+    """Kleinschreibung ohne Umlaute: "Heizöl" und "Heizoel" sind dasselbe Wort.
+
+    Die Diktat- und Tippgewohnheit schreibt beides; ein Stichwortvergleich, der
+    nur eine Form kennt, verwirft sonst jede passende Zeile.
+    """
+    folded = str(text or "").lower()
+    for umlaut, ersatz in (("ä", "ae"), ("ö", "oe"), ("ü", "ue"), ("ß", "ss")):
+        folded = folded.replace(umlaut, ersatz)
+    return folded
+
+
 def _excluded_sources() -> list[str]:
     """Herkunftsklassen, die nicht ins Gedaechtnis gehoeren (Belege).
 
@@ -4004,7 +4016,7 @@ async def handle_call_tool(name: str, arguments: dict) -> list[types.TextContent
                      "ausgaben", "jahr", "jahre", "monat", "monate"}
             _stems = []
             if sum_by:
-                for _w in _re.findall(r"[a-zA-ZäöüÄÖÜß]{4,}", query.lower()):
+                for _w in _re.findall(r"[a-z]{4,}", _fold(query)):
                     if _w not in _STOP and _w[:5] not in _stems:
                         _stems.append(_w[:5])
 
@@ -4017,13 +4029,13 @@ async def handle_call_tool(name: str, arguments: dict) -> list[types.TextContent
                 _seen = {stem: 0 for stem in _stems}
                 for _pt in response.points:
                     _pl = _pt.payload or {}
-                    _hay = (str(_pl.get("title") or "") + " "
-                            + str(_pl.get("content") or "")).lower()
+                    _hay = _fold(str(_pl.get("title") or "") + " "
+                                 + str(_pl.get("content") or ""))
                     for _stem in _stems:
                         if _stem in _hay:
                             _seen[_stem] += 1
                 _rarest = min(_seen, key=_seen.get)
-                if _seen[_rarest] <= max(50, int(len(response.points) * 0.6)):
+                if 0 < _seen[_rarest] <= max(50, int(len(response.points) * 0.6)):
                     _word_stem = _rarest
 
             # Steht das Stichwort in mindestens drei Titeln, ist der Titel die
@@ -4033,16 +4045,16 @@ async def handle_call_tool(name: str, arguments: dict) -> list[types.TextContent
             if _word_stem:
                 _in_title = sum(
                     1 for _pt in response.points
-                    if _word_stem in str((_pt.payload or {}).get("title") or "").lower())
+                    if _word_stem in _fold((_pt.payload or {}).get("title") or ""))
                 _word_in_title = _in_title >= 3
 
             def _matches_words(payload: dict) -> bool:
                 if not _word_stem:
                     return True
                 if _word_in_title:
-                    return _word_stem in str(payload.get("title") or "").lower()
-                hay = (str(payload.get("title") or "") + " "
-                       + str(payload.get("content") or "")).lower()
+                    return _word_stem in _fold(payload.get("title") or "")
+                hay = _fold(str(payload.get("title") or "") + " "
+                            + str(payload.get("content") or ""))
                 return _word_stem in hay
 
             hits, counts, sums = [], {}, {}
