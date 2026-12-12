@@ -1,3 +1,17 @@
+## [0.22.85] - 2026-12-12
+
+**One model entry feeds both tiles — and a refused save no longer leaves half a binding.**
+
+The dashboard asked for the same address, key and model twice: once for recall ordering, once for Memory AI. Two forms meant two chances to disagree, and a save that wrote the Hermes config but then failed on the Nexus config left one tile on the new model and the other on the old, with nothing but "write failed" to explain it.
+
+- One form, two destinations: the value is written to the Hermes config, where the reranker reads it, and as the `fuel` block of the Nexus config, which the fuel chain reads at call time — no re-enrolment, no restart.
+- A failing second write now rolls the first file back. Both files end up mode 600, every foreign key stays untouched, and a corrupt Nexus config fails closed before either file is written.
+- The handbook and the README describe the single entry and what each tile does with it.
+
+Tests: `tests/test_dashboard_model_binding.py` covers both destinations, the rollback on a failed second write, the fresh-install case without a backup, and a rollback that cannot write — which says so instead of pretending. `tests/test_fuel_config_source.py` pins where the fuel chain reads.
+
+Also in this release: two test files no longer reach for the remote embedder a developer's shell may name. They had gone red on a machine that exports `NEXUS_EMBED_SERVICE_URL`, because the service answers `/healthz` but refuses to embed without an agent key — ten failures with no change in the code.
+
 ## [0.22.84] - 2026-12-10
 
 **A service stays a service, and a live one is never deleted.**
