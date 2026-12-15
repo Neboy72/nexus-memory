@@ -251,7 +251,8 @@ def _embed_content(text: str) -> list[float]:
             return result["embedding"]
         elif _EMBED_PROVIDER == "jina":
             jina_key = os.environ.get("JINA_API_KEY", "")
-            r = requests.post(
+            from nexus_memory.safe_http import requests_post as _safe_post
+            r = _safe_post(
                 "https://api.jina.ai/v1/embeddings",
                 json={"model": "jina-embeddings-v3", "input": [text]},
                 headers={"Authorization": f"Bearer {jina_key}"},

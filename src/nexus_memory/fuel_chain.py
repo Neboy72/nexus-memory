@@ -587,7 +587,8 @@ def _openai_compat_generate(base: str, key: str, model: str, prompt: str,
     req = urllib.request.Request(
         base.rstrip("/") + "/chat/completions", data=body,
         headers={"Content-Type": "application/json", "Authorization": f"Bearer {key}"})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    from nexus_memory.safe_http import open_url as _safe_open
+    with _safe_open(req, timeout=timeout) as resp:
         data = json.loads(resp.read())
         usage = data.get("usage")
         text = data["choices"][0]["message"]["content"] or ""

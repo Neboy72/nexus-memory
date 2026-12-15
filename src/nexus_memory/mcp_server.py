@@ -726,6 +726,7 @@ def _paperless_map(kind: str) -> dict:
     """
     import time as _t
     import urllib.request as _u
+    from nexus_memory.safe_http import open_url as _safe_open
     url = (os.environ.get("NEXUS_PAPERLESS_URL") or "http://127.0.0.1:8010").rstrip("/")
     token = os.environ.get("NEXUS_PAPERLESS_TOKEN") or ""
     if not token:
@@ -737,7 +738,7 @@ def _paperless_map(kind: str) -> dict:
         req = _u.Request(f"{url}/api/{kind}/?page_size=1000",
                          headers={"Authorization": f"Token {token}",
                                   "Accept": "application/json"})
-        with _u.urlopen(req, timeout=5) as resp:
+        with _safe_open(req, timeout=5) as resp:
             data = json.loads(resp.read().decode())
         mapping = {str(item.get("id")): (item.get("name") or item.get("slug") or "")
                    for item in data.get("results", [])}

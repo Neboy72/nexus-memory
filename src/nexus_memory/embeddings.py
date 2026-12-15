@@ -499,10 +499,10 @@ class EmbeddingProvider:
             )
             return result["embedding"]
         if backend == "jina":
-            import requests as _req
+            from nexus_memory.safe_http import requests_post as _safe_post
 
             def _jina_post() -> list:
-                r = _req.post(
+                r = _safe_post(
                     f"{self._client['base_url']}/embeddings",
                     json={"model": self._name, "input": [text]},
                     headers={"Authorization": f"Bearer {self._client['api_key']}"},

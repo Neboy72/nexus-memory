@@ -225,7 +225,8 @@ def _ollama_chat(base_url: str, model: str, prompt: str, api_key: str = "") -> s
         data=json.dumps(body).encode("utf-8"),
         headers=headers,
     )
-    with urllib.request.urlopen(req, timeout=120) as r:
+    from nexus_memory.safe_http import open_url as _safe_open
+    with _safe_open(req, timeout=120) as r:
         resp = json.loads(r.read().decode("utf-8"))
     msg = resp.get("message") or {}
     return msg.get("content") or ""

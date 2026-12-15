@@ -26,6 +26,8 @@ import os
 import urllib.request
 from typing import Any, Dict, List, Optional, Tuple
 
+from nexus_memory.safe_http import open_url as _safe_open
+
 logger = logging.getLogger("nexus.hermes_plugin.rerank")
 
 # Defaults (conservative): rerank only the top pool, return at most this many.
@@ -476,7 +478,7 @@ def _rerank_llm(
             data=body,
             headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
         )
-        with urllib.request.urlopen(req, timeout=90) as resp:
+        with _safe_open(req, timeout=90) as resp:
             data = json.loads(resp.read().decode("utf-8"))
 
         choices = data.get("choices") or [{}]
