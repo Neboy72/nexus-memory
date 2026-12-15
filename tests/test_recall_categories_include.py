@@ -74,3 +74,26 @@ def test_exclude_path_still_rejects_excluded_category():
     session = {"id": "s", "category": "session", "content": "Sitzung"}
     assert nexus_plugin._recall_rule_passes(fact, 0.9, ["session"], None) is True
     assert nexus_plugin._recall_rule_passes(session, 0.9, ["session"], None) is False
+
+
+def test_recall_tool_normalizes_uppercase_and_comma_categories():
+    pts = [
+        _FakePoint("f", {"id": "f", "category": "fact", "content": "Ein Fakt"}),
+        _FakePoint("r", {"id": "r", "category": "rule", "content": "Eine Regel"}),
+        _FakePoint("s", {"id": "s", "category": "session", "content": "Sitzung"}),
+    ]
+    upper = _provider(pts)._recall("frage", limit=5, categories=["FACT"])
+    assert [r["id"] for r in upper] == ["f"]
+    comma = _provider(pts)._recall("frage", limit=5, categories="fact, rule")
+    assert [r["id"] for r in comma] == ["f", "r"]
+
+
+def test_recall_tool_unknown_category_is_an_error_not_silent_empty():
+    import json
+
+    pts = [_FakePoint("f", {"id": "f", "category": "fact", "content": "x"})]
+    aus = _provider(pts).handle_tool_call(
+        "nexus_recall", {"query": "x", "categories": ["fakt"]})
+    daten = json.loads(aus)
+    assert "error" in daten
+    assert "unbekannte Kategorie" in daten["error"]

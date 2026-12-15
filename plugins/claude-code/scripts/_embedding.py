@@ -26,6 +26,11 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+_HERE = Path(__file__).resolve().parent
+if str(_HERE) not in sys.path:
+    sys.path.insert(0, str(_HERE))
+from _safe_http import open_url as _safe_open  # noqa: E402
+
 DEFAULT_SERVE_URL = "http://127.0.0.1:9122"
 
 # Header name MUST match ``nexus_memory.service_auth.AUTH_HEADER``.
@@ -110,7 +115,7 @@ def _enroll() -> str:
             headers={"Content-Type": "application/json",
                      _SERVICE_AUTH_HEADER: install},
         )
-        with urllib.request.urlopen(request, timeout=10) as response:
+        with _safe_open(request, timeout=10) as response:
             payload = json.loads(response.read())
         key = payload.get("key")
         if not isinstance(key, str) or not key.strip():
@@ -174,7 +179,7 @@ def embed_via_serve(text: str, is_query: bool = True) -> "list | None":
                 headers={"Content-Type": "application/json",
                          _SERVICE_AUTH_HEADER: key},
             )
-            with urllib.request.urlopen(req, timeout=15) as resp:
+            with _safe_open(req, timeout=15) as resp:
                 payload = json.loads(resp.read())
         except urllib.error.HTTPError as exc:
             if exc.code == 401 and attempt == 0:
@@ -214,7 +219,7 @@ def embed_via_serve(text: str, is_query: bool = True) -> "list | None":
 def serve_reachable(timeout: float = 2.0) -> bool:
     """Cheap /healthz probe — used by the self-check hook."""
     try:
-        with urllib.request.urlopen(f"{serve_url()}/healthz", timeout=timeout) as resp:
+        with _safe_open(f"{serve_url()}/healthz", timeout=timeout) as resp:
             return 200 <= resp.status < 300
     except Exception:
         return False

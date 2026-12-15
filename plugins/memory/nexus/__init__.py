@@ -251,7 +251,8 @@ def _enroll(base_url: str) -> str:
             base_url + "/enroll", data=body,
             headers={"Content-Type": "application/json",
                      _SERVICE_AUTH_HEADER: install})
-        with urllib.request.urlopen(request, timeout=10) as response:
+        from nexus_memory.safe_http import open_url as _safe_open
+        with _safe_open(request, timeout=10) as response:
             payload = json.loads(response.read().decode("utf-8", "replace"))
         key = payload.get("key")
         if not isinstance(key, str) or not key.strip():
@@ -770,7 +771,8 @@ def _post_embed_attempt(url: str, body: bytes, key: str,
             url, data=body,
             headers={"Content-Type": "application/json",
                      _SERVICE_AUTH_HEADER: key})
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        from nexus_memory.safe_http import open_url as _safe_open
+        with _safe_open(req, timeout=timeout) as resp:
             raw = resp.read()
     except urllib.error.HTTPError as exc:
         # The service answered and refused. Its own error line names why — the
@@ -4417,6 +4419,12 @@ class NexusMemoryProvider:
         a direct caller passes one). It gates the rerank only — the search
         always runs. Without a budget the old behaviour is unchanged.
         """
+        if categories is not None:
+            # Normalisieren (W45): "FACT" und "fact, rule" gelten wie die
+            # Liste; eine unbekannte Kategorie ist ein Fehler, kein stiller
+            # Leerfilter. handle_tool_call macht daraus {"error": ...}.
+            from nexus_memory import recall_policy as _rp
+            categories = _rp.normalize_categories(categories)
         if not self._embedder or not self._qdrant:
             # Fail loud (2026-10-11): without a working provider this used to
             # return [] — indistinguishable from an honest "nothing found".

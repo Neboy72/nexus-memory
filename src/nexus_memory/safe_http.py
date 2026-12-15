@@ -16,7 +16,10 @@ from __future__ import annotations
 import urllib.parse
 import urllib.request
 
-import requests
+try:  # stdlib-only scripts import open_url; requests is only needed below
+    import requests
+except ImportError:  # pragma: no cover - optional for standalone tools
+    requests = None
 
 
 def _origin(url: str):
@@ -58,7 +61,7 @@ _OPENER = None
 _ORIGINAL_URLOPEN = urllib.request.urlopen
 
 
-def open_url(req: urllib.request.Request, timeout):
+def open_url(req: "urllib.request.Request | str", timeout):
     """Open *req* like ``urlopen``, but never across a cross-origin redirect.
 
     ``urllib.request.urlopen`` stays the seam: tests (and embedders) that
@@ -72,22 +75,25 @@ def open_url(req: urllib.request.Request, timeout):
     return _OPENER.open(req, timeout=timeout)
 
 
-class _OriginSafeSession(requests.Session):
-    """A requests Session that strips Authorization on any origin change."""
+if requests is not None:
+    class _OriginSafeSession(requests.Session):
+        """A requests Session that strips Authorization on any origin change."""
 
-    def should_strip_auth(self, old_url, new_url):  # noqa: D102
-        return _origin(old_url) != _origin(new_url)
+        def should_strip_auth(self, old_url, new_url):  # noqa: D102
+            return _origin(old_url) != _origin(new_url)
 
+    _ORIGINAL_REQUESTS_POST = requests.post
+    _requests = requests
 
-_ORIGINAL_REQUESTS_POST = requests.post
+    def requests_post(url: str, **kwargs):
+        """``requests.post`` that never forwards Authorization across origins.
 
-
-def requests_post(url: str, **kwargs):
-    """``requests.post`` that never forwards Authorization across origins.
-
-    A monkeypatched ``requests.post`` stays the seam, as in the other tests.
-    """
-    if requests.post is not _ORIGINAL_REQUESTS_POST:
-        return requests.post(url, **kwargs)
-    with _OriginSafeSession() as session:
-        return session.post(url, **kwargs)
+        A monkeypatched ``requests.post`` stays the seam, as in the other tests.
+        """
+        if _requests.post is not _ORIGINAL_REQUESTS_POST:
+            return _requests.post(url, **kwargs)
+        with _OriginSafeSession() as session:
+            return session.post(url, **kwargs)
+else:  # pragma: no cover - only reached without requests installed
+    def requests_post(url: str, **kwargs):
+        raise RuntimeError("requests ist nicht installiert")

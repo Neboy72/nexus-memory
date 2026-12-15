@@ -102,6 +102,14 @@ def test_ausschluss_als_kommaliste():
     assert recall_policy.normalize_categories("fact") == ("fact",)
 
 
+def test_passes_ist_kleinschreibungs_tolerant():
+    """Auch ein gross geschriebener Filter oder Eintrag trifft sich."""
+    assert recall_policy.passes({"category": "fact"}, categories=["FACT"]) is True
+    assert recall_policy.passes({"category": "FACT"}, categories=["fact"]) is True
+    assert recall_policy.passes({"category": "fact"}, categories=["RULE"]) is False
+    assert recall_policy.passes({"category": "fact"}, exclude=["FACT"]) is False
+
+
 # ── Mindestpunktzahl ─────────────────────────────────────────────────
 
 

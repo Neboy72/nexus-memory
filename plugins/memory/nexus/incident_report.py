@@ -166,6 +166,12 @@ def report_incidents(vorfaelle: List[Dict[str, Any]], *,
     if not schluessel:
         return 0
     gesendet = 0
+    try:
+        from nexus_memory.safe_http import open_url as _safe_open
+    except Exception:
+        # Ohne geschuetzten Opener lieber nicht melden als den Schluessel
+        # einer Weiterleitung mitgeben.
+        return 0
     for start in range(0, len(vorfaelle), 100):
         paket = vorfaelle[start:start + 100]
         daten = json.dumps(paket, ensure_ascii=False).encode("utf-8")
@@ -174,7 +180,7 @@ def report_incidents(vorfaelle: List[Dict[str, Any]], *,
             headers={"Content-Type": "application/json",
                      "x-nexus-service-key": schluessel})
         try:
-            with urllib.request.urlopen(anfrage, timeout=timeout) as antwort:
+            with _safe_open(anfrage, timeout=timeout) as antwort:
                 koerper = json.loads(antwort.read().decode("utf-8") or "{}")
             gesendet += int(koerper.get("stored") or 0)
         except Exception:

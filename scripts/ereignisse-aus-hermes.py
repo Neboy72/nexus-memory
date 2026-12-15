@@ -29,6 +29,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
+from nexus_memory.safe_http import open_url as _safe_open  # noqa: E402
+
 
 def _tool_ergebnis(content):
     """(fehlgeschlagen, fehlertext, hint) — dieselbe Regel wie im Träumen."""
@@ -113,7 +115,7 @@ def main() -> int:
                 headers={"Content-Type": "application/json",
                          "x-nexus-service-key": key})
             try:
-                with urllib.request.urlopen(req, timeout=20) as resp:
+                with _safe_open(req, timeout=20) as resp:
                     antwort = json.loads(resp.read().decode("utf-8"))
                 geschickt += int(antwort.get("stored") or 0)
             except urllib.error.HTTPError as exc:

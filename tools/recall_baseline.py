@@ -41,6 +41,11 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+_SRC = Path(__file__).resolve().parents[1] / "src"
+if str(_SRC) not in sys.path:
+    sys.path.insert(0, str(_SRC))
+from nexus_memory.safe_http import open_url as _safe_open  # noqa: E402
+
 DEFAULT_SERVICE = os.environ.get("NEXUS_SERVICE_URL", "http://127.0.0.1:9122")
 DEFAULT_LIMIT = 10
 TIMEOUT = 30.0
@@ -79,7 +84,7 @@ class McpClient:
             self.url, data=json.dumps(payload).encode("utf-8"),
             headers=headers, method="POST")
         try:
-            with urllib.request.urlopen(request, timeout=self.timeout) as response:
+            with _safe_open(request, timeout=self.timeout) as response:
                 session = response.headers.get("Mcp-Session-Id", "")
                 if expect_session and session:
                     self.session = session
@@ -199,7 +204,7 @@ def config_snapshot(base: str, limit: int, questions: str) -> dict:
         "captured_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
     try:
-        health = json.loads(urllib.request.urlopen(
+        health = json.loads(_safe_open(
             base.rstrip("/") + "/healthz", timeout=5).read().decode("utf-8"))
         snapshot["service_health"] = health
     except Exception as exc:
@@ -212,7 +217,7 @@ def config_snapshot(base: str, limit: int, questions: str) -> dict:
         headers = {"Content-Type": "application/json"}
         if key:
             headers["x-nexus-service-key"] = key
-        answer = json.loads(urllib.request.urlopen(
+        answer = json.loads(_safe_open(
             urllib.request.Request(base.rstrip("/") + "/embed", data=payload,
                                    headers=headers, method="POST"),
             timeout=20).read().decode("utf-8"))
@@ -310,7 +315,7 @@ def embed_query(base: str, key: str, text: str) -> list:
         base.rstrip("/") + "/embed", data=payload, method="POST",
         headers={"Content-Type": "application/json",
                  "x-nexus-service-key": key})
-    with urllib.request.urlopen(request, timeout=60) as response:
+    with _safe_open(request, timeout=60) as response:
         return json.loads(response.read().decode("utf-8"))["embedding"]
 
 
@@ -328,7 +333,7 @@ def collect_vector(base: str, qdrant: str, collection: str, key: str,
     """
     # Benannte Vektoren (die Sammlung traegt genau einen): Qdrant verlangt
     # seinen Namen in der Abfrage, sonst HTTP 400.
-    info = json.loads(urllib.request.urlopen(
+    info = json.loads(_safe_open(
         "%s/collections/%s" % (qdrant.rstrip("/"), collection), timeout=30).read())
     vectors = ((info.get("result") or {}).get("config") or {}).get("params", {}).get("vectors") or {}
     named = [name for name, cfg in vectors.items()
@@ -347,7 +352,7 @@ def collect_vector(base: str, qdrant: str, collection: str, key: str,
             "%s/collections/%s/points/query" % (qdrant.rstrip("/"), collection),
             data=json.dumps(body).encode("utf-8"), method="POST",
             headers={"Content-Type": "application/json"})
-        with urllib.request.urlopen(request, timeout=120) as response:
+        with _safe_open(request, timeout=120) as response:
             roh = json.loads(response.read().decode("utf-8"))["result"]["points"]
         dauer = time.monotonic() - started
         hits = []

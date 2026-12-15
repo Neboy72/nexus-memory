@@ -41,6 +41,10 @@ import urllib.request
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
+_SRC = REPO / "src"
+if str(_SRC) not in sys.path:
+    sys.path.insert(0, str(_SRC))
+from nexus_memory.safe_http import open_url as _safe_open  # noqa: E402
 NOREPLY_NAME = "Nebo"
 NOREPLY_MAIL = "140213942+Neboy72@users.noreply.github.com"
 GH_REPO = "Neboy72/nexus-memory"
@@ -586,7 +590,7 @@ def _mcp_server_version(base: str, timeout: float = 20.0) -> str:
     request = urllib.request.Request(base.rstrip("/") + "/mcp",
                                      data=json.dumps(payload).encode("utf-8"),
                                      headers=headers, method="POST")
-    with urllib.request.urlopen(request, timeout=timeout) as response:
+    with _safe_open(request, timeout=timeout) as response:
         body = response.read().decode("utf-8", "replace")
     if body.lstrip().startswith("event:") or "data:" in body[:40]:
         for line in body.splitlines():
@@ -642,7 +646,7 @@ def step_fassungen(ctx) -> str:
     must(not falsch, "Fassungen stimmen nicht: %s" % "; ".join(falsch))
 
     try:
-        with urllib.request.urlopen(HEALTHZ, timeout=8) as resp:
+        with _safe_open(HEALTHZ, timeout=8) as resp:
             health = json.loads(resp.read().decode("utf-8"))
     except Exception as exc:
         raise StepFailed("Dienst antwortet nicht auf %s: %s" % (HEALTHZ, exc))

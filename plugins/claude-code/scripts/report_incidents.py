@@ -28,6 +28,11 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
 
+_HERE = Path(__file__).resolve().parent
+if str(_HERE) not in sys.path:
+    sys.path.insert(0, str(_HERE))
+from _safe_http import open_url as _safe_open  # noqa: E402
+
 MAX_FEHLERTEXT = 2000
 MAX_MELDUNGEN = 50
 TIMEOUT_S = 4.0
@@ -150,7 +155,7 @@ def report(incidents: Iterable[Dict[str, Any]], *, base: Optional[str] = None,
             headers={"Content-Type": "application/json",
                      "x-nexus-service-key": credential})
         try:
-            with urllib.request.urlopen(request, timeout=timeout) as answer:
+            with _safe_open(request, timeout=timeout) as answer:
                 body = json.loads(answer.read().decode("utf-8") or "{}")
             sent += int(body.get("stored") or 0)
         except Exception:

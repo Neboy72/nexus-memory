@@ -23,6 +23,14 @@ import sys
 import time
 import urllib.request
 
+_SRC = pathlib.Path(__file__).resolve().parents[1] / "src"
+if str(_SRC) not in sys.path:
+    sys.path.insert(0, str(_SRC))
+from nexus_memory.safe_http import open_url as _safe_open  # noqa: E402
+
+SERVE_URL = (os.environ.get("NEXUS_SERVE_URL") or "http://127.0.0.1:9122").rstrip("/")
+_DATA_DIR = os.environ.get("NEXUS_DATA_DIR") or os.path.expanduser("~/.nexus-memory")
+
 QD = "http://127.0.0.1:6333"
 COLLECTION = "nexus_hf"
 STICHPROBE = 2000          # Rohstichprobe aus Qdrant
@@ -33,7 +41,7 @@ PRO_ART = 40
 
 
 def rpc_factory():
-    key = open(os.path.expanduser("~/.nexus-memory/agent_keys/ds-bot.key")).read().strip()
+    key = open(os.path.join(_DATA_DIR, "agent_keys", "ds-bot.key")).read().strip()
     zustand = {"sid": None}
 
     def rpc(method, params):
@@ -45,8 +53,8 @@ def rpc_factory():
         if zustand["sid"]:
             headers["Mcp-Session-Id"] = zustand["sid"]
         body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).encode()
-        req = urllib.request.Request("http://127.0.0.1:9122/mcp", data=body, headers=headers, method="POST")
-        with urllib.request.urlopen(req, timeout=180) as antwort:
+        req = urllib.request.Request(f"{SERVE_URL}/mcp", data=body, headers=headers, method="POST")
+        with _safe_open(req, timeout=180) as antwort:
             zustand["sid"] = antwort.headers.get("Mcp-Session-Id") or zustand["sid"]
             roh = antwort.read().decode()
         zeilen = [z[5:] for z in roh.splitlines() if z.startswith("data: ")]
@@ -136,7 +144,7 @@ def nur_sichtbare(faelle):
         req = urllib.request.Request(f"{QD}/collections/{COLLECTION}/points",
                                      data=json.dumps(body).encode(),
                                      headers={"Content-Type": "application/json"}, method="POST")
-        with urllib.request.urlopen(req, timeout=60) as antwort:
+        with _safe_open(req, timeout=60) as antwort:
             punkte = json.loads(antwort.read())["result"]
     except Exception as fehler:  # noqa: BLE001 — ohne Payloads lieber ungefiltert messen
         print(f"  WARNUNG: Sichtbarkeit nicht pruefbar ({fehler}) — messe ungefiltert.")

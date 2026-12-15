@@ -45,6 +45,10 @@ import urllib.request
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+_SRC = Path(__file__).resolve().parents[1] / "src"
+if str(_SRC) not in sys.path:
+    sys.path.insert(0, str(_SRC))
+from nexus_memory.safe_http import open_url as _safe_open  # noqa: E402
 
 DEFAULT_SERVICE = os.environ.get("NEXUS_SERVICE_URL", "http://127.0.0.1:9133")
 DEFAULT_QDRANT = os.environ.get("NEXUS_QDRANT_URL", "http://127.0.0.1:6333")
@@ -91,12 +95,12 @@ def _post(url: str, body: dict, headers: dict | None = None, timeout: float = 60
     request = urllib.request.Request(
         url, data=json.dumps(body).encode("utf-8"), method="POST",
         headers={"Content-Type": "application/json", **(headers or {})})
-    with urllib.request.urlopen(request, timeout=timeout) as response:
+    with _safe_open(request, timeout=timeout) as response:
         return json.loads(response.read().decode("utf-8"))
 
 
 def _get(url: str, timeout: float = 60.0):
-    with urllib.request.urlopen(url, timeout=timeout) as response:
+    with _safe_open(url, timeout=timeout) as response:
         return json.loads(response.read().decode("utf-8"))
 
 

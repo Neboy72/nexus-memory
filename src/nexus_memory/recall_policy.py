@@ -178,10 +178,13 @@ def passes(item: dict, *, categories: Optional[Iterable[str]] = None,
     """
     kategorie = effective_category(item)
     if categories:
-        if kategorie not in set(categories):
+        erlaubt = {str(c).strip().lower() for c in categories}
+        if kategorie not in erlaubt:
             return False
-    if exclude and kategorie in set(exclude):
-        return False
+    if exclude:
+        verboten = {str(c).strip().lower() for c in exclude}
+        if kategorie in verboten:
+            return False
     if min_score is not None:
         wert = relevance(item)
         if wert is not None:
