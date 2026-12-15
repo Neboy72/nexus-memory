@@ -587,3 +587,72 @@ def test_a_failed_rollback_says_so_instead_of_pretending(
     detail = response.json()["detail"]
     assert "could not be restored" in detail
     assert SECRET not in detail
+
+
+def test_the_test_button_never_forwards_the_key_across_a_redirect(client, config_file):
+    """Ein 302 auf einen anderen Server darf den Bearer-Schluessel nicht mitnehmen.
+
+    urllib kopiert auf die Weiterleitung jeden Header; der Test-Knopf lief
+    frueher an safe_http vorbei.
+    """
+    seen: list = []
+
+    class Recorder(BaseHTTPRequestHandler):
+        def do_POST(self):  # noqa: N802 - stdlib naming
+            length = int(self.headers.get("Content-Length") or 0)
+            self.rfile.read(length)
+            seen.append(dict(self.headers))
+            body = json.dumps({"choices": [{"message": {"content": "ok"}}]}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        do_GET = do_POST
+
+        def log_message(self, *_args):
+            pass
+
+    second = ThreadingHTTPServer(("127.0.0.1", 0), Recorder)
+    threading.Thread(target=second.serve_forever, daemon=True).start()
+
+    class Redirect(BaseHTTPRequestHandler):
+        def _redirect(self):  # noqa: D102
+            self.send_response(302)
+            self.send_header(
+                "Location",
+                f"http://127.0.0.1:{second.server_address[1]}/v1/chat/completions",
+            )
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        do_POST = _redirect
+        do_GET = _redirect
+
+        def log_message(self, *_args):
+            pass
+
+    first = ThreadingHTTPServer(("127.0.0.1", 0), Redirect)
+    threading.Thread(target=first.serve_forever, daemon=True).start()
+    try:
+        response = client.post(
+            "/api/settings/model/test",
+            headers=HEADERS,
+            json={
+                "base_url": f"http://127.0.0.1:{first.server_address[1]}/v1",
+                "api_key": SECRET,
+                "model": "m",
+            },
+        )
+    finally:
+        first.shutdown()
+        first.server_close()
+        second.shutdown()
+        second.server_close()
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["ok"] is False
+    assert SECRET not in body["message"]
+    assert seen == []

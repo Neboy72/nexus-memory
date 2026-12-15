@@ -14,8 +14,38 @@ import os
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
+
+
+class _SameOriginRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Weiterleitung nur innerhalb derselben Origin — sonst ginge der Schluessel mit.
+
+    urllib kopiert auf die neue Anfrage jeden Header ausser content-length und
+    content-type. Ein 302 auf einen anderen Server bekaeme so ``x-nexus-service-key``.
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: D102
+        target = urllib.parse.urljoin(req.full_url, newurl)
+        if _origin(req.full_url) != _origin(target):
+            return None
+        return super().redirect_request(req, fp, code, msg, headers, target)
+
+
+def _origin(url: str):
+    parts = urllib.parse.urlsplit(url)
+    scheme = (parts.scheme or "").lower()
+    try:
+        port = parts.port
+    except ValueError:
+        port = None
+    if port is None:
+        port = {"http": 80, "https": 443}.get(scheme)
+    return (scheme, (parts.hostname or "").lower(), port)
+
+
+_OPEN = urllib.request.build_opener(_SameOriginRedirectHandler())
 
 BASE = (sys.argv[1] if len(sys.argv) > 1 else os.environ.get("NEXUS_BASE_URL", "http://127.0.0.1:9122")).rstrip("/")
 KEY_FILE = Path(
@@ -40,7 +70,7 @@ def _enroll(install_key: str) -> str:
         method="POST",
     )
     try:
-        with urllib.request.urlopen(request, timeout=10) as response:
+        with _OPEN.open(request, timeout=10) as response:
             return json.loads(response.read().decode("utf-8")).get("key", "") or ""
     except Exception:
         return ""
@@ -68,7 +98,7 @@ def post(path: str, body: dict, timeout: float = 120.0) -> tuple[int, dict, str]
         f"{BASE}{path}", data=json.dumps(body).encode("utf-8"), headers=headers(), method="POST"
     )
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with _OPEN.open(request, timeout=timeout) as response:
             text = response.read().decode("utf-8", "replace")
             session = response.headers.get("mcp-session-id")
             if session:
@@ -99,7 +129,7 @@ def rpc(body: dict) -> dict:
 def main() -> int:
     print(f"base: {BASE}")
     print(f"key file: {KEY_FILE} (exists: {KEY_FILE.exists()}, len: {len(KEY)})")
-    with urllib.request.urlopen(f"{BASE}/healthz", timeout=5) as response:
+    with _OPEN.open(f"{BASE}/healthz", timeout=5) as response:
         print("healthz:", response.read().decode("utf-8", "replace"))
 
     rpc(

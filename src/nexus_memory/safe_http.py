@@ -7,8 +7,9 @@ a redirect to another origin is refused before the new request is sent.
 Why: ``urllib.request.urlopen`` follows redirects and copies every header
 except ``content-length``/``content-type`` onto the new request, so a 302 to
 another server would receive the token. ``requests`` strips the header on a
-host change, but keeps it on an http->https upgrade or a port change and
-still follows the redirect; its origin comparison is stricter here.
+host or port change, but deliberately keeps it on an http->https upgrade of
+the default port and still follows the redirect; its origin comparison is
+stricter here.
 """
 from __future__ import annotations
 
@@ -38,6 +39,18 @@ class _SameOriginRedirectHandler(urllib.request.HTTPRedirectHandler):
         target = urllib.parse.urljoin(req.full_url, newurl)
         if _origin(req.full_url) != _origin(target):
             return None  # urllib turns this into an HTTPError (302)
+        method = req.get_method()
+        if code in (307, 308) and method not in ("GET", "HEAD"):
+            # urllib only follows 307/308 for GET/HEAD; for a POST it raises
+            # instead of keeping the method and body as the codes require.
+            return urllib.request.Request(
+                target,
+                data=req.data,
+                headers=dict(req.headers),
+                method=method,
+                origin_req_host=req.origin_req_host,
+                unverifiable=True,
+            )
         return super().redirect_request(req, fp, code, msg, headers, target)
 
 

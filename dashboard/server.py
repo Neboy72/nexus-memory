@@ -59,6 +59,7 @@ from nexus_memory.agent_detect import (
     cleanup_removed_agents,
 )
 from nexus_memory.reranker import load_rerank_config
+from nexus_memory.safe_http import open_url as _safe_open
 from nexus_memory import service_log
 
 _logger = logging.getLogger(__name__)
@@ -430,7 +431,7 @@ def _service_agent_key(force: bool = False) -> str:
         data=json.dumps({"harness": "dashboard",
                          "label": "Nexus Dashboard"}).encode("utf-8"),
         headers=headers)
-    with urllib.request.urlopen(req, timeout=10) as resp:
+    with _safe_open(req, timeout=10) as resp:
         payload = json.loads(resp.read().decode("utf-8"))
     key = payload.get("key")
     if not isinstance(key, str) or not key.strip():
@@ -451,7 +452,7 @@ def _service_embed(text: str) -> list:
         req = urllib.request.Request(f"{SERVICE_URL}/embed", data=body,
                                      headers=headers)
         try:
-            with urllib.request.urlopen(req, timeout=30) as resp:
+            with _safe_open(req, timeout=30) as resp:
                 payload = json.loads(resp.read().decode("utf-8"))
             break
         except urllib.error.HTTPError as exc:
@@ -1119,7 +1120,11 @@ def _test_model_connection(
         },
     )
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        # Kein Authorization-Header an eine fremde Origin bei einer Weiterleitung
+        # (gleiche Regel wie in nexus_memory.safe_http).
+        from nexus_memory.safe_http import open_url as _safe_open
+
+        with _safe_open(request, timeout=timeout) as response:
             data = json.loads(response.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
         detail = ""
