@@ -1,3 +1,13 @@
+## [0.22.90] - 2026-12-15
+
+**A confirmation is no longer overruled by a lowercase letter, a category filter includes, and no credential follows a redirect.**
+
+- `nexus_recall(categories=[...])` is an include filter again: the list was handed to the exclusion parameter, so asking for facts returned everything but facts.
+- A rule confirmed at the terminal is accepted even when its text starts lowercase; the confirmation now wins over the form heuristic.
+- The Paperless token and five other credentials no longer travel with a redirect to another origin: calls with an Authorization header go through redirect-safe helpers that allow only same-origin redirects.
+
+Tests: `tests/test_recall_categories_include.py`, `tests/test_redirect_auth_leak.py`, `tests/test_write_gate.py`.
+
 ## [0.22.89] - 2026-12-13
 
 **A query spelled without its umlaut finds the same papers.**
