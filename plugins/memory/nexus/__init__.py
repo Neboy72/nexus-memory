@@ -1547,9 +1547,14 @@ def _prefetch_recall_rule() -> tuple:
     return aus, max(0.0, min(1.0, mind))
 
 
-def _recall_rule_passes(payload: dict, score, exclude, min_score) -> bool:
-    """Wendet die verbindliche Regel auf einen Qdrant-Treffer an (fail-open)."""
-    if not exclude and not min_score:
+def _recall_rule_passes(payload: dict, score, exclude, min_score,
+                        categories=None) -> bool:
+    """Wendet die verbindliche Regel auf einen Qdrant-Treffer an (fail-open).
+
+    ``exclude`` ist die Ausschlussliste des Auto-Recall-Vorlaufs; ``categories``
+    die Einschlussliste des ausdruecklichen Abrufs ("nur diese Kategorien").
+    """
+    if not exclude and not categories and not min_score:
         return True
     try:
         from nexus_memory import recall_policy as _rp
@@ -1561,7 +1566,8 @@ def _recall_rule_passes(payload: dict, score, exclude, min_score) -> bool:
         "vector_score": score if isinstance(score, (int, float)) else None,
     }
     try:
-        return _rp.passes(item, exclude=exclude or None,
+        return _rp.passes(item, categories=categories or None,
+                          exclude=exclude or None,
                           min_score=min_score or None)
     except _rp.RecallPolicyError:
         return True
@@ -4519,7 +4525,8 @@ class NexusMemoryProvider:
             # Auswahlregel (20.11.2026): Kategorien und Mindestpunktzahl,
             # beide opt-in. Angewandt VOR dem Trefferaufbau, damit die
             # Ausgabegrenze nur zaehlt, was auch durchkommt.
-            if not _recall_rule_passes(pl, p.score, categories, min_score):
+            if not _recall_rule_passes(pl, p.score, None, min_score,
+                                       categories=categories):
                 continue
             pid = pl.get("id") or str(p.id)
             # H209: seen_ids was populated but never read, so duplicate recall
