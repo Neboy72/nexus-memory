@@ -762,7 +762,17 @@ def prepare(content: Any, category: str = "fact", access_level: Any = "",
         if is_fragment(text, strict=cat in ("rule", "preference")):
             return _refuse("chat fragment (greeting/acknowledgement), not a statement", cat, source)
         if _lowercase_scrap(text, cat):
-            return _refuse("dictated chat line (starts lowercase), not a statement", cat, source)
+            # Eine am Terminal bestaetigte Regel schlaegt die Formheuristik:
+            # vor der Abweisung pruefen, ob der Mensch genau diesen Text
+            # bestaetigt hat. Der Nachweis wird nur hier verbraucht; ohne ihn
+            # bleibt das bisherige Verhalten (Abweisung).
+            if not (cat == "rule" and _confirmed(rule_proof, text)):
+                return _refuse("dictated chat line (starts lowercase), not a statement", cat, source)
+            _rule_bestaetigt = True
+        else:
+            _rule_bestaetigt = False
+    else:
+        _rule_bestaetigt = False
 
     # ── Zustandsmeldung ────────────────────────────────────────────────
     # "laeuft noch", "neu gestartet", "fertig" sagt, wie etwas gerade steht.
@@ -785,7 +795,7 @@ def prepare(content: Any, category: str = "fact", access_level: Any = "",
     prov_input = provenance if isinstance(provenance, dict) else {}
     origin_text = _origin_text(source, source_type, prov_input)
 
-    if war_regel and _confirmed(rule_proof, text):
+    if war_regel and (_rule_bestaetigt or _confirmed(rule_proof, text)):
         # Ein Mensch hat die Regel am Terminal bestaetigt — dann bleibt sie
         # eine Regel. Die Formheuristik schlaegt keine Bestaetigung.
         prov_input = dict(prov_input)

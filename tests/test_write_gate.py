@@ -509,6 +509,19 @@ class TestRegelherkunft:
         assert prepare(self.REGEL, category="rule",
                        rule_proof="rc1.1.abc.def.ghi")["category"] == "fact"
 
+    def test_bestaetigte_kleinbeginnende_regel_wird_angenommen(self):
+        """Die Bestaetigung am Terminal schlaegt die Kleinbuchstaben-Heuristik."""
+        text = "never delete production backups."
+        prepared = prepare(text, category="rule",
+                           rule_proof=self._nachweis(text))
+        assert prepared is not None, last_reason()
+        assert prepared["category"] == "rule"
+        assert prepared["provenance"]["rule_confirmed"] is True
+
+    def test_unbestaetigte_kleinbeginnende_regel_bleibt_abgelehnt(self):
+        text = "never delete production backups."
+        assert prepare(text, category="rule") is None
+
 
 # ── 6. Rueckgabe ────────────────────────────────────────────────────
 
