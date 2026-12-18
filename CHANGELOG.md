@@ -1,3 +1,14 @@
+## [0.22.91] - 2026-12-18
+
+**The keyword index no longer gives up when a point arrives while it is being built.**
+
+The index build scrolls the collection and compares the result with a count taken afterwards. A point written during that window made the two differ by one, so the build was thrown away, the previous index stayed in service and the next request started the same race again. The build now repeats scroll and count up to three times and swaps only when they agree; after three misses it reports the shortfall and keeps the old index, as before.
+
+- `build_from_qdrant` retries the read up to three times when `len(records)` differs from the collection count.
+- New `tests/test_keyword_index_race.py`: a second attempt that agrees swaps the index (`complete=1`, correct points); a count that stays off after three attempts leaves the old index in service and logs the existing error.
+
+Tests: `tests/test_keyword_index_race.py` (new), `tests/test_prefetch_fts.py`.
+
 ## [0.22.90] - 2026-12-15
 
 **A confirmation is no longer overruled by a lowercase letter, a category filter includes, and no credential follows a redirect.**
