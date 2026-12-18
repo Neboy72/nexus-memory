@@ -327,19 +327,24 @@ def build_from_qdrant(qdrant: Any, collection: str,
     """
     page = _env_int("NEXUS_FTS_LIMIT", 5000, 1, 1_000_000)
     records: List[Any] = []
-    offset: Any = None
-    while True:
-        kwargs: Dict[str, Any] = {
-            "collection_name": collection, "limit": page,
-            "with_payload": True, "with_vectors": False,
-        }
-        if offset is not None:
-            kwargs["offset"] = offset
-        batch, offset = qdrant.scroll(**kwargs)
-        records.extend(batch or [])
-        if offset is None:
+    expected: Optional[int] = None
+    for _attempt in range(3):
+        records = []
+        offset: Any = None
+        while True:
+            kwargs: Dict[str, Any] = {
+                "collection_name": collection, "limit": page,
+                "with_payload": True, "with_vectors": False,
+            }
+            if offset is not None:
+                kwargs["offset"] = offset
+            batch, offset = qdrant.scroll(**kwargs)
+            records.extend(batch or [])
+            if offset is None:
+                break
+        expected = collection_count(qdrant, collection)
+        if expected is None or len(records) == expected:
             break
-    expected = collection_count(qdrant, collection)
     if expected is None:
         logger.error(
             "Stichwortindex nicht getauscht: Punktzahl der Sammlung %r nicht "
