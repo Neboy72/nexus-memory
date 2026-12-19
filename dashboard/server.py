@@ -422,6 +422,19 @@ def _service_agent_key(force: bool = False) -> str:
     global _SERVICE_AGENT_KEY
     if _SERVICE_AGENT_KEY and not force:
         return _SERVICE_AGENT_KEY
+    # Eigener Ausweis (12.12.2026): liegt als Datei wie bei jedem Agenten.
+    # Der Anmeldeweg (/enroll) nimmt nur Verbindungen von der eigenen
+    # Maschine an — laeuft das Dashboard hinter der Netzadresse, scheitert er.
+    # Der eigene Schluessel ist die stabile Loesung.
+    _own_key_file = os.path.expanduser("~/.nexus-memory/agent_keys/dashboard.key")
+    try:
+        if os.path.exists(_own_key_file):
+            _own = open(_own_key_file, encoding="utf-8").read().strip()
+            if _own:
+                _SERVICE_AGENT_KEY = _own
+                return _SERVICE_AGENT_KEY
+    except OSError:
+        pass
     install = load_service_key_for_service()
     if not install:
         raise RuntimeError("no installation key — the dashboard cannot enrol")
@@ -627,6 +640,30 @@ async def api_fuel_paid(request: FuelPaidRequest):
         return JSONResponse({"ok": True, "enabled": enabled, "message": msg})
     except Exception as exc:
         return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+
+
+@app.post("/api/fuel/flat", dependencies=[Depends(verify_local_mutation)])
+async def api_fuel_flat(request: Request):
+    """Set flat-rate mode immediately without re-entering the model key."""
+    try:
+        payload = await request.json()
+        if not isinstance(payload, dict) or not isinstance(
+            payload.get("enabled"), bool
+        ):
+            raise ValueError("'enabled' must be true or false")
+        enabled = payload["enabled"]
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"invalid input: {exc}")
+    try:
+        await asyncio.to_thread(_write_fuel_flat, enabled)
+    except ValueError as exc:
+        raise HTTPException(status_code=500, detail=f"write failed: {exc}")
+    except Exception as exc:
+        # Never echo values: a parser error may quote a key on the line.
+        raise HTTPException(
+            status_code=500, detail=f"write failed ({type(exc).__name__})"
+        )
+    return JSONResponse({"ok": True, "enabled": enabled})
 
 
 @app.post("/api/fuel/reset", dependencies=[Depends(verify_local_mutation)])
@@ -1049,11 +1086,12 @@ def _fuel_sorting_enabled() -> bool:
 
 
 def _fuel_flat_enabled() -> bool:
-    """Whether ``config.json`` marks the fuel station as flat-rate -> checkbox.
-
-    Only a real bool counts; a missing/corrupt config or a non-bool value is
-    False. Display only — the engine applies its own rule with env precedence.
-    """
+    """Effective flat-rate state (env wins over config) -> checkbox."""
+    try:
+        from nexus_memory import fuel_chain
+        return bool(fuel_chain.flat_rate_enabled())
+    except Exception:
+        pass
     try:
         fuel = _read_nexus_config().get(FUEL_CONFIG_KEY)
     except ValueError:
@@ -1062,6 +1100,37 @@ def _fuel_flat_enabled() -> bool:
         return False
     flat = fuel.get("flat")
     return flat if isinstance(flat, bool) else False
+
+
+def _persist_nexus_config(original: dict, config: dict) -> bool:
+    """Write ``config.json`` atomically (0600, timestamped backup).
+
+    Returns False when nothing changed. A corrupt file was already rejected by
+    ``_read_nexus_config`` before this is reached, so it is never overwritten.
+    """
+    if config == original:
+        return False  # unchanged: no backup, no rewrite
+    if NEXUS_CONFIG_PATH.exists():
+        backup = NEXUS_CONFIG_PATH.with_suffix(
+            NEXUS_CONFIG_PATH.suffix
+            + f".bak-{datetime.now().strftime('%Y%m%d-%H%M%S')}"
+        )
+        shutil.copy2(NEXUS_CONFIG_PATH, backup)
+        os.chmod(backup, 0o600)  # the backup carries the same key
+
+    NEXUS_CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = NEXUS_CONFIG_PATH.with_suffix(
+        NEXUS_CONFIG_PATH.suffix + f".tmp-{os.getpid()}"
+    )
+    # 0600 from the first byte: the file carries a key.
+    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(json.dumps(config, indent=2) + "\n")
+        handle.flush()
+        os.fsync(handle.fileno())
+    tmp_path.chmod(0o600)
+    os.replace(tmp_path, NEXUS_CONFIG_PATH)
+    return True
 
 
 def _write_fuel_binding(
@@ -1102,29 +1171,18 @@ def _write_fuel_binding(
 
     if not NEXUS_CONFIG_PATH.exists() and not enabled:
         return False  # fresh install, nothing to write and nothing to remove
-    if config == original:
-        return False  # unchanged: no backup, no rewrite
-    if NEXUS_CONFIG_PATH.exists():
-        backup = NEXUS_CONFIG_PATH.with_suffix(
-            NEXUS_CONFIG_PATH.suffix
-            + f".bak-{datetime.now().strftime('%Y%m%d-%H%M%S')}"
-        )
-        shutil.copy2(NEXUS_CONFIG_PATH, backup)
-        os.chmod(backup, 0o600)  # the backup carries the same key
+    return _persist_nexus_config(original, config)
 
-    NEXUS_CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = NEXUS_CONFIG_PATH.with_suffix(
-        NEXUS_CONFIG_PATH.suffix + f".tmp-{os.getpid()}"
-    )
-    # 0600 from the first byte: the file carries a key.
-    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as handle:
-        handle.write(json.dumps(config, indent=2) + "\n")
-        handle.flush()
-        os.fsync(handle.fileno())
-    tmp_path.chmod(0o600)
-    os.replace(tmp_path, NEXUS_CONFIG_PATH)
-    return True
+
+def _write_fuel_flat(enabled: bool) -> bool:
+    """Set ``fuel.flat`` in the Nexus config, keeping every other fuel key."""
+    original = _read_nexus_config()
+    config = dict(original)
+    existing = original.get(FUEL_CONFIG_KEY)
+    fuel_block = dict(existing) if isinstance(existing, dict) else {}
+    fuel_block["flat"] = bool(enabled)
+    config[FUEL_CONFIG_KEY] = fuel_block
+    return _persist_nexus_config(original, config)
 
 
 def _load_model_state() -> dict:
@@ -1559,7 +1617,11 @@ def _extract_memory_fields(payload: dict) -> dict:
         elif source in ("wiki", "hermes-plugin", "hermes-builtin"):
             access_level = "public"
         else:
-            access_level = "unknown"
+            # Altbestaende ohne Stufe (12.12.2026): Der Standard beim Schreiben
+            # ist "privat". Sie als "unbekannt" zu fuehren liess die Summe der
+            # Stufen unter dem Gesamtstand bleiben (32 Eintraege). Vorsichtige
+            # Seite: privat.
+            access_level = "private"
 
     # Drift: explicit field only, no guessing
     drift = payload.get("drift") or "not_tracked"

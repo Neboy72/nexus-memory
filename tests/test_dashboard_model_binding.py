@@ -75,7 +75,11 @@ nexus-memory:
 @pytest.fixture(autouse=True)
 def _isolated_nexus_config(tmp_path, monkeypatch):
     """Never write the developer's real ~/.nexus-memory/config.json."""
-    monkeypatch.setattr(server, "NEXUS_CONFIG_PATH", tmp_path / "nexus-config.json")
+    path = tmp_path / "nexus-config.json"
+    monkeypatch.setattr(server, "NEXUS_CONFIG_PATH", path)
+    monkeypatch.delenv("NEXUS_FUEL_FLAT", raising=False)
+    from nexus_memory import fuel_chain
+    monkeypatch.setattr(fuel_chain, "NEXUS_CONFIG_PATH", path)
 
 
 @pytest.fixture
@@ -780,3 +784,77 @@ def test_set_model_rejects_a_non_bool_fuel_flat(client, config_file):
     assert "invalid input" in response.json()["detail"]
     assert config_file.read_bytes() == before
     assert not server.NEXUS_CONFIG_PATH.exists()
+
+
+# ── (f) Flatrate sofort umschalten (ohne Schluessel neu einzutippen) ───────
+
+
+@pytest.mark.parametrize("value", [True, False])
+def test_fuel_flat_endpoint_keeps_existing_fuel_keys(client, value):
+    nexus = server.NEXUS_CONFIG_PATH
+    nexus.write_text(
+        json.dumps(
+            {
+                "embedding_provider": "ollama",
+                "fuel": {"base_url": LOCAL, "api_key": "keep-me", "model": "m"},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    response = client.post(
+        "/api/fuel/flat", headers=HEADERS, json={"enabled": value}
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.json() == {"ok": True, "enabled": value}
+    written = json.loads(nexus.read_text(encoding="utf-8"))
+    assert written["fuel"] == {
+        "base_url": LOCAL,
+        "api_key": "keep-me",
+        "model": "m",
+        "flat": value,
+    }
+    assert written["embedding_provider"] == "ollama"
+    if os.name != "nt":
+        assert stat.S_IMODE(nexus.stat().st_mode) == 0o600
+    assert len(list(nexus.parent.glob("nexus-config.json.bak-*"))) == 1
+
+
+def test_fuel_flat_endpoint_creates_block_when_missing(client):
+    nexus = server.NEXUS_CONFIG_PATH
+    nexus.write_text(
+        json.dumps({"embedding_provider": "ollama"}), encoding="utf-8"
+    )
+
+    response = client.post(
+        "/api/fuel/flat", headers=HEADERS, json={"enabled": True}
+    )
+
+    assert response.status_code == 200, response.text
+    written = json.loads(nexus.read_text(encoding="utf-8"))
+    assert written["fuel"] == {"flat": True}
+    assert written["embedding_provider"] == "ollama"
+
+
+@pytest.mark.parametrize(
+    "payload", [{"enabled": "yes"}, {"enabled": 1}, {}, [], None]
+)
+def test_fuel_flat_endpoint_rejects_non_bool(client, payload):
+    nexus = server.NEXUS_CONFIG_PATH
+    nexus.write_text(json.dumps({"fuel": {"model": "m"}}), encoding="utf-8")
+    before = nexus.read_bytes()
+
+    response = client.post("/api/fuel/flat", headers=HEADERS, json=payload)
+
+    assert response.status_code == 400, response.text
+    assert nexus.read_bytes() == before
+    assert not list(nexus.parent.glob("nexus-config.json.bak-*"))
+
+
+def test_load_model_state_mirrors_flat_env_without_config(client, config_file, monkeypatch):
+    assert not server.NEXUS_CONFIG_PATH.exists()
+
+    monkeypatch.setenv("NEXUS_FUEL_FLAT", "1")
+
+    assert server._load_model_state()["fuel_flat"] is True

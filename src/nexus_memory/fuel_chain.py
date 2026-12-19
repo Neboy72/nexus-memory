@@ -738,6 +738,11 @@ def _fuel_from_nexus_config() -> Tuple[str, str, str, Optional[str]]:
     return base, key, model, None
 
 
+def flat_rate_enabled() -> bool:
+    """Effective flat state: the env var wins over the config file."""
+    return _flat_rate_enabled()
+
+
 def _flat_rate_enabled() -> bool:
     """True when the explicit custom station is on a flat-rate plan.
 

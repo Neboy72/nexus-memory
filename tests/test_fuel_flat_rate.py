@@ -75,6 +75,15 @@ def test_env_zero_wins_over_config_and_config_alone_enables_flat(tmp_path, monke
     assert chain["custom"].flat is True
 
 
+def test_flat_rate_enabled_reflects_config_and_env(tmp_path, monkeypatch):
+    _clean(tmp_path, monkeypatch)
+    fuel_chain.NEXUS_CONFIG_PATH.write_text(
+        json.dumps({"fuel": {"flat": True}}), encoding="utf-8")
+    assert fuel_chain.flat_rate_enabled() is True
+    monkeypatch.setenv("NEXUS_FUEL_FLAT", "0")
+    assert fuel_chain.flat_rate_enabled() is False
+
+
 def test_flat_call_does_not_touch_ledger_while_paid_call_does(tmp_path, monkeypatch):
     _clean(tmp_path, monkeypatch)
     _bind_custom(monkeypatch)

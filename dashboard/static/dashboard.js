@@ -23,6 +23,7 @@ const AGENT_LOGOS = {
   'deepseek-harness': '/assets/agent-logos/dsh.svg',
   'dsh': '/assets/agent-logos/dsh.svg',
   'paperless-sync': '/assets/agent-logos/paperless.svg',
+  'paperless sync': '/assets/agent-logos/paperless.svg',
   'paperless': '/assets/agent-logos/paperless.svg',
   'ds-bot': '/assets/agent-logos/ds-bot.png',
   'openbot': '/assets/agent-logos/openbot.svg',
@@ -98,8 +99,18 @@ function agentAvatar(agent, fallbackIcon, display) {
 
 function getInstallBadge(installType) {
   if (!installType) return '';
-  const cls = installType.replace('+', '-').replace('_', '-');
-  const label = installType.replace('+', ' + ').toUpperCase();
+  const t = String(installType).toLowerCase();
+  // Form wie frueher (12.12.2026): ein Badge, "PLUGIN + MCP" zusammen.
+  // Nur OpenBot traegt den Motor in Klammern bei: "(Open Code)".
+  const base = (t.includes('plugin') && t.includes('mcp')) ? 'PLUGIN + MCP'
+    : t.includes('plugin') ? 'PLUGIN'
+    : t.includes('mcp') ? 'MCP'
+    : String(installType).replace(/\+/g, ' + ').toUpperCase();
+  const label = t.includes('opencode') ? 'MCP + PLUGIN (Open Code)' : base;
+  // Rahmen und Farbverlauf haengen an "plugin-mcp" — auch bei OpenBot,
+  // sonst faellt der Zusatz aus der Gestaltung.
+  const cls = (t.includes('plugin') && t.includes('mcp')) ? 'plugin-mcp'
+    : installType.replace(/\+/g, '-').replace(/_/g, '-');
   return `<span class="agent-install-badge ${cls}">${label}</span>`;
 }
 
@@ -165,16 +176,17 @@ async function loadStatus() {
       // Die Kachel darf nur nennen, was wirklich offen ist: ohne Station KEINEN
       // Modellnamen (vorher stand hier "glm-5.3-flash:cloud" auch dann, wenn der
       // User weder Ollama noch einen Schlüssel hatte — ein Name, der nicht stimmt).
+      const modelSettingsTitle = ' · Click to change model settings';
       if (!f.enabled) {
         nameEl.textContent = 'OFF';
         nameEl.removeAttribute('title');
         delete nameEl.dataset.full;
-        fuelEl.title = 'Memory AI sorting is off — memories stay unsorted.';
+        fuelEl.title = 'Memory AI sorting is off — memories stay unsorted.' + modelSettingsTitle;
       } else if (!f.provider) {
         nameEl.textContent = 'no station';
         nameEl.removeAttribute('title');
         delete nameEl.dataset.full;
-        fuelEl.title = 'No station available — memories stay unsorted.';
+        fuelEl.title = 'No station available — memories stay unsorted.' + modelSettingsTitle;
       } else {
         // Nur der Modellname; die Kennung hinter dem letzten ":" bleibt im
         // Tooltip und als data-full erhalten.
@@ -185,7 +197,7 @@ async function loadStatus() {
         // "geprüft" nur, wenn der Name wirklich erreichbar ist; ein blosser
         // Schlüssel ist eine Erwartung, keine Gewissheit.
         const state = f.verified ? 'verified' : 'key present, unverified';
-        fuelEl.title = `Station: ${f.provider} (${state}) · Model: ${model.full}`;
+        fuelEl.title = `Station: ${f.provider} (${state}) · Model: ${model.full}` + modelSettingsTitle;
       }
       costEl.textContent = f.enabled
         ? (anyPaid
@@ -220,14 +232,16 @@ async function loadStatus() {
               : 'Nothing sorts your memories yet — search works anyway. Connect a model to sort them automatically.');
         }
       }
-      // Der Knopf erscheint nur, wo wirklich etwas fehlt (und die Kachel an ist).
+      // Der Knopf bleibt sichtbar, sobald die Kachel an ist — er oeffnet die
+      // Modell-Einstellungen (anschliessen oder aendern).
       const fuelConnectEl = document.getElementById('fuel-connect-model');
       if (fuelConnectEl) {
-        fuelConnectEl.style.display = (f.enabled && !f.provider) ? '' : 'none';
+        fuelConnectEl.style.display = f.enabled ? '' : 'none';
+        fuelConnectEl.textContent = f.provider ? 'Model settings' : 'Connect model';
       }
       const resetEl = document.getElementById('fuel-reset-spend');
       if (resetEl) {
-        resetEl.style.display = Number(f.spent_usd) > 0.004 ? '' : 'none';
+        resetEl.style.display = f.enabled ? '' : 'none';
         resetEl.title = "Reset this month's counted spending to $0.00";
       }
       const toggleEl = document.getElementById('fuel-toggle');
@@ -471,6 +485,32 @@ const ModelSetup = {
   },
 };
 
+// Flat-rate toggle acts immediately — no key re-entry, no "Save" needed.
+document.getElementById('model-flat-rate')?.addEventListener('change', async (e) => {
+  const enabled = e.target.checked;
+  e.target.disabled = true;
+  try {
+    const res = await fetch('/api/fuel/flat', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json', 'X-Nexus-Dashboard': '1'},
+      body: JSON.stringify({enabled}),
+    });
+    let d = {};
+    try { d = await res.json(); } catch (_) { d = {}; }
+    if (!res.ok || !d.ok) throw new Error(d.detail || d.error || `HTTP ${res.status}`);
+    showToast(enabled
+      ? 'Flat rate on — Memory AI no longer counts against the monthly budget.'
+      : 'Flat rate off — Memory AI counts usage against the monthly budget again.',
+      enabled ? 'ok' : 'warn');
+    loadStatus();
+  } catch (err) {
+    e.target.checked = !enabled;
+    showToast('Flat rate update failed: ' + err.message, 'error');
+  } finally {
+    e.target.disabled = false;
+  }
+});
+
 document.getElementById('modelOverlay')?.addEventListener('click', (e) => {
   if (e.target.id === 'modelOverlay') ModelSetup.close();
 });
@@ -522,9 +562,12 @@ async function loadAgents() {
   // session, no role and no trust level to set — so it gets its own section
   // instead of a card that forever reads 0 reads / 0 writes (23.11.2026).
   const isServiceEntry = a => String(a.kind || '').trim().toLowerCase() === 'service';
+  // "internal" = Bordwerkzeug (z. B. das Dashboard selbst) — braucht einen
+  // Ausweis, ist aber kein Agent und kein Dienst fuer den Nutzer.
+  const isInternal = a => String(a.kind || '').trim().toLowerCase() === 'internal';
   const allConnected = registry.agents.filter(isConnectedAgent);
   const serviceEntries = allConnected.filter(isServiceEntry);
-  const connectedAgents = allConnected.filter(a => !isServiceEntry(a));
+  const connectedAgents = allConnected.filter(a => !isServiceEntry(a) && !isInternal(a));
 
   // The tile counts what the list shows — connected AGENTS, not services.
   document.getElementById('stat-agents').textContent = connectedAgents.length;
