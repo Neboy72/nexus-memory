@@ -1,3 +1,16 @@
+## [0.22.92] - 2026-12-19
+
+**Memory AI knows when your plan is flat-rate, and the monthly counter can be reset.**
+
+A user on a flat monthly plan (a cloud subscription, for example) still watched the $5 budget counter climb: the explicit cloud station was built as a paid station, its tokens were priced with the expensive fallback rate, and at $5 the cleanup stopped even though the plan charges nothing per token. The chain now honours an explicit flat-rate declaration, `NEXUS_FUEL_FLAT` or `fuel.flat` in the Nexus config: a flat station never reserves budget, never writes the ledger and keeps sorting when the counter is full. An unknown key station still counts as paid, exactly as before.
+
+- `_flat_rate_enabled()` / `flat_rate_enabled()` in `fuel_chain`; only the explicit `custom` station is built flat, and `station_status` reports `flat` per station.
+- The model dialog has a **Flat-rate plan** checkbox that takes effect at once (`POST /api/fuel/flat`); the card shows `flat rate` instead of a dollar cap, its footer carries **Model settings** and a **Reset** icon link, and `POST /api/fuel/reset` (`reset_spend()`, with a backup of the old ledger) zeroes the month and repairs a damaged counter.
+- The dashboard carries over the fixes made on the server: own dashboard key, internal entries hidden from the agent list, the combined install badge, and the access-level default `private`.
+- Handbook updated: Fuel concept, dashboard guide, recipes.
+
+Tests: `tests/test_fuel_flat_rate.py` (new), `tests/test_dashboard_model_binding.py`, `tests/test_fuel_chain.py`, `tests/test_fuel_station_status.py`, `tests/test_fuel_spend_display.py`.
+
 ## [0.22.91] - 2026-12-18
 
 **The keyword index no longer gives up when a point arrives while it is being built.**
