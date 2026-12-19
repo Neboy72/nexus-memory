@@ -629,6 +629,24 @@ async def api_fuel_paid(request: FuelPaidRequest):
         return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
 
 
+@app.post("/api/fuel/reset", dependencies=[Depends(verify_local_mutation)])
+async def api_fuel_reset():
+    """Reset this month's counted fuel spending to $0.00 (with backup)."""
+    try:
+        from nexus_memory import fuel_chain
+
+        result = await asyncio.to_thread(fuel_chain.reset_spend)
+        if not result.get("ok"):
+            return JSONResponse(
+                {"ok": False, "error": "persist failed"}, status_code=500
+            )
+        return JSONResponse(result)
+    except Exception as exc:
+        return JSONResponse(
+            {"ok": False, "error": type(exc).__name__}, status_code=500
+        )
+
+
 # ── Recall ordering toggle (nexus-memory.rerank) ────────────────────────────
 # Wirkt sofort: die Konfiguration wird pro Aufruf frisch gelesen.
 
@@ -1030,14 +1048,37 @@ def _fuel_sorting_enabled() -> bool:
         return True
 
 
-def _write_fuel_binding(base_url: str, api_key: str, model: str, enabled: bool) -> bool:
+def _fuel_flat_enabled() -> bool:
+    """Whether ``config.json`` marks the fuel station as flat-rate -> checkbox.
+
+    Only a real bool counts; a missing/corrupt config or a non-bool value is
+    False. Display only — the engine applies its own rule with env precedence.
+    """
+    try:
+        fuel = _read_nexus_config().get(FUEL_CONFIG_KEY)
+    except ValueError:
+        return False
+    if not isinstance(fuel, dict):
+        return False
+    flat = fuel.get("flat")
+    return flat if isinstance(flat, bool) else False
+
+
+def _write_fuel_binding(
+    base_url: str,
+    api_key: str,
+    model: str,
+    enabled: bool,
+    flat: bool | None = None,
+) -> bool:
     """Write (or remove) the ``fuel`` block in the Nexus config, atomically.
 
     Only reached when the form's "also sort old memories" checkbox is on;
     turning it OFF removes the block so a stale credential can never keep
-    driving the fuel chain. The file is mode 600 (it carries a key), a
-    timestamped backup is kept, and a corrupt file is never overwritten.
-    Returns False when nothing had to be written.
+    driving the fuel chain. ``flat`` None keeps an existing bool ``fuel.flat``;
+    a bool writes exactly that value (including an explicit false). The file
+    is mode 600 (it carries a key), a timestamped backup is kept, and a corrupt
+    file is never overwritten. Returns False when nothing had to be written.
     """
     original = _read_nexus_config()
     config = dict(original)
@@ -1047,11 +1088,14 @@ def _write_fuel_binding(base_url: str, api_key: str, model: str, enabled: bool) 
             "api_key": api_key,
             "model": model,
         }
-        previous_fuel = original.get(FUEL_CONFIG_KEY)
-        if isinstance(previous_fuel, dict) and isinstance(
-            previous_fuel.get("flat"), bool
-        ):
-            fuel_block["flat"] = previous_fuel["flat"]
+        if flat is None:
+            previous_fuel = original.get(FUEL_CONFIG_KEY)
+            if isinstance(previous_fuel, dict) and isinstance(
+                previous_fuel.get("flat"), bool
+            ):
+                fuel_block["flat"] = previous_fuel["flat"]
+        else:
+            fuel_block["flat"] = bool(flat)
         config[FUEL_CONFIG_KEY] = fuel_block
     else:
         config.pop(FUEL_CONFIG_KEY, None)
@@ -1094,6 +1138,7 @@ def _load_model_state() -> dict:
         "local_base_url": LOCAL_MODEL_BASE_URL,
         "hint": "" if configured else NO_MODEL_HINT,
         "fuel_sorting": _fuel_sorting_enabled(),
+        "fuel_flat": _fuel_flat_enabled(),
     }
 
 
@@ -1219,6 +1264,12 @@ async def api_set_settings_model(request: Request):
         fuel_sorting = payload.get("fuel_sorting", True)
         if not isinstance(fuel_sorting, bool):
             raise ValueError("'fuel_sorting' must be true or false")
+        if "fuel_flat" in payload:
+            fuel_flat = payload["fuel_flat"]
+            if not isinstance(fuel_flat, bool):
+                raise ValueError("'fuel_flat' must be true or false")
+        else:
+            fuel_flat = None
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"invalid input: {exc}")
 
@@ -1260,7 +1311,8 @@ async def api_set_settings_model(request: Request):
     # undo — so the answer is a clean 500 with nothing written.
     try:
         await asyncio.to_thread(
-            _write_fuel_binding, base_url, api_key, model, fuel_sorting
+            _write_fuel_binding, base_url, api_key, model, fuel_sorting,
+            flat=fuel_flat,
         )
     except Exception as exc:
         if isinstance(exc, ValueError):

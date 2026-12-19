@@ -225,6 +225,11 @@ async function loadStatus() {
       if (fuelConnectEl) {
         fuelConnectEl.style.display = (f.enabled && !f.provider) ? '' : 'none';
       }
+      const resetEl = document.getElementById('fuel-reset-spend');
+      if (resetEl) {
+        resetEl.style.display = Number(f.spent_usd) > 0.004 ? '' : 'none';
+        resetEl.title = "Reset this month's counted spending to $0.00";
+      }
       const toggleEl = document.getElementById('fuel-toggle');
       if (toggleEl) {
         toggleEl.checked = f.enabled;
@@ -266,6 +271,24 @@ document.getElementById('fuel-toggle')?.addEventListener('change', async (e) => 
     e.target.checked = !enabled;  // zurückrollen bei Fehler
     showToast('Toggle failed: ' + err.message, 'error');
     e.target.disabled = false;
+  }
+});
+
+// ── Fuel: monthly spend reset ──
+document.getElementById('fuel-reset-spend')?.addEventListener('click', async () => {
+  if (!window.confirm("Reset this month's counted spending to $0.00?")) return;
+  try {
+    const res = await fetch('/api/fuel/reset', {
+      method: 'POST',
+      headers: {'X-Nexus-Dashboard': '1'},
+    });
+    let d = {};
+    try { d = await res.json(); } catch (_) { d = {}; }
+    if (!res.ok || !d.ok) throw new Error(d.error || d.detail || `HTTP ${res.status}`);
+    showToast('Spending reset to $0.00.', 'success');
+    loadStatus();
+  } catch (err) {
+    showToast('Reset failed: ' + err.message, 'error');
   }
 });
 
@@ -360,6 +383,8 @@ const ModelSetup = {
     if (key) key.value = '';
     // Default ON; an explicit "off" from an earlier save stays off.
     if (fuel) fuel.checked = !state || state.fuel_sorting !== false;
+    const flat = document.getElementById('model-flat-rate');
+    if (flat) flat.checked = !!(state && state.fuel_flat);
     (model || base)?.focus();
   },
 
@@ -382,6 +407,7 @@ const ModelSetup = {
       // One entry, both tiles: this flag stores the SAME binding for the
       // Memory AI tile (fuel chain) that recall ordering already gets.
       fuel_sorting: fuel ? fuel.checked : true,
+      fuel_flat: document.getElementById('model-flat-rate')?.checked || false,
     };
   },
 

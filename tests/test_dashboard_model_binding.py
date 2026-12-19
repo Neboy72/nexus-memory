@@ -692,3 +692,91 @@ def test_the_test_button_never_forwards_the_key_across_a_redirect(client, config
     assert body["ok"] is False
     assert SECRET not in body["message"]
     assert seen == []
+
+
+# ── (e) Flatrate-Haken und Monatszaehler-Reset ─────────────────────────────
+
+
+@pytest.mark.parametrize("value", [True, False])
+def test_fuel_binding_writes_the_explicit_flat_value(tmp_path, monkeypatch, value):
+    nexus = tmp_path / "nexus-config.json"
+    monkeypatch.setattr(server, "NEXUS_CONFIG_PATH", nexus)
+    nexus.write_text(
+        json.dumps({"fuel": {"base_url": "a", "api_key": "b", "model": "m"}}),
+        encoding="utf-8",
+    )
+
+    assert server._write_fuel_binding("http://x/v1", "k", "m2", True, flat=value) is True
+
+    written = json.loads(nexus.read_text(encoding="utf-8"))
+    assert written["fuel"]["flat"] is value
+
+
+def test_fuel_binding_flat_none_keeps_an_existing_true(tmp_path, monkeypatch):
+    nexus = tmp_path / "nexus-config.json"
+    monkeypatch.setattr(server, "NEXUS_CONFIG_PATH", nexus)
+    nexus.write_text(
+        json.dumps({"fuel": {"base_url": "a", "api_key": "b", "model": "m", "flat": True}}),
+        encoding="utf-8",
+    )
+
+    assert server._write_fuel_binding("http://x/v1", "k", "m2", True, flat=None) is True
+
+    written = json.loads(nexus.read_text(encoding="utf-8"))
+    assert written["fuel"]["flat"] is True
+
+
+def test_load_model_state_mirrors_fuel_flat(client, config_file):
+    assert client.get("/api/settings/model").json()["fuel_flat"] is False
+
+    server.NEXUS_CONFIG_PATH.write_text(
+        json.dumps({"fuel": {"base_url": LOCAL, "api_key": "k", "model": "m", "flat": True}}),
+        encoding="utf-8",
+    )
+    assert client.get("/api/settings/model").json()["fuel_flat"] is True
+
+
+def test_fuel_reset_endpoint_zeroes_the_ledger(client, tmp_path, monkeypatch):
+    import time
+
+    from nexus_memory import fuel_chain
+
+    ledger = tmp_path / "fuel_spend.json"
+    ledger.write_text(
+        json.dumps({"year_month": time.strftime("%Y-%m"), "spent_usd": 3.0}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(fuel_chain, "FUEL_STATE", ledger)
+
+    response = client.post("/api/fuel/reset", headers=HEADERS)
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["ok"] is True
+    assert body["spent_usd"] == 0.0
+    assert body["previous_usd"] == 3.0
+    assert json.loads(ledger.read_text(encoding="utf-8"))["spent_usd"] == 0.0
+
+
+def test_set_model_writes_fuel_flat_true(client, config_file):
+    response = client.post(
+        "/api/settings/model",
+        headers=HEADERS,
+        json={"base_url": LOCAL, "model": "m", "fuel_flat": True},
+    )
+    assert response.status_code == 200, response.text
+    written = json.loads(server.NEXUS_CONFIG_PATH.read_text(encoding="utf-8"))
+    assert written["fuel"]["flat"] is True
+
+
+def test_set_model_rejects_a_non_bool_fuel_flat(client, config_file):
+    before = config_file.read_bytes()
+    response = client.post(
+        "/api/settings/model",
+        headers=HEADERS,
+        json={"base_url": LOCAL, "model": "m", "fuel_flat": "ja"},
+    )
+    assert response.status_code == 400, response.text
+    assert "invalid input" in response.json()["detail"]
+    assert config_file.read_bytes() == before
+    assert not server.NEXUS_CONFIG_PATH.exists()

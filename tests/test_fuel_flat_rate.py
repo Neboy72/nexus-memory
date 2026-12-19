@@ -130,3 +130,39 @@ def test_station_status_reports_flat_flag(tmp_path, monkeypatch):
     assert entries["custom"]["paid"] is False
     assert entries["custom"]["flat"] is True
     assert entries["ollama"]["flat"] is False
+
+
+def test_reset_spend_backs_up_and_zeroes_the_ledger(tmp_path, monkeypatch):
+    _clean(tmp_path, monkeypatch)
+    monkeypatch.setattr(fuel_chain, "FUEL_BUDGET_USD", 5.0)
+    month = time.strftime("%Y-%m")
+    fuel_chain.FUEL_STATE.write_text(
+        json.dumps({"year_month": month, "spent_usd": 3.29}), encoding="utf-8")
+
+    result = fuel_chain.reset_spend()
+
+    assert result["ok"] is True
+    assert result["spent_usd"] == 0.0
+    assert result["previous_usd"] == 3.29
+    state = json.loads(fuel_chain.FUEL_STATE.read_text(encoding="utf-8"))
+    assert state["spent_usd"] == 0.0
+    assert state["year_month"] == month
+    backups = list(tmp_path.glob("fuel_spend.json.bak-*"))
+    assert len(backups) == 1
+    assert json.loads(backups[0].read_text(encoding="utf-8"))["spent_usd"] == 3.29
+    assert fuel_chain.fuel_exhausted_info()["spent_usd"] == 0.0
+
+
+def test_reset_spend_repairs_a_corrupt_ledger(tmp_path, monkeypatch):
+    _clean(tmp_path, monkeypatch)
+    monkeypatch.setattr(fuel_chain, "FUEL_BUDGET_USD", 5.0)
+    fuel_chain.FUEL_STATE.write_text("kaputt", encoding="utf-8")
+
+    result = fuel_chain.reset_spend()
+
+    assert result["ok"] is True
+    assert result["previous_usd"] is None
+    state = json.loads(fuel_chain.FUEL_STATE.read_text(encoding="utf-8"))
+    assert state["year_month"] == time.strftime("%Y-%m")
+    assert state["spent_usd"] == 0.0
+    assert fuel_chain.budget_exhausted() is False

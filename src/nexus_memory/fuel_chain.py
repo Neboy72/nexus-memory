@@ -60,10 +60,12 @@ import json
 import logging
 import math
 import os
+import shutil
 import threading
 import time
 import urllib.request
 from contextlib import contextmanager
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -337,6 +339,55 @@ def _persist_state_unlocked(state: Dict[str, Any]) -> bool:
         except Exception:
             pass
         return False
+
+
+def reset_spend() -> dict:
+    """Reset this month's counted spending to $0.00.
+
+    The existing ledger is backed up next to itself as
+    ``<FUEL_STATE>.bak-<YYYYmmdd-HHMMSS>`` before the zeros are written
+    atomically through ``_persist_state_unlocked`` (so a damaged ledger is
+    repaired and ``_persist_failed`` clears on success). The backup is
+    best-effort: a failed copy is logged without values and does not abort.
+    Returns ``{"ok": bool, "previous_usd": float|None, "spent_usd": 0.0}``.
+    Never raises.
+    """
+    previous_usd: Optional[float] = None
+    ok = False
+    try:
+        with _budget_lock():
+            state_path = Path(str(FUEL_STATE))
+            try:
+                raw = state_path.read_text(encoding="utf-8")
+                parsed = json.loads(raw)
+                if (
+                    isinstance(parsed, dict)
+                    and parsed.get("year_month") == _current_month()
+                ):
+                    previous_usd = _validate_amount(parsed.get("spent_usd"))
+            except FileNotFoundError:
+                previous_usd = None
+            except Exception:
+                previous_usd = None  # corrupt or old ledger: no previous amount
+            if state_path.exists():
+                try:
+                    backup = Path(
+                        str(state_path)
+                        + ".bak-"
+                        + datetime.now().strftime("%Y%m%d-%H%M%S")
+                    )
+                    shutil.copy2(state_path, backup)
+                except Exception as exc:
+                    log.warning(
+                        "fuel: backing up budget state before reset failed (%s)",
+                        type(exc).__name__,
+                    )
+            ok = _persist_state_unlocked(
+                {"year_month": _current_month(), "spent_usd": 0.0}
+            )
+    except Exception as exc:
+        log.warning("fuel: reset failed (%s)", type(exc).__name__)
+    return {"ok": bool(ok), "previous_usd": previous_usd, "spent_usd": 0.0}
 
 
 def budget_exhausted() -> bool:
