@@ -1194,14 +1194,35 @@ h2 {
 /* Model not configured: warning color, but toggle stays usable (no error). */
 .stat-card--warning { border-left: 3px solid #fdcb6e; }
 
-/* "Connect model" — a card-level action, only rendered when something is missing. */
-.stat-connect-btn {
-  align-self: flex-start; margin-top: 10px; padding: 7px 14px;
-  font-size: 12.5px; border-radius: 8px; cursor: pointer;
-  background: rgba(149, 78, 255, 0.12); border: 1px solid rgba(149, 78, 255, 0.45);
-  color: #c9a8ff; transition: all 0.2s;
+/* Card footer: quiet actions at the bottom of a stat card. */
+.stat-actions {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  margin-top: 12px; padding-top: 10px;
+  border-top: 1px solid rgba(149, 78, 255, 0.16);
 }
-.stat-connect-btn:hover { background: rgba(149, 78, 255, 0.22); color: #F5F0FF; }
+.stat-connect-btn {
+  padding: 0; margin: 0; background: none; border: none;
+  font: inherit; font-size: 12px; letter-spacing: 0.01em;
+  color: #02C1FF; cursor: pointer; transition: color 0.15s ease;
+}
+.stat-connect-btn:hover { color: #e8ecf4; }
+.stat-connect-btn:focus-visible, .stat-reset-btn:focus-visible {
+  outline: 2px solid #02C1FF; outline-offset: 2px; border-radius: 6px;
+}
+.stat-reset-btn {
+  display: inline-flex; align-items: center; gap: 5px;
+  padding: 3px 6px; margin: -3px -6px -3px 0;
+  background: none; border: none; border-radius: 6px;
+  font: inherit; font-size: 11.5px; color: #636e72;
+  cursor: pointer; transition: color 0.15s ease, background 0.15s ease;
+}
+.stat-reset-btn:hover { color: #e8ecf4; background: rgba(149, 78, 255, 0.12); }
+.stat-reset-icon { transition: transform 0.25s ease; }
+.stat-reset-btn:hover .stat-reset-icon { transform: rotate(-90deg); }
+@keyframes stat-reset-spin { from { transform: rotate(0deg); } to { transform: rotate(-360deg); } }
+.stat-reset-btn.is-spinning .stat-reset-icon { animation: stat-reset-spin 0.5s ease; }
+/* Recall card keeps its Connect button as a direct child: keep a small gap. */
+.stat-card--recall > .stat-connect-btn { align-self: flex-start; margin-top: 10px; }
 
 /* ── Connect-a-model form (same overlay mechanics as the Inspector) ── */
 .model-panel { width: min(480px, 94vw); }

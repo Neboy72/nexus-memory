@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <meta name="theme-color" content="#050810">
 <title>Nexus Memory Dashboard</title>
-<link rel="stylesheet" href="/static/dashboard.css?v=0.22.92">
+<link rel="stylesheet" href="/static/dashboard.css?v=0.22.93">
 <link rel="icon" type="image/png" href="/assets/brand/nexus-icon.png">
 </head>
 <body>
@@ -57,9 +57,21 @@
         </label>
       </div>
       <div class="stat-recall-hint" id="stat-fuel-hint">Sorts old memories with your own AI — a hard monthly cap applies.</div>
-      <button type="button" class="stat-connect-btn" id="fuel-connect-model"
-              style="display:none" onclick="ModelSetup.open()">Connect model</button>
-      <button type="button" class="stat-connect-btn" id="fuel-reset-spend" style="display:none">Reset spend</button>
+      <div class="stat-actions" id="fuel-actions" style="display:none">
+        <button type="button" class="stat-connect-btn" id="fuel-connect-model"
+                onclick="ModelSetup.open()">Connect model</button>
+        <button type="button" class="stat-reset-btn" id="fuel-reset-spend"
+                aria-label="Reset this month's counted spending"
+                title="Reset this month's counted spending to $0.00">
+          <svg class="stat-reset-icon" viewBox="0 0 24 24" width="14" height="14" fill="none"
+               stroke="currentColor" stroke-width="2" stroke-linecap="round"
+               stroke-linejoin="round" aria-hidden="true">
+            <path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/>
+            <path d="M3 3v5h5"/>
+          </svg>
+          <span>Reset</span>
+        </button>
+      </div>
     </div>
     <div class="stat-card stat-card--recall" id="recall-card">
       <div class="stat-value stat-value--name stat-recall-value">
@@ -193,6 +205,6 @@
 </div>
 
 <script src="/static/webui-js/inspector.js?v=20260907"></script>
-<script src="/static/dashboard.js?v=0.22.92"></script>
+<script src="/static/dashboard.js?v=0.22.93"></script>
 </body>
 </html>

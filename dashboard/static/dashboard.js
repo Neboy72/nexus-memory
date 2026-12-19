@@ -222,8 +222,8 @@ async function loadStatus() {
         // nicht erreichbar ist. Wahr ist in beiden Faellen: nichts sortiert.
         if (!anyPaid && f.provider && !f.config_error) {
           hintEl.textContent = isFlat
-            ? 'Sorts old memories with your own AI — flat rate, no per-token charge.'
-            : 'Sorts old memories with your own AI — runs on your machine, no cost.';
+            ? 'Sorts old memories with your own AI — flat rate.'
+            : 'Sorts old memories with your own AI — runs on your machine.';
         } else {
           hintEl.textContent = f.config_error
             ? `Your model settings could not be read — ${f.config_error}. Search works anyway.`
@@ -232,17 +232,12 @@ async function loadStatus() {
               : 'Nothing sorts your memories yet — search works anyway. Connect a model to sort them automatically.');
         }
       }
-      // Der Knopf bleibt sichtbar, sobald die Kachel an ist — er oeffnet die
-      // Modell-Einstellungen (anschliessen oder aendern).
+      // Eine schlanke Fusszeile ganz unten: Einstellungen links, Reset rechts.
+      const actionsEl = document.getElementById('fuel-actions');
+      if (actionsEl) actionsEl.style.display = f.enabled ? '' : 'none';
       const fuelConnectEl = document.getElementById('fuel-connect-model');
       if (fuelConnectEl) {
-        fuelConnectEl.style.display = f.enabled ? '' : 'none';
         fuelConnectEl.textContent = f.provider ? 'Model settings' : 'Connect model';
-      }
-      const resetEl = document.getElementById('fuel-reset-spend');
-      if (resetEl) {
-        resetEl.style.display = f.enabled ? '' : 'none';
-        resetEl.title = "Reset this month's counted spending to $0.00";
       }
       const toggleEl = document.getElementById('fuel-toggle');
       if (toggleEl) {
@@ -300,6 +295,11 @@ document.getElementById('fuel-reset-spend')?.addEventListener('click', async () 
     try { d = await res.json(); } catch (_) { d = {}; }
     if (!res.ok || !d.ok) throw new Error(d.error || d.detail || `HTTP ${res.status}`);
     showToast('Spending reset to $0.00.', 'success');
+    const btn = document.getElementById('fuel-reset-spend');
+    if (btn) {
+      btn.classList.add('is-spinning');
+      setTimeout(() => btn.classList.remove('is-spinning'), 600);
+    }
     loadStatus();
   } catch (err) {
     showToast('Reset failed: ' + err.message, 'error');
