@@ -1042,11 +1042,17 @@ def _write_fuel_binding(base_url: str, api_key: str, model: str, enabled: bool) 
     original = _read_nexus_config()
     config = dict(original)
     if enabled:
-        config[FUEL_CONFIG_KEY] = {
+        fuel_block = {
             "base_url": base_url,
             "api_key": api_key,
             "model": model,
         }
+        previous_fuel = original.get(FUEL_CONFIG_KEY)
+        if isinstance(previous_fuel, dict) and isinstance(
+            previous_fuel.get("flat"), bool
+        ):
+            fuel_block["flat"] = previous_fuel["flat"]
+        config[FUEL_CONFIG_KEY] = fuel_block
     else:
         config.pop(FUEL_CONFIG_KEY, None)
 

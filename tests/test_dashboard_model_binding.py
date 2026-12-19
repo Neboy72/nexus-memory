@@ -344,6 +344,42 @@ def test_fuel_sorting_defaults_on_when_the_field_is_missing(client, config_file)
     assert written["fuel"]["model"] == "m"
 
 
+def test_fuel_binding_keeps_an_existing_flat_flag(tmp_path, monkeypatch):
+    nexus = tmp_path / "nexus-config.json"
+    monkeypatch.setattr(server, "NEXUS_CONFIG_PATH", nexus)
+    nexus.write_text(
+        json.dumps(
+            {"fuel": {"base_url": "a", "api_key": "b", "model": "m", "flat": True}}
+        ),
+        encoding="utf-8",
+    )
+
+    assert server._write_fuel_binding("http://x/v1", "k", "m2", True) is True
+
+    written = json.loads(nexus.read_text(encoding="utf-8"))
+    assert written["fuel"] == {
+        "base_url": "http://x/v1",
+        "api_key": "k",
+        "model": "m2",
+        "flat": True,
+    }
+    assert written["fuel"]["flat"] is True
+
+
+def test_fuel_binding_writes_no_flat_key_when_none_existed(tmp_path, monkeypatch):
+    nexus = tmp_path / "nexus-config.json"
+    monkeypatch.setattr(server, "NEXUS_CONFIG_PATH", nexus)
+    nexus.write_text(
+        json.dumps({"fuel": {"base_url": "a", "api_key": "b", "model": "m"}}),
+        encoding="utf-8",
+    )
+
+    assert server._write_fuel_binding("http://x/v1", "k", "m2", True) is True
+
+    written = json.loads(nexus.read_text(encoding="utf-8"))
+    assert "flat" not in written["fuel"]
+
+
 def test_the_form_entry_feeds_the_fuel_chain(
     client, config_file, tmp_path, monkeypatch
 ):

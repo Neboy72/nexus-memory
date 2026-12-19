@@ -158,6 +158,9 @@ async function loadStatus() {
     // Zeile 1: Modellname (feste 13px), Zeile 2: Kosten (kurz, stabil)
     const nameEl = document.getElementById('stat-fuel-model');
     const costEl = document.getElementById('stat-fuel-cost');
+    const stations = Array.isArray(f.stations) ? f.stations : [];
+    const anyPaid = stations.some((s) => s.paid);
+    const isFlat = stations.some((s) => s.flat);
     if (nameEl && costEl) {
       // Die Kachel darf nur nennen, was wirklich offen ist: ohne Station KEINEN
       // Modellnamen (vorher stand hier "glm-5.3-flash:cloud" auch dann, wenn der
@@ -184,7 +187,18 @@ async function loadStatus() {
         const state = f.verified ? 'verified' : 'key present, unverified';
         fuelEl.title = `Station: ${f.provider} (${state}) · Model: ${model.full}`;
       }
-      costEl.textContent = f.enabled ? `$${f.spent_usd.toFixed(2)} / $${f.budget_usd.toFixed(2)}` : '—';
+      costEl.textContent = f.enabled
+        ? (anyPaid
+          ? `$${f.spent_usd.toFixed(2)} / $${f.budget_usd.toFixed(2)}`
+          : (isFlat ? 'flat rate' : 'free'))
+        : '—';
+      if (f.enabled && !anyPaid) {
+        costEl.title = isFlat
+          ? 'Flat rate plan — no per-token charge, the monthly budget does not apply.'
+          : 'Free — runs on your machine, no cost.';
+      } else {
+        costEl.removeAttribute('title');
+      }
       // Beschreibungszeile unter dem Schalter — Betrag aus derselben Quelle wie
       // die Kostenanzeige darüber (NEXUS_FUEL_BUDGET_USD), nicht hartkodiert.
       // Ohne Station ist die ehrliche Aussage nicht der Preis, sondern dass
@@ -194,11 +208,17 @@ async function loadStatus() {
         // "No AI model connected yet" waere hier zu viel behauptet: eine Kette
         // ohne Station kann auch heissen, dass ein Modell eingetragen, aber
         // nicht erreichbar ist. Wahr ist in beiden Faellen: nichts sortiert.
-        hintEl.textContent = f.config_error
-          ? `Your model settings could not be read — ${f.config_error}. Search works anyway.`
-          : (f.provider
-            ? `Sorts old memories with your own AI — hard $${f.budget_usd.toFixed(2)}/month cap.`
-            : 'Nothing sorts your memories yet — search works anyway. Connect a model to sort them automatically.');
+        if (!anyPaid && f.provider && !f.config_error) {
+          hintEl.textContent = isFlat
+            ? 'Sorts old memories with your own AI — flat rate, no per-token charge.'
+            : 'Sorts old memories with your own AI — runs on your machine, no cost.';
+        } else {
+          hintEl.textContent = f.config_error
+            ? `Your model settings could not be read — ${f.config_error}. Search works anyway.`
+            : (f.provider
+              ? `Sorts old memories with your own AI — hard $${f.budget_usd.toFixed(2)}/month cap.`
+              : 'Nothing sorts your memories yet — search works anyway. Connect a model to sort them automatically.');
+        }
       }
       // Der Knopf erscheint nur, wo wirklich etwas fehlt (und die Kachel an ist).
       const fuelConnectEl = document.getElementById('fuel-connect-model');

@@ -565,13 +565,15 @@ class Station:
                  generate: Optional[Callable[[str], str]],
                  estimate: Optional[Callable[..., float]] = None,
                  paid: bool = False,
-                 model: str = ""):
+                 model: str = "",
+                 flat: bool = False):
         self.name = name
         self.probe = probe
         self.generate = generate
         self.estimate = estimate
         self.paid = paid
         self.model = model
+        self.flat = bool(flat)
         self.last_usage: Optional[Dict[str, Any]] = None  # provider usage of the last call
 
 
@@ -685,6 +687,37 @@ def _fuel_from_nexus_config() -> Tuple[str, str, str, Optional[str]]:
     return base, key, model, None
 
 
+def _flat_rate_enabled() -> bool:
+    """True when the explicit custom station is on a flat-rate plan.
+
+    Source 1 is NEXUS_FUEL_FLAT (1/true/yes/on or 0/false/no/off, case- and
+    whitespace-insensitive); an explicit 0 always wins. Empty/unknown falls
+    through to source 2: ``fuel.flat`` in the Nexus config, only when it is a
+    real bool. Missing/corrupt config or anything else -> False. Never raises,
+    never logs values.
+    """
+    try:
+        env = os.environ.get("NEXUS_FUEL_FLAT", "").strip().lower()
+        if env in ("1", "true", "yes", "on"):
+            return True
+        if env in ("0", "false", "no", "off"):
+            return False
+        try:
+            raw = NEXUS_CONFIG_PATH.read_text(encoding="utf-8")
+        except Exception:
+            return False
+        config = json.loads(raw)
+        if not isinstance(config, dict):
+            return False
+        fuel = config.get(FUEL_CONFIG_KEY)
+        if not isinstance(fuel, dict):
+            return False
+        flat = fuel.get("flat")
+        return flat if isinstance(flat, bool) else False
+    except Exception:
+        return False
+
+
 def _fuel_binding() -> Tuple[str, str, str, Optional[str]]:
     """The custom station's ``(base, key, model, error)``.
 
@@ -740,16 +773,19 @@ def build_chain(ollama_base: str, ollama_model: str,
         log.warning("fuel: %s — no custom station from the Nexus config",
                     config_error)
     if fuel_base and fuel_key:  # explicit station always wins its place (after ollama)
-        stations.insert(1, _openai_compat_station("custom", fuel_base, fuel_key,
-                                                  fuel_model or "gpt-5.6-luna"))
+        stations.insert(1, _openai_compat_station(
+            "custom", fuel_base, fuel_key, fuel_model or "gpt-5.6-luna",
+            flat=_flat_rate_enabled()))
     return stations
 
 
-def _openai_compat_station(name: str, base: str, key: str, model: str) -> Station:
+def _openai_compat_station(name: str, base: str, key: str, model: str,
+                           flat: bool = False) -> Station:
     # The probe is a cheap pre-check only: real availability is validated at
     # generation time by the dispatcher, which handles provider errors.
     station = Station(name, probe=lambda: True, generate=None,
-                      estimate=None, paid=True, model=model)
+                      estimate=None, paid=not flat, model=model,
+                      flat=bool(flat))
 
     def _estimate(prompt: str, out: str, usage: Optional[Dict[str, Any]] = None) -> float:
         return _estimate_cost(station.model, prompt, out, usage)
@@ -1018,7 +1054,7 @@ def station_status(ollama_base: Optional[str] = None,
                 log.debug("fuel: station_status probe(%s) failed: %s", station.name, exc)
                 offen = False
             state = "offen" if offen else "zu"
-        elif station.paid:
+        elif station.paid or getattr(station, "flat", False):
             state = "bereit"
         else:
             state = "zu"
@@ -1026,6 +1062,7 @@ def station_status(ollama_base: Optional[str] = None,
             "name": station.name,
             "model": station.model,
             "paid": bool(station.paid),
+            "flat": bool(getattr(station, "flat", False)),
             "state": state,
         })
     out["stations"] = stations
