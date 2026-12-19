@@ -1,3 +1,11 @@
+## [0.22.93] - 2026-12-19
+
+**The document-search tool now says what the code actually does.**
+
+The `search_documents` description promised that documents are not part of agent memory and are never automatically injected. Both halves were wrong: Paperless documents are stored in the same collection under `source=paperless`, they take part in per-turn recall and keyword search by default, and `NEXUS_RECALL_EXCLUDE_SOURCES=paperless` removes them only from the service's retrieval — the plugin's local keyword index does not apply that source filter. The wording now states both paths, says that counts and sums cover at most 4,000 candidates and are estimates at the cap, and keeps the `without_amount` rule.
+
+Tests: `tests/test_search_documents_wording.py` (new).
+
 ## [0.22.92] - 2026-12-19
 
 **Memory AI knows when your plan is flat-rate, and the monthly counter can be reset.**
