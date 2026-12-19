@@ -81,6 +81,10 @@ def _check_hermes() -> dict:
     """Detect Hermes Agent — ONE installation (profiles are roles, not agents)."""
     main_dir = Path.home() / ".hermes"
     cli = shutil.which("hermes")
+    # A bare ~/.hermes with only config.yaml (e.g. Nexus settings) is not a
+    # Hermes installation: require the CLI or the real hermes-agent tree.
+    agent_tree = main_dir / "hermes-agent"
+    detected = bool(cli or agent_tree.exists())
 
     return {
         "id": _instance_id("hermes", str(main_dir)),
@@ -89,11 +93,11 @@ def _check_hermes() -> dict:
         "icon": "",
         "plugin_available": True,
         "mcp_available": True,
-        "config_dir": str(main_dir) if main_dir.exists() else None,
+        "config_dir": str(main_dir) if detected else None,
         "profile": None,
         "cli_path": cli,
-        "nexus_installed": (main_dir / "hermes-agent" / "plugins" / "memory" / "nexus").exists(),
-        "detected": bool(main_dir.exists() or cli),
+        "nexus_installed": (agent_tree / "plugins" / "memory" / "nexus").exists(),
+        "detected": detected,
     }
 
 
