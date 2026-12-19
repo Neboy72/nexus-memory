@@ -3105,12 +3105,17 @@ async def handle_list_tools(role: Optional[str] = None) -> list[types.Tool]:
             name="search_documents",
             description=(
                 "Search the document archive (Paperless bills, invoices, contracts). "
-                "Documents are NOT part of the agent memory and are never auto-injected: "
-                "use this tool when a question is about papers (tax, spending, contracts). "
+                "Documents carry source=paperless in the same collection as memories and "
+                "take part in per-turn recall and keyword search by default; "
+                "NEXUS_RECALL_EXCLUDE_SOURCES=paperless removes them only from the "
+                "service's retrieval (the plugin's local keyword index does not apply "
+                "that filter). Use this tool for papers (tax, spending, contracts). "
                 "Filterable by year, correspondent, document type, tag and amount; "
                 "group_by counts and sum_by sums the extracted totals per year, "
-                "correspondent or type. A document whose total could not be "
-                "extracted has no amount and is counted in without_amount."
+                "correspondent or type. Counts and sums cover at most 4000 candidates, "
+                "so totals are estimates when that cap is reached. A document whose "
+                "total could not be extracted has no amount and is counted in "
+                "without_amount."
             ),
             inputSchema={
                 "type": "object",
