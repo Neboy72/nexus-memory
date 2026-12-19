@@ -77,11 +77,20 @@ they never block normal work by accident. Overrides need a written reason and ar
 <p>Nexus tries stations in order (cheapest first) and <b>skips closed ones automatically</b>.
 Nothing to configure if you have any one of these running.</p>
 <div class="hint"><b>The switch on the dashboard:</b>
-<b>ON</b> = old memories get summarized &amp; sorted automatically, spending against a hard
-<b>$5/month cap</b> (checked before every single paid call, it can never overrun).
-<b>OFF</b> = nothing leaves your machine, memories stay unsorted; everything else still works.
-<b>When to use OFF:</b> if you have no Ollama and no keys, or you simply want zero external
-calls. When ON makes sense: you want the auto-sorting and accept a few cents a month.</div>
+<b>ON</b> = old memories get summarized &amp; sorted automatically. On a pay-per-use provider
+the spend counts against the hard <b>$5/month cap</b> (checked before every single paid call,
+it can never overrun). <b>OFF</b> = nothing leaves your machine, memories stay unsorted;
+everything else still works. <b>When to use OFF:</b> if you have no Ollama and no keys, or you
+simply want zero external calls. When ON makes sense: you want the auto-sorting and accept a
+few cents a month.</div>
+<p><b>Flat-rate plans count nothing.</b> If your provider charges a flat monthly price instead
+of per token (a cloud subscription, for example), tick <b>Flat-rate plan (no per-token charge)</b>
+in the model form. The card then shows <b>flat rate</b> instead of dollars, nothing is booked
+against the $5 cap, and sorting never pauses for a budget. Leave it off for pay-per-use
+providers; the counter then estimates the cost from the reported tokens.</p>
+<p><b>Reset</b> — the small round arrow at the bottom right of the card — sets this month's
+counted spending back to $0.00 after a confirmation. A backup of the old number is kept next
+to the ledger, so nothing is lost; the same click also repairs a damaged counter.</p>
 
 <h2>🔎 Recall ordering, the second opinion on search</h2>
 <p>When you search, Nexus first collects candidates by meaning and by keyword. <b>Recall ordering</b>

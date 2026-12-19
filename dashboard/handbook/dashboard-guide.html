@@ -44,19 +44,20 @@ footer .star a{color:var(--cyan)}
 <tr><td><b>Connected Agents</b></td><td>how many of your agents (Hermes, OpenClaw, Claude Code, …) are registered to use this brain.</td></tr>
 <tr><td><b>Embedding Provider</b></td><td>which "fingerprinting" engine is active. Local providers (like Ollama) keep everything on your machine; cloud providers may cost per use but are usually higher quality.</td></tr>
 <tr><td><b>Access Levels</b></td><td>the distribution of public / trusted / private across your memories, your privacy mix at a glance.</td></tr>
-<tr><td><b>Memory AI (Fuel)</b></td><td>which AI currently sorts old memories, and this month's spend against the $5 cap. The switch next to it turns memory-sorting on or off, see <a href="/handbook/concepts.html">Fuel</a> for when to flip it.</td></tr>
+<tr><td><b>Memory AI (Fuel)</b></td><td>which AI currently sorts old memories and what it costs this month: a dollar amount against the $5 cap, or <b>flat rate</b> when your plan has no per-token charge. The switch next to it turns memory-sorting on or off. <b>Model settings</b> (or a click on the card) opens the model form; <b>Reset</b> zeroes this month's counted spending after a confirm. See <a href="/handbook/concepts.html">Fuel</a> for when to flip it.</td></tr>
 <tr><td><b>Recall Ordering</b></td><td>which model re-orders your search results. One call per search, uses your model's tokens. Without a model the card says so and search keeps its normal order, see <a href="/handbook/concepts.html">Recall ordering</a>.</td></tr>
 </table>
 
 <h2>Connecting a model</h2>
 <p>Both cards above need a chat model. If none is connected the cards say so plainly and
-<b>everything else keeps working</b> — memory, search, saving, all local. The button <b>Connect
-model</b> on the card opens a small form:</p>
+<b>everything else keeps working</b> — memory, search, saving, all local. The button <b>Connect model</b> on the card opens a small form (once a model is connected it
+reads <b>Model settings</b>; a click on the card opens it too):</p>
 <table>
 <tr><th>Field</th><th>What to put in</th></tr>
 <tr><td>Address</td><td>pre-filled for a local Ollama (<code>http://127.0.0.1:11434/v1</code>). For a cloud provider use its OpenAI-compatible address.</td></tr>
 <tr><td>Key</td><td>empty for local Ollama, your provider key for anything in the cloud.</td></tr>
 <tr><td>Model</td><td>the model name as the provider calls it, e.g. what <code>ollama list</code> shows.</td></tr>
+<tr><td>Flat-rate plan</td><td>tick this when your provider charges a flat monthly price instead of per token. Memory AI then sorts without counting against the $5 budget and the card shows <b>flat rate</b>. It takes effect at once.</td></tr>
 </table>
 <p><b>Test connection</b> is a real call: it either answers or tells you what failed. <b>Save</b>
 writes the settings to the same place your agent reads its model from, with a backup and
