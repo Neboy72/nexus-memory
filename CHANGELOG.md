@@ -1,4 +1,4 @@
-## [Unreleased]
+## [0.22.94] - 2026-12-20
 
 **OpenCode and OpenBot can now use Nexus Memory automatically.**
 
