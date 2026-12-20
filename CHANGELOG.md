@@ -1,3 +1,11 @@
+## [0.22.95] - 2026-12-20
+
+**Local embeddings on CPU no longer stall the service.**
+
+Transformers 5 loaded Qwen3 embedding checkpoints in bfloat16 even on CPU. Without fast bfloat16, a 5,200-character memory was about 3.4 times slower than in float32; concurrent calls each started their own 8-thread team and kept a 16-core host pinned at 100 %. The local HuggingFace path now loads CPU models in float32, bounds Torch to `NEXUS_HF_THREADS` (default: min(4, cores/2)) and runs short queries and document embeddings in separate serialized lanes, so a long memory no longer blocks recall prefetch. Other providers and GPU devices are unchanged.
+
+Tests: `tests/test_local_hf_cpu_runtime.py` (new).
+
 ## [0.22.94] - 2026-12-20
 
 **OpenCode and OpenBot can now use Nexus Memory automatically.**

@@ -22,6 +22,7 @@ import asyncio
 import logging
 import os
 import re
+import threading
 from typing import Any, Optional
 
 logger = logging.getLogger(__name__)
@@ -174,6 +175,42 @@ def vector_fingerprint(backend: str, model_name: str, dim: int) -> str:
     return f"{backend_norm}__{model_norm}__{dim}"
 
 
+def _local_hf_threads() -> int:
+    """CPU threads for one local HuggingFace encode.
+
+    A single PyTorch encode otherwise uses half of a big host's cores and
+    concurrent requests oversubscribe it. Keep one lane bounded; callers who
+    want more can raise ``NEXUS_HF_THREADS`` explicitly.
+    """
+    raw = (os.environ.get("NEXUS_HF_THREADS") or "").strip()
+    if raw:
+        try:
+            value = int(raw)
+            if value >= 1:
+                return value
+        except ValueError:
+            pass
+    cpus = os.cpu_count() or 1
+    return max(1, min(4, cpus // 2))
+
+
+def _local_hf_is_cpu(device: Optional[str]) -> bool:
+    """True when the local HF model will run on the CPU."""
+    requested = (device or "").strip().lower()
+    if requested:
+        return requested == "cpu" or requested.startswith("cpu:")
+    try:
+        import torch
+        if torch.cuda.is_available():
+            return False
+        mps = getattr(torch.backends, "mps", None)
+        if mps is not None and mps.is_available():
+            return False
+    except Exception:
+        pass
+    return True
+
+
 class EmbeddingProvider:
     """Auto-detect best embedding provider according to Regel A.
 
@@ -189,8 +226,20 @@ class EmbeddingProvider:
         self._backend: str = "none"
         self._client: Any = None
         self._model: Any = None
+        # Two lanes: a long document encode must not starve short recall
+        # queries. Each lane is serialized; the two lanes can overlap.
+        self._query_encode_lock = threading.Lock()
+        self._doc_encode_lock = threading.Lock()
         self._preferred = preferred or _read_preferred_provider()
         self._detect()
+
+    def _local_encode_lock(self, is_query: bool) -> threading.Lock:
+        attr = "_query_encode_lock" if is_query else "_doc_encode_lock"
+        lock = getattr(self, attr, None)
+        if lock is None:
+            lock = threading.Lock()
+            setattr(self, attr, lock)
+        return lock
 
     @property
     def backend(self) -> str:
@@ -464,9 +513,29 @@ class EmbeddingProvider:
                 )
                 _env_device = (os.environ.get("NEXUS_HF_DEVICE") or "").strip()
                 _device = _env_device or ("cpu" if _apple_silicon else None)
-                self._model = SentenceTransformer(model_name, device=_device)
+                _model_kwargs: dict[str, Any] = {}
+                _cpu_threads = _local_hf_threads()
+                if _local_hf_is_cpu(_device):
+                    # transformers 5 loads Qwen3 checkpoints in bfloat16 even
+                    # on CPU. On CPUs without fast bf16 that is ~3x slower
+                    # than float32 and turns every 4k-char capture into a
+                    # multi-core busy loop. Force float32 and bound threads.
+                    try:
+                        import torch
+                        torch.set_num_threads(_cpu_threads)
+                        _model_kwargs = {"torch_dtype": torch.float32}
+                    except Exception as _torch_exc:
+                        logger.debug("CPU torch tuning skipped: %s", _torch_exc)
+                self._model = SentenceTransformer(
+                    model_name, device=_device, model_kwargs=_model_kwargs or None
+                )
                 probe = self._model.encode("nexus dimension probe")
-                logger.info("Embedding device: %s", _device or "library default")
+                logger.info(
+                    "Embedding device: %s%s",
+                    _device or "library default",
+                    f" (cpu, float32, {_cpu_threads} threads)"
+                    if _model_kwargs else "",
+                )
                 self._name = model_name
                 self._dim = int(len(probe))
                 self._backend = "sentence-transformers"
@@ -540,7 +609,10 @@ class EmbeddingProvider:
 
             return await asyncio.to_thread(_ollama_post)
         if self._model:  # sentence-transformers
-            vector = await asyncio.to_thread(self._model.encode, text)
+            def _encode_local():
+                with self._local_encode_lock(bool(is_query)):
+                    return self._model.encode(text)
+            vector = await asyncio.to_thread(_encode_local)
             return vector.tolist()
         raise RuntimeError(
             f"No embedding provider available ({self._name}).\n"
