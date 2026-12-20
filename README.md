@@ -6,7 +6,7 @@ Your agents forget. Your context gets lost. Your setup knowledge is scattered ac
 
 **Nexus Memory gives every agent one persistent, self-hosted memory they all share.**
 
-Hermes • OpenClaw • Claude Code • Codex • Cursor • Cline • Roo Code • GitHub Copilot • Pi • Continue • Odysseus • Kilo Code …and more!
+Hermes • OpenClaw • Claude Code • OpenCode / OpenBot • Codex • Cursor • Cline • Roo Code • GitHub Copilot • Pi • Continue • Odysseus • Kilo Code …and more!
 
 
 ### Why not just use a CLAUDE.md?
@@ -38,7 +38,7 @@ Nexus Memory offers three integration paths: **Native Plugin** (automatic memory
 
 | Path | Best for | Setup | Memory mode |
 |------|----------|-------|-------------|
-| **Native Plugin** | Hermes Agent, OpenClaw, Claude Code, DeepSeek Harness | `./scripts/install_hermes_plugin.sh`, `install_openclaw_plugin.sh`, `install_claude_plugin.sh`, or `node scripts/install_dsh_plugin.mjs` | **Automatic**: auto-recall + auto-capture + guardrails, no manual tool calls |
+| **Native Plugin** | Hermes Agent, OpenClaw, Claude Code, DeepSeek Harness, OpenCode / OpenBot (OpenCode engine) | `./scripts/install_hermes_plugin.sh`, `install_openclaw_plugin.sh`, `install_claude_plugin.sh`, `node scripts/install_dsh_plugin.mjs`, or copy [`plugins/opencode/`](plugins/opencode/README.md) | **Automatic**: auto-recall + auto-capture + guardrails, no manual tool calls |
 | **MCP Server** | Claude Code, Cursor, Codex, any MCP agent | `nexus-memory` (stdio) | **Manual**: the agent calls `recall` / `remember` explicitly |
 | **Serve Daemon** | Any agent, always-on | `nexus-memory serve` (HTTP, default since v0.21.0) | **Automatic** + stays up when no agent runs |
 
@@ -131,6 +131,8 @@ nexus-memory                           # or: nexus-memory serve (daemon), nexus-
 
 > **DeepSeek Harness (Node, not Python).** `node scripts/install_dsh_plugin.mjs` needs Node 22+ and npm. It installs the plugin's own npm packages in the folder the DSH profile registers (`npm install --omit=dev`), enrols this harness with the installation key, and writes the agent key into the profile's `.env` — so the harness starts with `NEXUS_AGENT_KEY` set. Without that first step the tool bridge stays silent while the plugin itself looks loaded. `--dry-run` checks everything and writes nothing, `--profile` picks a profile other than `desktop`. Details: [`plugins/dsh/README.md`](plugins/dsh/README.md).
 
+> **OpenCode / OpenBot (Node, manual copy).** OpenBot agents that run on the OpenCode engine load the plugin in [`plugins/opencode/`](plugins/opencode/README.md): copy the folder into the OpenCode plugins directory OpenBot uses and register it in `opencode.json`, with Node 22+ (no npm install or build step). The full walkthrough for OpenBot, including the optional MCP connector for explicit `recall` / `remember` tools, is in [`plugins/opencode/OPENBOT.md`](plugins/opencode/OPENBOT.md).
+>
 > **The installer builds the plugin's own venv for you.** Hermes runs Nexus as a *memory provider*, and only Hermes' plugin manager reads `pip_dependencies` from `plugin.yaml` — the provider path does not. So the installer creates `~/.nexus-memory/plugin-venv` and installs the runtime dependencies there. The plugin adds that venv to its own import path at startup, which is why nothing is ever written into Hermes' interpreter (it may be pipx- or system-managed and read-only).
 >
 > If a dependency ever goes missing anyway, the plugin heals itself: the "missing package" verdict expires (default 60 s), the next probe retries the import, and the *running* process recovers without a restart. The repair command in the warning text targets the plugin venv, never your Hermes install.

@@ -1,3 +1,11 @@
+## [Unreleased]
+
+**OpenCode and OpenBot can now use Nexus Memory automatically.**
+
+New native plugin under `plugins/opencode/`: auto-recall before a turn (injected as a session instruction, not as user text) and auto-capture after it, against an existing `nexus-memory serve`. Both jobs fail open; no own store, no embeddings, no npm dependencies. Includes the English OpenBot guide `plugins/opencode/OPENBOT.md` (plugin for the OpenCode engine plus optional MCP connector for explicit tools).
+
+Tests: `node --test` in `plugins/opencode/` (31 tests).
+
 ## [0.22.93] - 2026-12-19
 
 **The document-search tool now says what the code actually does.**

@@ -1,0 +1,30 @@
+{
+  "name": "opencode-nexus-memory",
+  "version": "0.1.0",
+  "description": "Nexus Memory for OpenCode: auto-recall before a turn, auto-capture after it.",
+  "type": "module",
+  "private": true,
+  "engines": { "node": ">=22" },
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js"
+  },
+  "files": [
+    "index.js",
+    "lib/*.js",
+    "README.md",
+    "HANDOVER.md",
+    "OPENBOT.md"
+  ],
+  "scripts": {
+    "test": "node --test"
+  },
+  "license": "MIT",
+  "keywords": [
+    "opencode",
+    "opencode-plugin",
+    "memory",
+    "nexus-memory",
+    "qdrant"
+  ]
+}
