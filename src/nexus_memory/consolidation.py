@@ -113,6 +113,25 @@ def _source_date(payload: Any) -> str:
 class _SkipPointError(Exception):
     """Raised when a point must be excluded from consolidation entirely."""
 
+
+class _DuplicateFactError(Exception):
+    """Raised when a distilled fact's fixed ID already exists in the collection."""
+
+
+def _consolidation_fact_key(text: str) -> str:
+    """Stable key for a distilled fact's ID.
+
+    Same normalization as ``_fact_dedup_text`` in the Hermes plugin: backticks
+    removed, whitespace collapsed, lowercase, edge punctuation stripped. Two
+    runs distilling the same fact must hit the same point.
+    """
+    klar = text or ""
+    for zeichen in ("`",):
+        klar = klar.replace(zeichen, "")
+    klar = " ".join(klar.split()).strip().lower()
+    klar = klar.strip(" .,;:!?\"'")
+    return "nexus-consolidation:" + klar
+
 # Valid access levels + which candidate levels a fact may conflict with.
 # Conflict resolution must not cross visibility domains: a public fact
 # must never suppress/supersede a private memory (and vice versa).
@@ -605,8 +624,13 @@ class Consolidator:
                         duplicates += 1
                         continue
                     if not dry_run:
-                        new_id, fact_scope = self._store_fact(
-                            fact, p.id, source_payload=payload)
+                        try:
+                            new_id, fact_scope = self._store_fact(
+                                fact, p.id, source_payload=payload)
+                        except _DuplicateFactError as dup_exc:
+                            duplicates += 1
+                            log.info("consolidation: %s", dup_exc)
+                            continue
                         batch_new_facts.append(fact)
                         batch_assigned_scopes.add(fact_scope)
                         for old_id in supersede_ids:
@@ -820,8 +844,24 @@ class Consolidator:
         fact = _prepared["content"]
         access_level = _prepared["access_level"]
 
+        # Fixed ID derived from the normalized fact text: re-distilling the
+        # same fact on a later run hits the same point instead of duplicating.
+        new_id = str(uuid.uuid5(uuid.NAMESPACE_DNS,
+                                _consolidation_fact_key(fact)))
+        # Check the fixed ID before writing: an existing point is never
+        # overwritten, the fact is skipped. A failed lookup aborts the write
+        # (source point stays unmarked and is retried later).
+        try:
+            _existing_found = self._store.client.retrieve(
+                collection_name=self._collection, ids=[new_id],
+                with_payload=False, with_vectors=False)
+        except Exception as exc:
+            raise RuntimeError(
+                f"consolidation: existence check for {new_id} failed: {exc}") from exc
+        if _existing_found:
+            raise _DuplicateFactError(
+                f"consolidation: fact already exists ({new_id}) — skipped")
         vec = self._embed(fact)
-        new_id = str(uuid.uuid4())
         now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         # Auto-scope the distilled fact the same way direct saves are scoped
         # (mcp_server remember-path): inherit a clearly matching existing
@@ -861,7 +901,8 @@ class Consolidator:
         upsert_named(
             self._store.client, upsert_kwargs["collection_name"],
             upsert_kwargs["points"], vector_name,
-            # Frische Kennung (uuid4): kein Ueberschreiben, kein Lesezugriff.
+            # Feste Kennung (uuid5), oben als noch nicht vorhanden geprueft:
+            # kein Ueberschreiben, kein zusaetzlicher Lesezugriff hier.
             existing={},
         )
         # Bewegungsprotokoll (Nachtrag 15.11.2026): die Konsolidierung legte
@@ -950,6 +991,10 @@ class Consolidator:
                         fact, point_id, source_payload=source_payload)
                 else:
                     new_id, _fact_scope = self._store_fact(fact, point_id)
+            except _DuplicateFactError as dup_exc:
+                log.info("backfill: point %s duplicate skipped: %s", point_id, dup_exc)
+                duplicates += 1
+                continue
             except _SkipPointError as skip_exc:
                 # W33-3: defense in depth — _store_fact refuses the audit
                 # entry itself. Skip it with a log, never as an exception.

@@ -40,6 +40,19 @@ class FakeQdrant:
         self.upserts = []          # (collection, points)
         self.payload_sets = []     # (collection, payload, point_ids)
         self.queries = []
+        self.retrieves = []        # ids looked up via retrieve()
+
+    # point lookup used by _store_fact's fixed-ID existence check
+    def retrieve(self, collection=None, ids=None, with_payload=False,
+                 with_vectors=False, collection_name=None, **kw):
+        wanted = {str(i) for i in (ids or [])}
+        self.retrieves.append(sorted(wanted))
+        found = []
+        for _name, points in self.upserts:
+            for p in points:
+                if str(p.id) in wanted:
+                    found.append(SimpleNamespace(id=p.id, payload=p.payload))
+        return found
 
     # scroll API used by _next_raw_batch
     def scroll(self, collection=None, scroll_filter=None, limit=64, offset=None,
@@ -569,6 +582,75 @@ class TestGuardrailAuditExclusion:
         c, prompts = _make(q, [])
         c._store_fact("Der Verteiler steht im Flur neben der Kellertuer", "raw-1")
         assert q.upserts and q.upserts[0][1][0].payload["content"].startswith("Der Verteiler")
+
+
+# ── 7b. fixed fact IDs: repeated runs must not create duplicates ─────
+
+class TestFixedFactIds:
+    def test_consolidation_fact_key_normalizes_like_plugin(self):
+        a = C._consolidation_fact_key("  `Der`   Verteiler steht im Flur. ")
+        b = C._consolidation_fact_key("der verteiler steht im flur")
+        assert a == b == "nexus-consolidation:der verteiler steht im flur"
+        assert C._consolidation_fact_key("foo_bar") != C._consolidation_fact_key("foobar")
+
+    def test_fixed_id_is_uuid5_of_normalized_key(self):
+        q = FakeQdrant([], similar_points=[])
+        c, _ = _make(q, [])
+        fact = "Der Verteiler steht im Flur neben der Kellertuer"
+        new_id, _scope = c._store_fact(fact, "raw-1")
+        import uuid
+        expected = str(uuid.uuid5(
+            uuid.NAMESPACE_DNS, C._consolidation_fact_key(fact)))
+        assert new_id == expected
+
+    def test_same_fact_twice_creates_one_point_and_second_run_skips(self):
+        fact = "Der Verteiler steht im Flur neben der Kellertuer"
+        q = FakeQdrant([_raw_point("raw-1")], similar_points=[])
+        c1, _ = _make(q, ['{"facts": ["%s"]}' % fact])
+        rep1 = c1.run(batch_size=1)
+        assert rep1["facts_created"] == 1
+        assert len(q.upserts) == 1
+
+        c2, _ = _make(q, ['{"facts": ["%s"]}' % fact])
+        rep2 = c2.run(batch_size=1)
+        assert rep2["facts_created"] == 0
+        assert rep2["duplicates"] == 1
+        assert len(q.upserts) == 1          # nothing overwritten, nothing added
+        assert q.retrieves and q.retrieves[0]
+
+    def test_normalized_variant_hits_same_point(self):
+        q = FakeQdrant([], similar_points=[])
+        c, _ = _make(q, [])
+        id1, _ = c._store_fact("Der Verteiler steht im Flur.", "raw-1")
+        with pytest.raises(C._DuplicateFactError):
+            c._store_fact("`der  verteiler steht im flur`", "raw-2")
+        assert len(q.upserts) == 1
+        assert str(q.upserts[0][1][0].id) == id1
+
+    def test_new_fact_is_written(self):
+        q = FakeQdrant([_raw_point("raw-1")], similar_points=[])
+        c1, _ = _make(q, ['{"facts": ["Der Verteiler steht im Flur"]}'])
+        assert c1.run(batch_size=1)["facts_created"] == 1
+
+        c2, _ = _make(q, ['{"facts": ["Die Karten sind bestellt"]}'])
+        rep2 = c2.run(batch_size=1)
+        assert rep2["facts_created"] == 1
+        assert rep2["duplicates"] == 0
+        assert len(q.upserts) == 2
+        ids = {str(u[1][0].id) for u in q.upserts}
+        assert len(ids) == 2
+
+    def test_consolidate_point_counts_duplicate_as_skip(self):
+        fact = "Der Verteiler steht im Flur neben der Kellertuer"
+        q = FakeQdrant([], similar_points=[])
+        c1, _ = _make(q, ['{"facts": ["%s"]}' % fact])
+        assert c1.consolidate_point("raw-1", "User: x")["created"] == 1
+
+        c2, _ = _make(q, ['{"facts": ["%s"]}' % fact])
+        res = c2.consolidate_point("raw-2", "User: y")
+        assert res["created"] == 0
+        assert res["duplicates"] == 1
+        assert len(q.upserts) == 1
 
 
 # ── 8. security: conflict resolution respects access boundaries ──────
