@@ -1509,10 +1509,14 @@ def _fact_dedup_text(text: str, source: str = "") -> str:
 
     Zwei Laeufe, die denselben Fakt aus derselben Quelle ziehen, sollen
     denselben Punkt treffen. Deshalb: Herkunft plus Text, wobei Groß- und
-    Kleinschreibung, mehrfache Leerzeichen und Satzzeichen am Rand keine
-    Rolle spielen. Inhaltliche Unterschiede bleiben Unterschiede.
+    Kleinschreibung, mehrfache Leerzeichen, Backticks (`` ` ``) und
+    Satzzeichen am Rand keine Rolle spielen. Inhaltliche Unterschiede
+    bleiben Unterschiede.
     """
-    klar = " ".join((text or "").split()).strip().lower()
+    klar = text or ""
+    for zeichen in ("`",):
+        klar = klar.replace(zeichen, "")
+    klar = " ".join(klar.split()).strip().lower()
     klar = klar.strip(" .,;:!?\"'")
     return f"{(source or '').strip()}|{klar}"
 
@@ -5394,12 +5398,111 @@ class NexusMemoryProvider:
 
     def on_memory_write(self, action: str, target: str, content: str,
                         metadata: Optional[Dict[str, Any]] = None) -> None:
-        if action in ("add", "replace") and content:
-            try: self._upsert(text=content, category=(metadata or {}).get("category", "fact"),
-                              # Mirror of a built-in memory write: the same content,
-                              # so the same privacy. Was "public" until 09.10.2026.
-                              access_level="private", source="hermes-builtin")
-            except Exception as exc: logger.warning("on_memory_write mirror failed: %s", exc)
+        meta = metadata or {}
+        try:
+            if action == "remove":
+                # Der entfernte Eintrag steht in previous_content (oder
+                # old_text); leerer content ist moeglich. Den Spiegel-Punkt
+                # ueberholt markieren statt loeschen.
+                entfernt = str(meta.get("previous_content")
+                               or meta.get("old_text") or content or "")
+                if not entfernt:
+                    logger.debug("on_memory_write remove: kein Text, nichts zu markieren")
+                    return
+                key = "hermes-builtin:" + _fact_dedup_text(entfernt, source="hermes-builtin")
+                pid = str(uuid.uuid5(uuid.NAMESPACE_DNS, key))
+                if not self._point_exists(pid):
+                    # Nach einem replace traegt der Punkt weiter die Kennung
+                    # des alten Textes, sein Inhalt ist aber der neue. Deshalb
+                    # zusaetzlich ueber Herkunft und Text suchen.
+                    pid = self._find_builtin_mirror_id(entfernt)
+                if not pid:
+                    logger.debug("on_memory_write remove: kein Spiegel-Punkt %s", key[:32])
+                    return
+                ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+                self._qdrant.set_payload(
+                    collection_name=self._collection,
+                    payload={"lifecycle_status": "deprecated",
+                             "superseded_at": ts,
+                             "valid_to": ts,
+                             "supersede_reason": "hermes-builtin remove"},
+                    points=[pid],
+                )
+                logger.info("on_memory_write remove: Spiegel-Punkt %s ueberholt", pid[:8])
+                return
+            if action not in ("add", "replace") or not content:
+                return
+            if action == "replace":
+                alt = str(meta.get("previous_content") or meta.get("old_text") or "")
+                # Unveraenderter Text: kein Schreibvorgang, keine Protokollzeile.
+                if alt and (_fact_dedup_text(alt, source="hermes-builtin")
+                            == _fact_dedup_text(content, source="hermes-builtin")):
+                    logger.debug("on_memory_write replace: Text unveraendert, kein Schreibvorgang")
+                    return
+                alter_key = ("hermes-builtin:"
+                             + _fact_dedup_text(alt, source="hermes-builtin")
+                             if alt else "")
+                alter_pid = (str(uuid.uuid5(uuid.NAMESPACE_DNS, alter_key))
+                             if alter_key else "")
+                if alter_pid and self._point_exists(alter_pid):
+                    # Denselben Punkt mit dem neuen Text ueberschreiben
+                    # (merge in upsert_named erhaelt created_at/use_count/scope).
+                    dedup_key = alter_key
+                else:
+                    # Altbestand ohne feste Kennung: Fallback auf neuen Text.
+                    dedup_key = "hermes-builtin:" + _fact_dedup_text(content, source="hermes-builtin")
+            else:
+                dedup_key = "hermes-builtin:" + _fact_dedup_text(content, source="hermes-builtin")
+                pid = str(uuid.uuid5(uuid.NAMESPACE_DNS, dedup_key))
+                if self._point_exists(pid):
+                    logger.debug("on_memory_write add: Punkt %s schon vorhanden", pid[:8])
+                    return
+            self._upsert(text=content, category=meta.get("category", "fact"),
+                         # Mirror of a built-in memory write: the same content,
+                         # so the same privacy. Was "public" until 09.10.2026.
+                         access_level="private", source="hermes-builtin",
+                         dedup_key=dedup_key)
+        except Exception as exc: logger.warning("on_memory_write mirror failed: %s", exc)
+
+    def _find_builtin_mirror_id(self, text: str) -> str:
+        """Spiegel-Punkt anhand von Herkunft und Inhalt finden (21.12.2026).
+
+        ``on_memory_write("replace")`` ueberschreibt den Punkt unter der
+        Kennung des ALTEN Textes. Ein ``remove`` mit dem aktuellen Text
+        berechnet daraus eine andere Kennung und trifft ihn nicht. Gesucht
+        wird deshalb per Filter: ``source == "hermes-builtin"``, Inhalt gleich
+        dem entfernten Text (Feld ``content`` oder ``text``), nicht bereits
+        ueberholt. Gibt die Kennung zurueck oder ``""``.
+        """
+        try:
+            from qdrant_client import models as qm
+            flt = qm.Filter(
+                must=[qm.FieldCondition(key="source",
+                                        match=qm.MatchValue(value="hermes-builtin"))],
+                should=[qm.FieldCondition(key="content",
+                                          match=qm.MatchValue(value=text)),
+                        qm.FieldCondition(key="text",
+                                          match=qm.MatchValue(value=text))],
+                must_not=[qm.FieldCondition(key="lifecycle_status",
+                                            match=qm.MatchAny(any=["deprecated",
+                                                                  "rolled_back"]))],
+            )
+            treffer, _ = self._qdrant.scroll(
+                collection_name=self._collection, scroll_filter=flt,
+                limit=32, with_payload=True, with_vectors=False,
+            )
+        except Exception as exc:
+            logger.debug("on_memory_write remove: Suche fehlgeschlagen: %s", exc)
+            return ""
+        ziel = _fact_dedup_text(text, source="hermes-builtin")
+        for punkt in treffer or []:
+            pl = getattr(punkt, "payload", None) or {}
+            if (pl.get("lifecycle_status") or "canonical") in ("deprecated", "rolled_back"):
+                continue
+            if _fact_dedup_text(_point_text(pl), source="hermes-builtin") != ziel:
+                continue
+            return str(punkt.id)
+        return ""
 
     def _config_path(self) -> str:
         """``<hermes_home>/nexus/config.json`` — the file _load_config reads."""
