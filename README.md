@@ -22,7 +22,7 @@ Every agent community runs into the same wall: the notes file. It works — unti
 [![License](https://img.shields.io/github/license/Neboy72/nexus-memory?style=flat-square)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue?style=flat-square&logo=python)](https://www.python.org/)
 [![Qdrant](https://img.shields.io/badge/qdrant-v1.12+-purple?style=flat-square)](https://qdrant.tech/)
-[![Version](https://img.shields.io/badge/version-0.22.95-brightgreen?style=flat-square)](https://github.com/Neboy72/nexus-memory/releases)
+[![Version](https://img.shields.io/badge/version-0.22.96-brightgreen?style=flat-square)](https://github.com/Neboy72/nexus-memory/releases)
 [![Tests](https://img.shields.io/badge/tests-green-brightgreen?style=flat-square)](tests/)
 [![MCP](https://img.shields.io/badge/MCP-native-orange?style=flat-square)](https://modelcontextprotocol.io)
 
@@ -296,7 +296,7 @@ or `public` is a deliberate step in the dashboard — and it applies immediately
 4. `OPENAI_API_KEY` (model via `NEXUS_FUEL_MODEL_OPENAI`)
 5. `NOUS_API_KEY` (model via `NEXUS_FUEL_MODEL_NOUS`)
 
-Only local Ollama is probed up front; a keyed door stays "ready" until the call actually succeeds (a key is an expectation, not a certainty). With no door open the daemon sleeps and knocks again on the next tick — memories stay unsorted, and the dashboard now says exactly that instead of naming a model you cannot reach. The monthly cap `NEXUS_FUEL_BUDGET_USD` (default $5) covers the paid doors only; local Ollama is free and never counted. There is deliberately no "just use my main chat model" shortcut: sorting would then eat the paid quota your real conversations need. Consolidated facts inherit the source memory's `access_level`; guardrail-override audit entries are never consolidated.
+Only local Ollama is probed up front; a keyed door stays "ready" until the call actually succeeds (a key is an expectation, not a certainty). With no door open the daemon sleeps and knocks again on the next tick — memories stay unsorted, and the dashboard now says exactly that instead of naming a model you cannot reach. The monthly cap `NEXUS_FUEL_BUDGET_USD` (default $5) covers the paid doors only; local Ollama is free and never counted. There is deliberately no "just use my main chat model" shortcut: sorting would then eat the paid quota your real conversations need. Consolidated facts inherit the source memory's `access_level`; guardrail-override audit entries are never consolidated. Each distilled fact gets a deterministic id derived from its normalized text, so a repeated run skips facts that are already stored instead of adding copies.
 
 **Fact lifecycle 🧬** — Append-only state machine: `pending → canonical | deprecated | rolled_back`. Every revision carries `fact_id`, `version_id`, `content_hash`, `supersedes` and a mandatory `decision_event` — no silent overwrites, no zombie facts. `create_pending()` / `promote()` / `deprecate()` / `rollback()` drive it; a reranked update no longer stays findable by its refuted wording.
 
@@ -424,4 +424,4 @@ MIT: use it, modify it, ship it.
 
 ☕️ [Buy me a Ko-fi](https://ko-fi.com/nexusmemory) · ❤️ [GitHub Sponsors](https://github.com/sponsors/Neboy72)
 
-<sub>Built by [Nebo](https://github.com/Neboy72) · continuously developed · v0.22.95 · One memory for all your agents</sub>
+<sub>Built by [Nebo](https://github.com/Neboy72) · continuously developed · v0.22.96 · One memory for all your agents</sub>

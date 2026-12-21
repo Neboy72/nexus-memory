@@ -1,3 +1,11 @@
+## [0.22.96] - 2026-12-21
+
+**Repeated writes no longer pile up duplicate memories in the Hermes mirror or in consolidation.**
+
+The Hermes plugin's built-in rule mirror now derives a stable point id from the normalized rule text (`uuid5`), so an unchanged rule is left alone, an edited rule overwrites the same point instead of adding another copy, and a removed rule marks its mirror point `deprecated` with `supersede_reason "hermes-builtin remove"` instead of deleting anything. Text normalization also strips backticks and Markdown markers, so formatting-only edits keep the same id. Consolidation now gives each distilled fact a deterministic id derived from its text as well: when a point with that id already exists, the write is skipped, so repeated consolidation runs no longer create duplicate points. Points written before the switch keep their random ids and stay as they are.
+
+Tests: `tests/test_hermes_plugin_write_dedup.py` (new), `tests/test_consolidation.py` (extended).
+
 ## [0.22.95] - 2026-12-20
 
 **Local embeddings on CPU no longer stall the service.**
