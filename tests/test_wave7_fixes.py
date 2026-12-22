@@ -283,23 +283,29 @@ class TestH6AuxIndexRebuild:
         assert "id1" in r._chunk_text_lookup
 
         r.update_index(memories_to_add=[("id2", "python and Docker in London")])
+        # 0.22.97: der BM25-Neubau laeuft entkoppelt im Worker; fuer den Test
+        # sofort ausfuehren, statt 2 s Ruhefrist abzuwarten.
+        r._flush_bm25()
         assert r._chunk_text_lookup["id2"] == "python and docker in london"
         assert any("id2" in ids for ids in r._entity_index.values())
 
         # Removal keeps the lookups consistent too.
         r.update_index(memories_to_remove=["id2"])
+        r._flush_bm25()
         assert "id2" not in r._chunk_text_lookup
 
-    def test_empty_corpus_invalidates_bm25(self, tmp_path):
+    def test_empty_corpus_invalidates_bm25(self, tmp_path, monkeypatch):
         pytest.importorskip("bm25s")
         from nexus.retrieval import HybridRetriever
 
+        monkeypatch.setenv("NEXUS_BM25_WORKER", "0")
         r = HybridRetriever(collection_name="test-collection")
         r._index_dir = tmp_path / "bm25"
-        r._ids = ["id1"]
-        r._texts = ["iphone"]
-        r._bm25 = None
+        r.index_from_texts(["iphone"], ["id1"])
         r.update_index(memories_to_remove=["id1"])
+        # Nachtrag 2: sofort ueber Tombstone unsichtbar, physisch nach Publish.
+        assert r.search_bm25("iphone", top_k=3) == []
+        r._flush_bm25()
         assert r._bm25 is None
         assert r._chunk_text_lookup == {}
 

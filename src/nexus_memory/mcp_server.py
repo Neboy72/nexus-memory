@@ -916,8 +916,10 @@ def _keyword_index_module():
 
 
 def _index_written_point(payload: dict) -> None:
-    """Zieht einen erfolgreich geschriebenen Punkt im Stichwortindex nach.
+    """Meldet einen erfolgreich geschriebenen Punkt dem Stichwortindex.
 
+    Kein Schreiben, kein Qdrant, kein SQLite hier: ``mark_dirty`` setzt nur
+    ein Flag und merkt den schlanken Payload fuer den einen Hintergrund-Worker.
     Fehler duerfen das Schreiben nicht verhindern: der Index ist eine Zugabe,
     fehlt der Eintrag, faellt die Einspielung auf die Aehnlichkeitssuche
     zurueck.
@@ -926,9 +928,9 @@ def _index_written_point(payload: dict) -> None:
     if module is None:
         return
     try:
-        module.upsert_point(payload, collection=COLLECTION_NAME)
+        module.mark_dirty(COLLECTION_NAME, payload=payload)
     except Exception as exc:
-        logging.debug(f"Stichwortindex nicht nachgezogen: {exc}")
+        logging.debug(f"Stichwortindex nicht vorgemerkt: {exc}")
 
 
 def _access_levels_compatible(new_level: str, old_level) -> bool:
@@ -1580,48 +1582,57 @@ class MemoryStore:
         _existing_found = False
         _existing_unreadable = False
         if _requested_id:
-            try:
-                _existing_point = self.client.retrieve(
-                    collection_name=COLLECTION_NAME,
-                    ids=[entry_id],
-                    with_payload=True,
-                    with_vectors=False,
-                )
-                if _existing_point:
-                    _existing_found = True
-                    _old_payload = dict(_existing_point[0].payload or {})
-            except Exception as exc:  # noqa: BLE001 — Lesefehler heisst: unbekannt
-                _existing_unreadable = True
-                logging.warning(
-                    f"Punkt {entry_id[:8]} nicht lesbar — Eigentum nicht "
-                    f"pruefbar (fuer 'know' wird abgelehnt): {exc}"
-                )
+            def _check_existing():
+                old_payload: dict = {}
+                found = False
+                unreadable = False
+                try:
+                    existing_point = self.client.retrieve(
+                        collection_name=COLLECTION_NAME,
+                        ids=[entry_id],
+                        with_payload=True,
+                        with_vectors=False,
+                    )
+                    if existing_point:
+                        found = True
+                        old_payload = dict(existing_point[0].payload or {})
+                except Exception as exc:  # noqa: BLE001 — Lesefehler heisst: unbekannt
+                    unreadable = True
+                    logging.warning(
+                        f"Punkt {entry_id[:8]} nicht lesbar — Eigentum nicht "
+                        f"pruefbar (fuer 'know' wird abgelehnt): {exc}"
+                    )
 
-            # Der Aufrufer kommt aus dem Request (Agentenschluessel), nie aus
-            # einem Feld. Ein Bibliotheksaufruf ohne Request-Kontext nimmt den
-            # Verfasser, den ``require_agent_id`` gerade festgelegt hat.
-            _owner_caller = resolve_agent_id(_request_agent_id() or author)
-            _owner_role = agent_role(_owner_caller)
-            _is_new_point = not _existing_found and not _existing_unreadable
-            if not _is_new_point and not roles.is_owner(
-                    _old_payload, _owner_caller, _owner_role):
-                service_log.record(
-                    "denied", "refused", target_id=entry_id,
-                    reason="not owner", via=via, actor=_owner_caller,
-                )
-                logging.warning(
-                    f"Write refused: {_owner_caller} [{_owner_role}] may not "
-                    f"overwrite {entry_id[:8]}"
-                )
-                return {
-                    "status": "denied",
-                    "error": "not owner",
-                    "role": _owner_role,
-                }
+                # Der Aufrufer kommt aus dem Request (Agentenschluessel), nie aus
+                # einem Feld. Ein Bibliotheksaufruf ohne Request-Kontext nimmt den
+                # Verfasser, den ``require_agent_id`` gerade festgelegt hat.
+                caller = resolve_agent_id(_request_agent_id() or author)
+                role = agent_role(caller)
+                is_new = not found and not unreadable
+                if not is_new and not roles.is_owner(old_payload, caller, role):
+                    service_log.record(
+                        "denied", "refused", target_id=entry_id,
+                        reason="not owner", via=via, actor=caller,
+                    )
+                    logging.warning(
+                        f"Write refused: {caller} [{role}] may not "
+                        f"overwrite {entry_id[:8]}"
+                    )
+                    return old_payload, found, unreadable, {
+                        "status": "denied",
+                        "error": "not owner",
+                        "role": role,
+                    }
+                return old_payload, found, unreadable, None
+
+            (_old_payload, _existing_found, _existing_unreadable,
+             _denied) = await asyncio.to_thread(_check_existing)
+            if _denied is not None:
+                return _denied
 
         # Universal access counting: one write per remember() — every client
         # path lands here (fail-open, see _count_memory_access).
-        _count_memory_access(write=True)
+        await asyncio.to_thread(_count_memory_access, write=True)
 
         created_at = datetime.now(timezone.utc).isoformat()
 
@@ -1699,53 +1710,60 @@ class MemoryStore:
         #      orphaned deprecations behind.
         superseded_ids: list[str] = []
         if category in ("fact", "rule", "preference", "procedure"):
-            try:
-                query_kwargs: dict[str, Any] = {
-                    "collection_name": COLLECTION_NAME,
-                    "query": vector,
-                    "query_filter": qmodels.Filter(
-                        must=[
-                            qmodels.FieldCondition(
-                                key="category",
-                                match=qmodels.MatchValue(value=category),
-                            ),
-                            qmodels.FieldCondition(
-                                key="lifecycle_status",
-                                match=qmodels.MatchValue(value="canonical"),
-                            ),
-                        ],
-                    ),
-                    "limit": 3,
-                    "score_threshold": 0.90,
-                }
-                if self.vector_name:
-                    query_kwargs["using"] = self.vector_name
-                existing = self.client.query_points(**query_kwargs)
-                for point in existing.points:
-                    score = float(point.score or 0.0)
-                    if score < 0.90:
-                        continue
-                    cand_payload = point.payload or {}
-                    if not _access_levels_compatible(
-                        access_level, cand_payload.get("access_level")
-                    ):
-                        logging.info(
-                            f"Auto-supersession skipped {str(point.id)[:8]}: "
-                            f"access level {cand_payload.get('access_level')!r} "
-                            f"is not compatible with new fact level {access_level!r}"
-                        )
-                        continue
-                    cand_text = point_text(cand_payload)
-                    if _token_jaccard(text, cand_text) < 0.5:
-                        logging.info(
-                            f"Auto-supersession skipped {str(point.id)[:8]}: "
-                            f"score {score:.3f} >= 0.90 but token overlap "
-                            f"< 0.5 (independent fact)"
-                        )
-                        continue
-                    superseded_ids.append(str(point.id))
-            except Exception as sup_err:
-                logging.warning(f"Auto-supersession check failed (non-blocking): {sup_err}")
+            def _find_superseded() -> list[str]:
+                found_ids: list[str] = []
+                try:
+                    query_kwargs: dict[str, Any] = {
+                        "collection_name": COLLECTION_NAME,
+                        "query": vector,
+                        "query_filter": qmodels.Filter(
+                            must=[
+                                qmodels.FieldCondition(
+                                    key="category",
+                                    match=qmodels.MatchValue(value=category),
+                                ),
+                                qmodels.FieldCondition(
+                                    key="lifecycle_status",
+                                    match=qmodels.MatchValue(value="canonical"),
+                                ),
+                            ],
+                        ),
+                        "limit": 3,
+                        "score_threshold": 0.90,
+                    }
+                    if self.vector_name:
+                        query_kwargs["using"] = self.vector_name
+                    existing = self.client.query_points(**query_kwargs)
+                    for point in existing.points:
+                        score = float(point.score or 0.0)
+                        if score < 0.90:
+                            continue
+                        cand_payload = point.payload or {}
+                        if not _access_levels_compatible(
+                            access_level, cand_payload.get("access_level")
+                        ):
+                            logging.info(
+                                f"Auto-supersession skipped {str(point.id)[:8]}: "
+                                f"access level {cand_payload.get('access_level')!r} "
+                                f"is not compatible with new fact level {access_level!r}"
+                            )
+                            continue
+                        cand_text = point_text(cand_payload)
+                        if _token_jaccard(text, cand_text) < 0.5:
+                            logging.info(
+                                f"Auto-supersession skipped {str(point.id)[:8]}: "
+                                f"score {score:.3f} >= 0.90 but token overlap "
+                                f"< 0.5 (independent fact)"
+                            )
+                            continue
+                        found_ids.append(str(point.id))
+                except Exception as sup_err:
+                    logging.warning(
+                        f"Auto-supersession check failed (non-blocking): {sup_err}"
+                    )
+                return found_ids
+
+            superseded_ids = await asyncio.to_thread(_find_superseded)
 
         # Auto-assign expiry policy based on category
         CATEGORY_EXPIRY = {
@@ -1834,44 +1852,49 @@ class MemoryStore:
         # ``existing={}`` — er ist neu, es gibt nichts zu lesen.
 
         # Writes carry the vector NAME inside each point (``using`` is read-only).
-        from nexus_memory.collection_vectors import upsert_named
-        upsert_named(
-            self.client, COLLECTION_NAME,
-            [qmodels.PointStruct(id=entry_id, vector=vector, payload=payload)],
-            self.vector_name,
-            existing={entry_id: _old_payload} if _requested_id else {},
-        )
+        def _persist_point() -> str:
+            from nexus_memory.collection_vectors import upsert_named
+            upsert_named(
+                self.client, COLLECTION_NAME,
+                [qmodels.PointStruct(id=entry_id, vector=vector, payload=payload)],
+                self.vector_name,
+                existing={entry_id: _old_payload} if _requested_id else {},
+            )
 
-        # Geltungsbereich (24.11.2026): ``scope`` oben ist der ANGEFRAGTE Wert.
-        # Beim Ueberschreiben bleibt im Punkt aber der alte stehen — das
-        # Zusammenfuehren nimmt den vorhandenen Punkt als Basis, und ``scope``
-        # gehoert zu den Feldern, die bleiben. Ohne diese Zeile behaupteten
-        # Antwort und Bewegungsprotokoll einen Bereich, in dem der Punkt gar
-        # nicht liegt. Gelesen wird der Wert, der WIRKLICH im Punkt steht: die
-        # Payload des Aufrufers ist nicht dieselbe, die ``upsert_named``
-        # zusammenfuehrt (``PointStruct`` legt eine Kopie an), also hilft kein
-        # Blick auf das lokale Dict. Der Lesezugriff faellt nur beim
-        # Ueberschreiben mit gelieferter Kennung an — ein neuer Punkt zahlt
-        # weiterhin keinen.
-        if _requested_id:
-            _wirklich = None
-            try:
-                _geschrieben = self.client.retrieve(
-                    collection_name=COLLECTION_NAME, ids=[entry_id],
-                    with_payload=True, with_vectors=False,
-                )
-                if _geschrieben:
-                    _wirklich = (_geschrieben[0].payload or {}).get("scope")
-            except Exception as _scope_fehler:  # noqa: BLE001 — fail-open
-                logging.warning(
-                    f"scope nach dem Schreiben nicht lesbar: {_scope_fehler}")
-            if isinstance(_wirklich, str) and _wirklich.strip():
-                scope = _wirklich
-            elif isinstance(_old_payload.get("scope"), str) \
-                    and _old_payload["scope"].strip():
-                # Altbestand ohne scope oder Lesefehler: der vorher gelesene
-                # Wert ist die beste Auskunft, die es noch gibt.
-                scope = _old_payload["scope"]
+            # Geltungsbereich (24.11.2026): ``scope`` oben ist der ANGEFRAGTE Wert.
+            # Beim Ueberschreiben bleibt im Punkt aber der alte stehen — das
+            # Zusammenfuehren nimmt den vorhandenen Punkt als Basis, und ``scope``
+            # gehoert zu den Feldern, die bleiben. Ohne diese Zeile behaupteten
+            # Antwort und Bewegungsprotokoll einen Bereich, in dem der Punkt gar
+            # nicht liegt. Gelesen wird der Wert, der WIRKLICH im Punkt steht: die
+            # Payload des Aufrufers ist nicht dieselbe, die ``upsert_named``
+            # zusammenfuehrt (``PointStruct`` legt eine Kopie an), also hilft kein
+            # Blick auf das lokale Dict. Der Lesezugriff faellt nur beim
+            # Ueberschreiben mit gelieferter Kennung an — ein neuer Punkt zahlt
+            # weiterhin keinen.
+            scope_after = scope
+            if _requested_id:
+                _wirklich = None
+                try:
+                    _geschrieben = self.client.retrieve(
+                        collection_name=COLLECTION_NAME, ids=[entry_id],
+                        with_payload=True, with_vectors=False,
+                    )
+                    if _geschrieben:
+                        _wirklich = (_geschrieben[0].payload or {}).get("scope")
+                except Exception as _scope_fehler:  # noqa: BLE001 — fail-open
+                    logging.warning(
+                        f"scope nach dem Schreiben nicht lesbar: {_scope_fehler}")
+                if isinstance(_wirklich, str) and _wirklich.strip():
+                    scope_after = _wirklich
+                elif isinstance(_old_payload.get("scope"), str) \
+                        and _old_payload["scope"].strip():
+                    # Altbestand ohne scope oder Lesefehler: der vorher gelesene
+                    # Wert ist die beste Auskunft, die es noch gibt.
+                    scope_after = _old_payload["scope"]
+            return scope_after
+
+        scope = await asyncio.to_thread(_persist_point)
         logging.info(f"Stored memory {entry_id[:8]} [{access_level}] cat={category}")
 
         # ── Stichwortindex: den Punkt nach erfolgreichem Schreiben nachziehen.
@@ -1885,32 +1908,35 @@ class MemoryStore:
         # facts. If the upsert above raises, no deprecation marks are left
         # behind and the old facts remain canonical.
         if superseded_ids:
-            try:
-                for old_id in superseded_ids:
-                    self.client.set_payload(
-                        collection_name=COLLECTION_NAME,
-                        payload={"lifecycle_status": "deprecated",
-                                 "superseded_by": entry_id,
-                                 "superseded_at": created_at,
-                                 # Temporal validity: the old fact stopped
-                                 # being valid at the supersession time.
-                                 "valid_to": created_at,
-                                 "supersede_reason": (
-                                     f"replaced by fact {entry_id[:8]} "
-                                     f"(similarity >= 0.90, token overlap >= 0.5)")},
-                        points=[old_id],
+            def _mark_superseded():
+                try:
+                    for old_id in superseded_ids:
+                        self.client.set_payload(
+                            collection_name=COLLECTION_NAME,
+                            payload={"lifecycle_status": "deprecated",
+                                     "superseded_by": entry_id,
+                                     "superseded_at": created_at,
+                                     # Temporal validity: the old fact stopped
+                                     # being valid at the supersession time.
+                                     "valid_to": created_at,
+                                     "supersede_reason": (
+                                         f"replaced by fact {entry_id[:8]} "
+                                         f"(similarity >= 0.90, token overlap >= 0.5)")},
+                            points=[old_id],
+                        )
+                        logging.info(
+                            f"Auto-supersession: deprecated {old_id[:8]} "
+                            f"for new {entry_id[:8]}"
+                        )
+                except Exception as mark_err:
+                    # Non-blocking: the new fact is stored; if marking the old
+                    # ones fails both versions remain visible (recoverable
+                    # state, never a lost fact).
+                    logging.warning(
+                        f"Supersession marking failed (non-blocking): {mark_err}"
                     )
-                    logging.info(
-                        f"Auto-supersession: deprecated {old_id[:8]} "
-                        f"for new {entry_id[:8]}"
-                    )
-            except Exception as mark_err:
-                # Non-blocking: the new fact is stored; if marking the old
-                # ones fails both versions remain visible (recoverable
-                # state, never a lost fact).
-                logging.warning(
-                    f"Supersession marking failed (non-blocking): {mark_err}"
-                )
+
+            await asyncio.to_thread(_mark_superseded)
 
         # ── BM25 index: incremental update so new memories are immediately
         # keyword-searchable (prevents stale-index / score=0 symptoms).
@@ -1918,8 +1944,9 @@ class MemoryStore:
         hybrid = getattr(self, "_hybrid_retriever", None)
         if hybrid is not None:
             try:
-                hybrid.update_index(
-                    memories_to_add=[(entry_id, text)]
+                await asyncio.to_thread(
+                    hybrid.update_index,
+                    memories_to_add=[(entry_id, text)],
                 )
             except Exception as bm25_err:
                 logging.warning(
@@ -1932,33 +1959,40 @@ class MemoryStore:
         # newly stored fact. Wrapped in try/except so a discovery failure
         # never breaks the remember() call.
         if self._skill_graph is not None:
-            try:
-                from nexus.discovery import AutoDiscovery
-                ad = AutoDiscovery(
-                    qdrant_url=f"http://{QDRANT_HOST}:{QDRANT_PORT}",
-                    collection=COLLECTION_NAME,
-                    # Regel B: a named-vector collection needs `using`.
-                    vector_name=self.vector_name,
-                )
-                candidates = ad.discover_for_fact(
-                    fact_id=entry_id,
-                    content=text,
-                    category=category,
-                    vector=vector,
-                )
-                if candidates:
-                    logging.info(
-                        f"Auto-discovery found {len(candidates)} edge(s) "
-                        f"for memory {entry_id[:8]}"
+            def _discover_for_fact():
+                try:
+                    from nexus.discovery import AutoDiscovery
+                    ad = AutoDiscovery(
+                        qdrant_url=f"http://{QDRANT_HOST}:{QDRANT_PORT}",
+                        collection=COLLECTION_NAME,
+                        # Regel B: a named-vector collection needs `using`.
+                        vector_name=self.vector_name,
                     )
-            except Exception as disc_err:
-                logging.warning(f"Auto-discovery failed for {entry_id[:8]}: {disc_err}")
+                    candidates = ad.discover_for_fact(
+                        fact_id=entry_id,
+                        content=text,
+                        category=category,
+                        vector=vector,
+                    )
+                    if candidates:
+                        logging.info(
+                            f"Auto-discovery found {len(candidates)} edge(s) "
+                            f"for memory {entry_id[:8]}"
+                        )
+                except Exception as disc_err:
+                    logging.warning(
+                        f"Auto-discovery failed for {entry_id[:8]}: {disc_err}"
+                    )
+
+            await asyncio.to_thread(_discover_for_fact)
 
         # ── Events: fire a CREATED event for audit trail ────────────────
         # Events are nice-to-have, not critical — swallow all errors.
         try:
             from nexus.events import create_event, EventType
-            create_event(entry_id, EventType.CREATED, {"text": text[:100]})
+            await asyncio.to_thread(
+                create_event, entry_id, EventType.CREATED, {"text": text[:100]}
+            )
         except Exception:
             pass  # Events are nice-to-have, not critical
 
@@ -1977,7 +2011,8 @@ class MemoryStore:
         # Bewegungsprotokoll: eine Zeile je Vorgang — mit Thema nur, wenn der
         # Eintrag nicht privat ist (die Stufe hat das Tor bereits aufgeloest).
         # ``write`` traegt nur ``after_hash``: einen Stand davor gibt es nicht.
-        service_log.record(
+        await asyncio.to_thread(
+            service_log.record,
             "write", "ok", text=text, access_level=access_level,
             target_id=entry_id, category=category, scope=scope,
             after_hash=service_log.content_hash(text),
@@ -4255,8 +4290,10 @@ async def handle_call_tool(name: str, arguments: dict) -> list[types.TextContent
                 # ── Events: fire a STATUS_CHANGED event for audit trail ──
                 try:
                     from nexus.events import create_event, EventType
-                    create_event(memory_id, EventType.STATUS_CHANGED,
-                                 {"action": "forgotten"})
+                    await asyncio.to_thread(
+                        create_event, memory_id, EventType.STATUS_CHANGED,
+                        {"action": "forgotten"},
+                    )
                 except Exception:
                     pass  # Events are nice-to-have, not critical
             return [types.TextContent(
@@ -4438,8 +4475,10 @@ async def handle_call_tool(name: str, arguments: dict) -> list[types.TextContent
             # ── Events: fire an UPDATED event for audit trail ──────
             try:
                 from nexus.events import create_event, EventType
-                create_event(memory_id, EventType.UPDATED,
-                             {"text": new_text[:100] if new_text else ""})
+                await asyncio.to_thread(
+                    create_event, memory_id, EventType.UPDATED,
+                    {"text": new_text[:100] if new_text else ""},
+                )
             except Exception:
                 pass  # Events are nice-to-have, not critical
 
@@ -5664,7 +5703,24 @@ def build_serve_app():
         # Streamable-HTTP sessions only work while this context is entered;
         # without it every /mcp request would fail (no task group).
         async with manager.run():
-            yield
+            try:
+                yield
+            finally:
+                # Nachtrag 2: beim sauberen Herunterfahren den letzten
+                # dirty BM25-Stand mit Timeout flushen (nicht im Write-Pfad).
+                store = _store
+                hybrid = (
+                    getattr(store, "_hybrid_retriever", None)
+                    if store is not None
+                    else None
+                )
+                if hybrid is not None:
+                    try:
+                        await asyncio.to_thread(hybrid.stop, 60.0)
+                    except Exception as exc:  # noqa: BLE001 — Shutdown darf nicht scheitern
+                        logging.warning(
+                            "Hybrid retriever shutdown flush failed: %s", exc
+                        )
 
     # P2-Fix (K3-Review): sync handler — Starlette führt sync defs im
     # Threadpool aus. Die alte async-Variante blockierte den Event-Loop bis
@@ -5988,6 +6044,15 @@ def _serve_warmup() -> None:
         )
     except Exception as e:  # noqa: BLE001 - warmup must never block serving
         logging.warning("Serve warmup failed (retrying lazily on first call): %s", e)
+    # nexus_events einmalig beim Dienststart sicherstellen (idempotent: GET,
+    # PUT nur bei 404, Indizes per PUT). Kein Aufruf pro Request und keiner
+    # aus create_event heraus. Ein Fehler bricht den Start nicht ab.
+    try:
+        from nexus.events import ensure_collection
+        ok = ensure_collection()
+        logging.info("nexus_events ensure_collection: %s", ok)
+    except Exception as e:  # noqa: BLE001 - Events duerfen den Start nicht blockieren
+        logging.warning("nexus_events ensure_collection failed: %s", e)
 
 
 def serve(host: str = "127.0.0.1", port: Optional[int] = None) -> int:

@@ -28,7 +28,24 @@ log = logging.getLogger("nexus.events")
 
 # --- Constants ---
 COLLECTION = "nexus_events"
-QDRANT_URL = os.environ.get("QDRANT_URL", "http://localhost:6333")
+
+
+def _resolve_qdrant_url() -> str:
+    """Qdrant-Adresse: ``QDRANT_URL``, sonst ``NEXUS_QDRANT_HOST/PORT``.
+
+    Der Dienst setzt ``NEXUS_QDRANT_HOST``/``NEXUS_QDRANT_PORT`` und nicht
+    zwingend ``QDRANT_URL``; beide zeigen auf dieselbe Instanz. Ein
+    ausdruecklich gesetztes ``QDRANT_URL`` hat weiter Vorrang.
+    """
+    explicit = os.environ.get("QDRANT_URL", "").strip()
+    if explicit:
+        return explicit.rstrip("/")
+    host = os.environ.get("NEXUS_QDRANT_HOST", "").strip() or "localhost"
+    port = os.environ.get("NEXUS_QDRANT_PORT", "").strip() or "6333"
+    return f"http://{host}:{port}"
+
+
+QDRANT_URL = _resolve_qdrant_url()
 VECTOR_SIZE = 1024  # 1024d Cosine — matches nexus_beliefs
 
 class EventType(str, Enum):

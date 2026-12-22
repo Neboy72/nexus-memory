@@ -16,6 +16,12 @@ pytest.importorskip("bm25s")
 from retrieval import HybridRetriever  # noqa: E402
 
 
+@pytest.fixture(autouse=True)
+def _no_worker(monkeypatch):
+    # Nachtrag 2: der Write-Pfad ist entkoppelt; Tests bauen mit _flush_bm25().
+    monkeypatch.setenv("NEXUS_BM25_WORKER", "0")
+
+
 def _retriever(texts, ids):
     r = HybridRetriever.__new__(HybridRetriever)  # ohne Qdrant-Verbindung
     r._ids = list(ids)
@@ -34,6 +40,9 @@ def test_replace_indexed_swaps_text_for_existing_id():
     r = _retriever(["alt: Kompression startet bei 15 Prozent", "zweiter Eintrag"],
                    ["id-a", "id-b"])
     out = r.replace_indexed([("id-a", "neu: Schwelle ist 50 Prozent")])
+    # 0.22.97/Nachtrag 2: Ops werden erst im Worker auf den Arbeitskorpus
+    # angewendet; fuer die direkte Sicht den Flush ausfuehren.
+    r._flush_bm25()
 
     assert out["replaced"] == 1, out
     assert out["missing"] == 0, out
@@ -54,6 +63,9 @@ def test_search_finds_new_text_and_not_the_old_one():
     r = _retriever(["alt: Kompression startet bei 15 Prozent", "zweiter Eintrag"],
                    ["id-a", "id-b"])
     r.replace_indexed([("id-a", "neu: die Schwelle ist 50 Prozent")])
+    # 0.22.97: der BM25-Neubau laeuft entkoppelt im Worker; fuer den Test
+    # sofort ausfuehren, statt 2 s Ruhefrist abzuwarten.
+    r._flush_bm25()
 
     hits_new = r.search_bm25("Schwelle 50 Prozent", top_k=5)
     assert hits_new, "neuer Text muss auffindbar sein"
@@ -78,6 +90,7 @@ def test_update_index_does_not_duplicate_existing_id():
 def test_update_index_still_adds_truly_new_id():
     r = _retriever(["erster"], ["id-a"])
     out = r.update_index(memories_to_add=[("id-neu", "frischer Eintrag")])
+    r._flush_bm25()
     assert out["added"] == 1, out
     assert r._ids == ["id-a", "id-neu"]
     assert "frischer eintrag" in r._texts[1]

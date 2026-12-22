@@ -16,8 +16,10 @@ Oeffentliche Schnittstelle:
     build_index         Index aus einer Punktliste bauen (atomar)
     build_from_qdrant   Index aus der Sammlung bauen (nur lesend)
     upsert_point        einen Punkt nach einem Schreiben nachziehen
+    upsert_points       einen Batch (bis zu 200) in einer Transaktion nachziehen
+    mark_dirty          Schreibhinweis ohne I/O (Worker baut/zieht nach)
     KeywordIndex        Lesen/Suchen, mit Eignungspruefung
-    ensure_index        Index liefern oder im Hintergrund nachziehen
+    ensure_index        Index liefern, ohne Netz; Worker prueft/aktualisiert
     rrf_fuse            Verschmelzung zweier Ranglisten (Reciprocal Rank Fusion)
 """
 
@@ -30,9 +32,17 @@ import re
 import sqlite3
 import threading
 import time
+import uuid
+from collections import deque
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
+
+try:  # POSIX; unter Windows bleibt der prozessuebergreifende Lock aus.
+    import fcntl
+except ImportError:  # pragma: no cover - Windows
+    fcntl = None  # type: ignore[assignment]
 
 logger = logging.getLogger("nexus.hermes_plugin.keyword_index")
 
@@ -56,14 +66,19 @@ _FTS_TOKENIZER = "unicode61 remove_diacritics 0"
 # Ab dieser Zeilenzahl wird in Bloecken geschrieben (Speicher schonen).
 _INSERT_BATCH = 1000
 
-# Ein laufender Hintergrundaufbau je Indexdatei. Der Aufbau ist teuer; zwei
-# gleichzeitige Laeufe wuerden nur dieselbe Datei ueberschreiben.
-_BUILD_LOCK = threading.Lock()
-_BUILDING: set = set()
+# Obergrenze der Warteschlange schlanker Payloads je Indexdatei. Laeuft sie
+# ueber, bleibt nur das Dirty-Flag stehen; der naechste Vollaufbau holt alles.
+_QUEUE_CAP = 500
 
-# Ein Nachziehen je Indexdatei; SQLite vertraegt zwar mehrere Schreiber, aber
-# der Index ist klein und ein Wartender soll nicht in die Sperrfrist laufen.
-_WRITE_LOCK = threading.Lock()
+# Ein Upsert-Batch des Workers (eine Transaktion).
+_UPSERT_BATCH = 200
+
+# Modulweiter Zustand je Indexdatei und der eine Hintergrund-Worker.
+_STATE_LOCK = threading.RLock()
+_STATES: Dict[str, Dict[str, Any]] = {}
+_RW_LOCKS: Dict[str, "_ReadWriteLock"] = {}
+_WORKER_LOCK = threading.Lock()
+_WORKER: Optional[threading.Thread] = None
 
 
 def _env_int(name: str, default: int, lo: int, hi: int) -> int:
@@ -73,6 +88,17 @@ def _env_int(name: str, default: int, lo: int, hi: int) -> int:
         return default
     try:
         return max(lo, min(hi, int(str(raw).strip())))
+    except (TypeError, ValueError):
+        return default
+
+
+def _env_float(name: str, default: float, lo: float, hi: float) -> float:
+    """Gleitkommazahl aus der Umgebung, begrenzt; kaputter Wert faellt zurueck."""
+    raw = os.environ.get(name)
+    if raw is None or not str(raw).strip():
+        return default
+    try:
+        return max(lo, min(hi, float(str(raw).strip())))
     except (TypeError, ValueError):
         return default
 
@@ -186,73 +212,260 @@ def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+# ---------------------------------------------------------------------------
+# Lesesperre je Indexdatei (shared readers, exklusiver Schreiber)
+# ---------------------------------------------------------------------------
+
+class _ReadWriteLock:
+    """Kleine Leser-Schreiber-Sperre mit Vorrang wartender Schreiber.
+
+    Leser duerfen sich im selben Thread verschachteln (search ruft count/meta),
+    Schreiber warten auf laufende Abfragen und blockieren neue Leser, bis sie
+    durch sind. Damit wartet ein Tausch nachweislich auf einen laufenden Leser,
+    und eine Abfrage sieht nie einen halb ersetzten Index.
+    """
+
+    def __init__(self) -> None:
+        self._cond = threading.Condition(threading.Lock())
+        self._readers = 0
+        self._writer = False
+        self._waiting_writers = 0
+        self._local = threading.local()
+
+    @contextmanager
+    def read(self) -> Iterator[None]:
+        depth = getattr(self._local, "depth", 0)
+        if depth == 0:
+            with self._cond:
+                while self._writer or self._waiting_writers:
+                    self._cond.wait()
+                self._readers += 1
+        depth += 1
+        self._local.depth = depth
+        try:
+            yield
+        finally:
+            depth -= 1
+            self._local.depth = depth
+            if depth == 0:
+                with self._cond:
+                    self._readers -= 1
+                    if self._readers == 0:
+                        self._cond.notify_all()
+
+    @contextmanager
+    def write(self) -> Iterator[None]:
+        with self._cond:
+            self._waiting_writers += 1
+            try:
+                while self._writer or self._readers > 0:
+                    self._cond.wait()
+                self._writer = True
+            finally:
+                self._waiting_writers -= 1
+        try:
+            yield
+        finally:
+            with self._cond:
+                self._writer = False
+                self._cond.notify_all()
+
+
+def _rw_lock(path: Path) -> _ReadWriteLock:
+    key = str(path)
+    with _STATE_LOCK:
+        lock = _RW_LOCKS.get(key)
+        if lock is None:
+            lock = _ReadWriteLock()
+            _RW_LOCKS[key] = lock
+        return lock
+
+
+def _read_lock(path: Path):
+    return _rw_lock(path).read()
+
+
+def _write_lock(path: Path):
+    return _rw_lock(path).write()
+
+
+def _state_for(path: Path) -> Dict[str, Any]:
+    key = str(path)
+    with _STATE_LOCK:
+        state = _STATES.get(key)
+        if state is None:
+            state = {
+                "dirty": False,
+                "building": False,
+                "overflow": False,
+                "queue": deque(),
+                "next_build_at": None,
+                "next_verify_at": 0.0,
+                "qdrant": None,
+                "collection": "",
+                "attempts": 0,
+                "last_error": "",
+                "expected": None,
+                "tick_lock": threading.Lock(),
+            }
+            _STATES[key] = state
+        return state
+
+
+def _reset_states_for_tests() -> None:
+    """Nur fuer Tests: Zustand und Temp-Locks leeren (Worker bleibt Daemon)."""
+    with _STATE_LOCK:
+        _STATES.clear()
+        _RW_LOCKS.clear()
+
+
+# ---------------------------------------------------------------------------
+# Datei-Helfer: fsync, atomarer Tausch, Orphan-Aufraeumen
+# ---------------------------------------------------------------------------
+
+def _fsync_file(path: Path) -> None:
+    try:
+        fd = os.open(str(path), os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
+def _fsync_dir(path: Path) -> None:
+    try:
+        flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+        fd = os.open(str(path), flags)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
+def _swap_file(tmp_path: Path, db_path: Path) -> None:
+    """Ersetzt die dienende Datei unter der Schreibsperre (atomar per rename)."""
+    with _write_lock(db_path):
+        os.replace(tmp_path, db_path)
+        _fsync_dir(db_path.parent)
+
+
+def _temp_path(db_path: Path) -> Path:
+    """Eindeutiger Temp-Name neben der dienenden Datei."""
+    return db_path.with_name(
+        f"{db_path.name}.new.{os.getpid()}.{uuid.uuid4().hex[:8]}"
+    )
+
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _cleanup_orphans(db_path: Path) -> List[str]:
+    """Entfernt Temp-Dateien toter Prozesse oder aelter als 1 Stunde.
+
+    Die dienende Datei selbst wird nie angefasst.
+    """
+    parent = db_path.parent
+    if not parent.is_dir():
+        return []
+    now = time.time()
+    removed: List[str] = []
+    new_prefix = db_path.name + ".new."
+    old_tmp = db_path.name + ".tmp"
+    try:
+        entries = list(parent.iterdir())
+    except OSError:
+        return removed
+    for entry in entries:
+        name = entry.name
+        try:
+            if name.startswith(new_prefix):
+                rest = name[len(new_prefix):]
+                first = rest.split(".", 1)[0]
+                pid = int(first) if first.isdigit() else None
+                age = now - entry.stat().st_mtime
+                dead = pid is None or not _pid_alive(pid)
+                if dead or age > 3600:
+                    entry.unlink()
+                    removed.append(name)
+            elif name == old_tmp:
+                age = now - entry.stat().st_mtime
+                if age > 3600:
+                    entry.unlink()
+                    removed.append(name)
+        except (OSError, ValueError):
+            continue
+    return removed
+
+
 def _mark_incomplete(db_path: Path, collection: str) -> None:
     """Vermerkt in der dienenden Datei, dass ihr Inhalt unvollstaendig ist.
 
+    Laeuft unter der Schreibsperre, damit kein Leser mitten im UPDATE liest.
     Nur ein kleiner Eintrag in der meta-Tabelle, kein Neuaufbau: die Datei
     bleibt lesbar und liefert bis zum naechsten gelungenen Aufbau weiter
     Treffer. Fehlt die Datei, gehoert sie einer anderen Sammlung oder ist sie
     gesperrt, bleibt sie unangetastet.
     """
+    db_path = Path(db_path)
     if not db_path.exists():
         return
-    try:
-        con = sqlite3.connect(str(db_path), timeout=2.0)
-    except sqlite3.Error as exc:
-        logger.debug("Stichwortindex nicht markierbar: %s", exc)
-        return
-    try:
-        with con:
-            has_meta = con.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta'"
-            ).fetchone()
-            if not has_meta:
-                return
-            row = con.execute(
-                "SELECT value FROM meta WHERE key = 'collection'"
-            ).fetchone()
-            if collection and row is not None and str(row[0]) != str(collection):
-                # Der Index gehoert einer anderen Sammlung; nicht vergiften.
-                return
-            con.execute(
-                "INSERT OR REPLACE INTO meta (key, value) VALUES ('complete', '0')"
-            )
-    except (sqlite3.Error, OSError) as exc:
-        logger.debug("Stichwortindex nicht markierbar: %s", exc)
-    finally:
-        con.close()
+    with _write_lock(db_path):
+        if not db_path.exists():
+            return
+        try:
+            con = sqlite3.connect(str(db_path), timeout=2.0)
+        except sqlite3.Error as exc:
+            logger.warning("Stichwortindex nicht markierbar: %s", exc)
+            return
+        try:
+            with con:
+                has_meta = con.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta'"
+                ).fetchone()
+                if not has_meta:
+                    return
+                row = con.execute(
+                    "SELECT value FROM meta WHERE key = 'collection'"
+                ).fetchone()
+                if collection and row is not None and str(row[0]) != str(collection):
+                    # Der Index gehoert einer anderen Sammlung; nicht vergiften.
+                    return
+                con.execute(
+                    "INSERT OR REPLACE INTO meta (key, value) VALUES ('complete', '0')"
+                )
+        except (sqlite3.Error, OSError) as exc:
+            logger.warning("Stichwortindex nicht markierbar: %s", exc)
+        finally:
+            con.close()
 
 
-def build_index(points: Iterable[Any], path: Optional[os.PathLike] = None,
-                collection: str = "", expected: Optional[int] = None) -> int:
-    """Baut den Index aus einer Punktliste und ersetzt die Datei atomar.
-
-    Geschrieben wird in eine Nachbardatei und erst nach erfolgreichem Schluss
-    umbenannt; ein abgebrochener Aufbau hinterlaesst so nie einen halben Index.
-
-    Ist ``expected`` bekannt (Punktzahl der Sammlung), wird der neue Index nur
-    getauscht, wenn er genau so viele Punkte traegt; dann wird er als
-    vollstaendig (``complete=1``, ``built_at``) vermerkt. Bei einer Abweichung
-    bleibt die dienende Datei im Dienst und wird als unvollstaendig markiert —
-    ein kurzer Aufbau faellt so laut auf, statt still einen blinden Index
-    auszuliefern.
-
-    Rueckgabe: Anzahl der aufgenommenen Punkte.
-    """
-    db_path = Path(path) if path is not None else default_db_path()
-    db_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = db_path.with_name(db_path.name + ".tmp")
-    try:
-        tmp_path.unlink()
-    except FileNotFoundError:
-        pass
+def _write_index_file(points: Iterable[Any], tmp_path: Path,
+                      collection: str, expected: Optional[int]) -> int:
+    """Schreibt einen vollstaendigen FTS5-Index in ``tmp_path`` (ohne Tausch)."""
     started = time.monotonic()
     wanted = int(expected) if expected is not None else None
     con = sqlite3.connect(str(tmp_path))
     count = 0
     try:
-        # Der Aufbau ist einmalig und darf schnell sein; Haltbarkeit ist hier
-        # nicht wichtig, weil die Datei danach nur gelesen wird.
+        # Der Aufbau ist einmalig und darf schnell sein; Haltbarkeit kommt
+        # beim Tausch (fsync + rename).
         con.execute("PRAGMA journal_mode=OFF")
         con.execute("PRAGMA synchronous=OFF")
         con.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
@@ -291,9 +504,35 @@ def build_index(points: Iterable[Any], path: Optional[os.PathLike] = None,
         except OSError:
             pass
         raise
-    else:
-        con.close()
-    if wanted is not None and count != wanted:
+    con.close()
+    _fsync_file(tmp_path)
+    return count
+
+
+def build_index(points: Iterable[Any], path: Optional[os.PathLike] = None,
+                collection: str = "", expected: Optional[int] = None) -> int:
+    """Baut den Index aus einer Punktliste und ersetzt die Datei atomar.
+
+    Geschrieben wird in eine eindeutige Nachbardatei
+    ``nexus-fts.db.new.<pid>.<uuid8>`` und erst nach erfolgreichem Schluss
+    unter der Schreibsperre umbenannt; ein abgebrochener Aufbau hinterlaesst so
+    nie einen halben Index.
+
+    Ist ``expected`` bekannt (Punktzahl der Sammlung), wird der neue Index nur
+    getauscht, wenn er genau so viele Punkte traegt; dann wird er als
+    vollstaendig (``complete=1``, ``built_at``) vermerkt. Bei einer Abweichung
+    bleibt die dienende Datei im Dienst und wird unter der Schreibsperre als
+    unvollstaendig markiert — ein kurzer Aufbau faellt so laut auf, statt still
+    einen blinden Index auszuliefern.
+
+    Rueckgabe: Anzahl der aufgenommenen Punkte.
+    """
+    db_path = Path(path) if path is not None else default_db_path()
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = _temp_path(db_path)
+    started = time.monotonic()
+    count = _write_index_file(points, tmp_path, collection, expected)
+    if expected is not None and count != int(expected):
         # Keine Gegenprobe bestanden: die bisherige Fassung bleibt im Dienst.
         try:
             tmp_path.unlink()
@@ -302,12 +541,9 @@ def build_index(points: Iterable[Any], path: Optional[os.PathLike] = None,
         _mark_incomplete(db_path, collection)
         logger.error(
             "Stichwortindex unvollstaendig: %d von %d Punkten geschrieben; "
-            "die vorherige Fassung bleibt im Dienst", count, wanted)
+            "die vorherige Fassung bleibt im Dienst", count, int(expected))
         return count
-    os.replace(tmp_path, db_path)
-    if wanted is not None:
-        logger.info("Stichwortindex gebaut: %d Punkte in %.1f s",
-                    count, time.monotonic() - started)
+    _swap_file(tmp_path, db_path)
     return count
 
 
@@ -368,26 +604,28 @@ class KeywordIndex:
 
     def meta(self) -> Dict[str, str]:
         """Gespeicherte Kopfdaten (Sammlung, Zeilenzahl); leer bei Fehlern."""
-        try:
-            con = self._connect()
+        with _read_lock(self.path):
             try:
-                rows = con.execute("SELECT key, value FROM meta").fetchall()
-            finally:
-                con.close()
-            return {str(k): str(v) for k, v in rows}
-        except (sqlite3.Error, OSError):
-            return {}
+                con = self._connect()
+                try:
+                    rows = con.execute("SELECT key, value FROM meta").fetchall()
+                finally:
+                    con.close()
+                return {str(k): str(v) for k, v in rows}
+            except (sqlite3.Error, OSError):
+                return {}
 
     def count(self) -> int:
         """Zeilenzahl des Index, -1 wenn er nicht lesbar ist."""
-        try:
-            con = self._connect()
+        with _read_lock(self.path):
             try:
-                return int(con.execute("SELECT count(*) FROM docs").fetchone()[0])
-            finally:
-                con.close()
-        except (sqlite3.Error, OSError, TypeError, IndexError):
-            return -1
+                con = self._connect()
+                try:
+                    return int(con.execute("SELECT count(*) FROM docs").fetchone()[0])
+                finally:
+                    con.close()
+            except (sqlite3.Error, OSError, TypeError, IndexError):
+                return -1
 
     def is_current(self, expected_count: Optional[int] = None) -> bool:
         """Passt der Index zur Sammlung (Name, Vollstaendigkeit, Zeilenzahl)?
@@ -417,25 +655,28 @@ class KeywordIndex:
                ) -> List[Tuple[str, Dict[str, Any]]]:
         """BM25-Suche; seltene Woerter wiegen mehr als haeufige.
 
+        Die Lesesperre gilt fuer die Dauer dieser einen Abfrage; ein Tausch
+        wartet, bis sie fertig ist, und liefert danach den neuen Index.
         Rueckgabe: ``(kennung, payload)`` in Rangfolge, bester Treffer zuerst.
         """
         expr = query_expression(query, min_len=min_len, stopwords=stopwords)
         if not expr:
             return []
-        try:
-            con = self._connect()
+        with _read_lock(self.path):
             try:
-                rows = con.execute(
-                    "SELECT d.doc_id, d.payload, bm25(docs_fts) AS score "
-                    "FROM docs_fts JOIN docs d ON d.doc_id = docs_fts.doc_id "
-                    "WHERE docs_fts MATCH ? ORDER BY score LIMIT ?",
-                    (expr, max(1, int(limit))),
-                ).fetchall()
-            finally:
-                con.close()
-        except (sqlite3.Error, OSError) as exc:
-            logger.debug("Stichwortsuche nicht moeglich: %s", exc)
-            return []
+                con = self._connect()
+                try:
+                    rows = con.execute(
+                        "SELECT d.doc_id, d.payload, bm25(docs_fts) AS score "
+                        "FROM docs_fts JOIN docs d ON d.doc_id = docs_fts.doc_id "
+                        "WHERE docs_fts MATCH ? ORDER BY score LIMIT ?",
+                        (expr, max(1, int(limit))),
+                    ).fetchall()
+                finally:
+                    con.close()
+            except (sqlite3.Error, OSError) as exc:
+                logger.debug("Stichwortsuche nicht moeglich: %s", exc)
+                return []
         hits: List[Tuple[str, Dict[str, Any]]] = []
         for doc_id, payload_text, _score in rows:
             try:
@@ -444,6 +685,70 @@ class KeywordIndex:
                 payload = {}
             hits.append((str(doc_id), payload if isinstance(payload, dict) else {}))
         return hits
+
+
+def upsert_points(points: Iterable[Any], path: Optional[os.PathLike] = None,
+                  collection: str = "") -> int:
+    """Zieht einen Batch Punkte in einer Transaktion in den Index nach.
+
+    Schreibt nur in eine vorhandene, lesbare, vollstaendige Indexdatei derselben
+    Sammlung; sonst bleibt der Index unveraendert (Rueckgabe 0). Laeuft unter
+    der Schreibsperre, damit kein Leser mitten im Schreiben liest.
+    """
+    db_path = Path(path) if path is not None else default_db_path()
+    items = list(points)
+    if not items or not db_path.exists():
+        return 0
+    applied = 0
+    with _write_lock(db_path):
+        if not db_path.exists():
+            return 0
+        try:
+            con = sqlite3.connect(str(db_path), timeout=2.0)
+        except sqlite3.Error as exc:
+            logger.debug("Stichwortindex nicht schreibbar: %s", exc)
+            return 0
+        try:
+            row = con.execute(
+                "SELECT value FROM meta WHERE key = 'collection'"
+            ).fetchone()
+            stored_collection = str(row[0]) if row else ""
+            if collection and stored_collection != collection:
+                return 0
+            crow = con.execute(
+                "SELECT value FROM meta WHERE key = 'complete'"
+            ).fetchone()
+            if crow is not None and str(crow[0]) == "0":
+                # Unvollstaendige Datei nicht weiter beschreiben; der Worker
+                # baut sie vollstaendig neu auf.
+                return 0
+            with con:
+                for point in items:
+                    pid, payload = _point_parts(point)
+                    body = index_body(payload_text(payload), payload.get("search_terms"))
+                    # Alte Zeile zuerst entfernen: ein FTS5-Eintrag wird nicht
+                    # durch INSERT OR REPLACE ersetzt, sondern ein zweites Mal
+                    # angelegt.
+                    con.execute("DELETE FROM docs_fts WHERE doc_id = ?", (pid,))
+                    con.execute(
+                        "INSERT OR REPLACE INTO docs VALUES (?, ?)",
+                        (pid, json.dumps(payload, ensure_ascii=False)),
+                    )
+                    con.execute(
+                        "INSERT INTO docs_fts (doc_id, body) VALUES (?, ?)", (pid, body)
+                    )
+                    applied += 1
+                total = con.execute("SELECT count(*) FROM docs").fetchone()
+                con.execute(
+                    "INSERT OR REPLACE INTO meta (key, value) VALUES ('points', ?)",
+                    (str(int(total[0])),),
+                )
+            return applied
+        except (sqlite3.Error, OSError, TypeError, ValueError) as exc:
+            logger.debug("Stichwortindex nicht nachgezogen: %s", exc)
+            return 0
+        finally:
+            con.close()
 
 
 def upsert_point(point: Any, path: Optional[os.PathLike] = None,
@@ -455,60 +760,12 @@ def upsert_point(point: Any, path: Optional[os.PathLike] = None,
     Aufbau und war damit ueber seltene Stichwoerter nicht auffindbar.
 
     Geschrieben wird nur in eine vorhandene, lesbare Indexdatei derselben
-    Sammlung. Fehlt sie, laeuft gerade ein Neuaufbau, gehoert sie zu einer
-    anderen Sammlung oder ist sie gesperrt, bleibt der Index unveraendert
-    (Rueckgabe ``False``). Der Aufrufer darf das Schreiben davon nicht
-    abhaengig machen: der Index ist eine Zugabe, sonst faellt die Einspielung
-    auf die Aehnlichkeitssuche zurueck.
+    Sammlung. Fehlt sie, gehoert sie zu einer anderen Sammlung oder ist sie
+    gesperrt, bleibt der Index unveraendert (Rueckgabe ``False``). Der Aufrufer
+    darf das Schreiben davon nicht abhaengig machen: der Index ist eine Zugabe,
+    sonst faellt die Einspielung auf die Aehnlichkeitssuche zurueck.
     """
-    db_path = Path(path) if path is not None else default_db_path()
-    key = str(db_path)
-    if not db_path.exists():
-        return False
-    with _WRITE_LOCK:
-        with _BUILD_LOCK:
-            if key in _BUILDING:
-                # Der Aufbau schreibt die Datei am Ende neu (os.replace);
-                # ein Eintrag jetzt ginge dabei verloren.
-                return False
-        try:
-            con = sqlite3.connect(str(db_path), timeout=2.0)
-        except sqlite3.Error as exc:
-            logger.debug("Stichwortindex nicht schreibbar: %s", exc)
-            return False
-        try:
-            row = con.execute(
-                "SELECT value FROM meta WHERE key = 'collection'"
-            ).fetchone()
-            stored_collection = str(row[0]) if row else ""
-            if collection and stored_collection != collection:
-                # Eine andere Sammlung teilt sich die Datei nicht.
-                return False
-            pid, payload = _point_parts(point)
-            body = index_body(payload_text(payload), payload.get("search_terms"))
-            with con:
-                # Alte Zeile zuerst entfernen: ein FTS5-Eintrag wird nicht
-                # durch INSERT OR REPLACE ersetzt, sondern ein zweites Mal
-                # angelegt.
-                con.execute("DELETE FROM docs_fts WHERE doc_id = ?", (pid,))
-                con.execute(
-                    "INSERT OR REPLACE INTO docs VALUES (?, ?)",
-                    (pid, json.dumps(payload, ensure_ascii=False)),
-                )
-                con.execute(
-                    "INSERT INTO docs_fts (doc_id, body) VALUES (?, ?)", (pid, body)
-                )
-                total = con.execute("SELECT count(*) FROM docs").fetchone()
-                con.execute(
-                    "INSERT OR REPLACE INTO meta (key, value) VALUES ('points', ?)",
-                    (str(int(total[0])),),
-                )
-            return True
-        except (sqlite3.Error, OSError, TypeError, ValueError) as exc:
-            logger.debug("Stichwortindex nicht nachgezogen: %s", exc)
-            return False
-        finally:
-            con.close()
+    return upsert_points([point], path=path, collection=collection) == 1
 
 
 def collection_count(qdrant: Any, collection: str) -> Optional[int]:
@@ -523,54 +780,342 @@ def collection_count(qdrant: Any, collection: str) -> Optional[int]:
         return None
 
 
-def _rebuild_in_background(qdrant: Any, collection: str, path: Path) -> None:
-    """Startet einen Aufbau, sofern nicht bereits einer laeuft."""
-    key = str(path)
-    with _BUILD_LOCK:
-        if key in _BUILDING:
+# ---------------------------------------------------------------------------
+# Entkoppelter Schreibpfad und Hintergrund-Worker
+# ---------------------------------------------------------------------------
+
+def _maybe_start_worker() -> None:
+    """Startet den einen Daemon-Worker beim ersten Bedarf (env-abschaltbar)."""
+    if os.environ.get("NEXUS_FTS_WORKER", "1").strip() == "0":
+        return
+    global _WORKER
+    with _WORKER_LOCK:
+        if _WORKER is not None and _WORKER.is_alive():
             return
-        _BUILDING.add(key)
+        _WORKER = threading.Thread(
+            target=_worker_loop, name="nexus-fts-worker", daemon=True
+        )
+        _WORKER.start()
 
-    def _run() -> None:
+
+def _worker_loop() -> None:
+    # Orphan-Aufraeumen beim Worker-Start fuer alle bekannten Indexdateien.
+    try:
+        with _STATE_LOCK:
+            known = [Path(p) for p in list(_STATES.keys())]
+        for path in known:
+            _cleanup_orphans(path)
+    except Exception as exc:  # noqa: BLE001 — Aufraeumen darf nie den Worker kippen
+        logger.debug("Stichwortindex-Orphan-Aufraeumen: %s", exc)
+    while True:
+        if os.environ.get("NEXUS_FTS_WORKER", "1").strip() == "0":
+            return
+        interval = _env_float("NEXUS_FTS_CHECK_INTERVAL", 2.0, 0.05, 3600.0)
+        time.sleep(interval)
         try:
-            build_from_qdrant(qdrant, collection, path=path)
-        except Exception as exc:
-            logger.debug("Stichwortindex-Aufbau abgebrochen: %s", exc)
-        finally:
-            with _BUILD_LOCK:
-                _BUILDING.discard(key)
+            _tick_all()
+        except Exception as exc:  # noqa: BLE001 — Worker laeuft weiter
+            logger.debug("Stichwortindex-Worker-Takt: %s", exc)
 
-    threading.Thread(target=_run, name="nexus-fts-build", daemon=True).start()
+
+def mark_dirty(collection: str, payload: Optional[Dict[str, Any]] = None,
+               path: Optional[os.PathLike] = None) -> None:
+    """Meldet einen geschriebenen Punkt — ohne I/O, ohne Qdrant, < 1 ms.
+
+    Setzt das Dirty-Flag, haengt den schlanken Payload an die Warteschlange
+    (gedeckelt) und schiebt die Ruhefrist (Debounce) nach vorn. Den Rest macht
+    der eine Worker: Upsert-Batch oder nach der Ruhefrist ein Vollaufbau.
+    """
+    db_path = Path(path) if path is not None else default_db_path()
+    state = _state_for(db_path)
+    now = time.monotonic()
+    debounce = _env_float("NEXUS_FTS_DEBOUNCE", 2.0, 0.0, 3600.0)
+    with _STATE_LOCK:
+        if collection:
+            state["collection"] = str(collection)
+        state["dirty"] = True
+        if payload is not None and len(state["queue"]) >= _QUEUE_CAP:
+            # Ueberlauf: nur dirty bleibt, kein Queue-Wachstum. Der Worker
+            # merkt sich das und baut nach dem Leeren vollstaendig neu auf.
+            state["overflow"] = True
+        elif payload is not None:
+            if isinstance(payload, dict):
+                if "payload" in payload and isinstance(payload.get("payload"), dict) \
+                        and "content" not in payload:
+                    pid = payload.get("id")
+                    slim = _slim_payload(payload.get("payload"))
+                else:
+                    pid = payload.get("id")
+                    slim = _slim_payload(payload)
+            else:
+                pid = getattr(payload, "id", None)
+                slim = _slim_payload(getattr(payload, "payload", None) or {})
+            state["queue"].append({"id": str(pid) if pid is not None else "", "payload": slim})
+        # Ruhefrist: erst nach der letzten Meldung + Debounce bauen.
+        state["next_build_at"] = now + debounce
+        if state["next_verify_at"] > now:
+            state["next_verify_at"] = now
+    _maybe_start_worker()
+
+
+def _recompute_dirty_after_upsert(state: Dict[str, Any], db_path: Path,
+                                  applied: int, requested: int) -> None:
+    """Nach einem Upsert-Batch: ist der Index noch vollstaendig und aktuell?"""
+    if applied < requested:
+        state["dirty"] = True
+        return
+    if state["queue"]:
+        state["dirty"] = True
+        return
+    if state.get("overflow"):
+        # Verlorene Payloads holt nur ein vollstaendiger Neuaufbau nach.
+        state["dirty"] = True
+        return
+    info = KeywordIndex(db_path, state.get("collection", "")).meta()
+    collection_ok = info.get("collection") == state.get("collection", "")
+    complete_ok = bool(info) and info.get("complete") != "0"
+    if collection_ok and complete_ok:
+        state["dirty"] = False
+    else:
+        state["dirty"] = True
+
+
+def _build_lock_path(db_path: Path) -> Path:
+    return db_path.with_name(db_path.name + ".build.lock")
+
+
+def _acquire_build_lock(db_path: Path):
+    """Prozessuebergreifender Build-Lock (flock LOCK_EX|LOCK_NB); fd oder None."""
+    if fcntl is None:
+        return -1  # kein flock verfuegbar: in-process Single-Flight genuegt
+    lock_path = _build_lock_path(db_path)
+    try:
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    except OSError as exc:
+        logger.debug("Stichwortindex-Build-Lock nicht oeffenbar: %s", exc)
+        return None
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        os.close(fd)
+        return None
+    return fd
+
+
+def _release_build_lock(fd: Optional[int]) -> None:
+    if fd is None or fd == -1:
+        return
+    try:
+        if fcntl is not None:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    except OSError:
+        pass
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+
+
+def _tick_state(db_path: Path, state: Dict[str, Any], now: float) -> None:
+    if not state["tick_lock"].acquire(blocking=False):
+        return
+    try:
+        debounce = _env_float("NEXUS_FTS_DEBOUNCE", 2.0, 0.0, 3600.0)
+        verify_interval = _env_float("NEXUS_FTS_VERIFY_INTERVAL", 300.0, 0.1, 86400.0)
+
+        # 1. Queue abarbeiten, wenn nicht gebaut wird: ein Upsert-Batch.
+        if not state["building"] and state["queue"]:
+            with _STATE_LOCK:
+                batch = []
+                while state["queue"] and len(batch) < _UPSERT_BATCH:
+                    batch.append(state["queue"].popleft())
+                collection = state["collection"]
+            applied = 0
+            if batch and db_path.exists():
+                applied = upsert_points(batch, path=db_path, collection=collection)
+            elif batch:
+                # Keine dienende Datei: der naechste Vollaufbau bringt die
+                # Punkte ohnehin mit; Warteschlange leeren, dirty bleibt.
+                applied = 0
+            if batch:
+                _recompute_dirty_after_upsert(state, db_path, applied, len(batch))
+
+        # 2. Gegenprobe gegen die Sammlung (Netz nur hier und im Build).
+        qdrant = state.get("qdrant")
+        collection = state.get("collection", "")
+        if (not state["building"] and qdrant is not None and collection
+                and (state["dirty"] or now >= float(state["next_verify_at"] or 0.0))):
+            expected = collection_count(qdrant, collection)
+            state["next_verify_at"] = now + verify_interval
+            if expected is None:
+                state["last_error"] = "Punktzahl der Sammlung nicht ermittelbar"
+            else:
+                info = KeywordIndex(db_path, collection).meta()
+                current = (
+                    info.get("collection") == collection
+                    and info.get("complete") != "0"
+                    and info.get("points") == str(expected)
+                )
+                if current:
+                    state["dirty"] = False
+                    state["expected"] = expected
+                elif expected == 0 and not db_path.exists():
+                    # Leere Sammlung legt keine Datei an (alte Semantik).
+                    state["dirty"] = False
+                    state["expected"] = 0
+                else:
+                    was_dirty = state["dirty"]
+                    state["dirty"] = True
+                    state["expected"] = expected
+                    if not was_dirty or state["next_build_at"] is None:
+                        state["next_build_at"] = now + debounce
+
+        # 3. Genau ein Build, wenn faellig und niemand sonst baut.
+        if (state["dirty"] and not state["building"]
+                and state.get("qdrant") is not None and collection):
+            if state["next_build_at"] is None:
+                state["next_build_at"] = now + debounce
+            if now >= float(state["next_build_at"]):
+                fd = _acquire_build_lock(db_path)
+                if fd is None:
+                    # Anderer Prozess baut bereits: nur Retry-Zeit setzen.
+                    state["next_build_at"] = now + max(debounce, 0.05)
+                else:
+                    state["building"] = True
+                    state["dirty"] = False
+                    build_started = time.monotonic()
+                    count: Optional[int] = None
+                    complete = False
+                    try:
+                        qdrant_obj = state["qdrant"]
+                        count = build_from_qdrant(qdrant_obj, collection, path=db_path)
+                        info = KeywordIndex(db_path, collection).meta()
+                        complete = (
+                            info.get("collection") == collection
+                            and info.get("complete") == "1"
+                            and info.get("points") == str(count)
+                        )
+                        if complete:
+                            state["attempts"] = 0
+                            state["last_error"] = ""
+                            state["overflow"] = False
+                            if state["queue"]:
+                                state["dirty"] = True
+                                state["next_build_at"] = time.monotonic() + debounce
+                            else:
+                                state["dirty"] = False
+                            if state["dirty"]:
+                                state["next_build_at"] = time.monotonic() + debounce
+                        else:
+                            state["dirty"] = True
+                            state["attempts"] = int(state["attempts"]) + 1
+                            state["last_error"] = (
+                                f"unvollstaendig: {count} von {state.get('expected')} Punkten"
+                            )
+                            backoff = min(30 * state["attempts"], 300)
+                            state["next_build_at"] = time.monotonic() + backoff
+                            logger.error(
+                                "Stichwortindex unvollstaendig: %d von %s Punkten "
+                                "geschrieben (Versuch %d, naechster in %d s); die "
+                                "vorherige Fassung bleibt im Dienst",
+                                count, state.get("expected"), state["attempts"], backoff,
+                            )
+                    except Exception as exc:  # noqa: BLE001 — Worker meldet, baut spaeter neu
+                        state["dirty"] = True
+                        state["attempts"] = int(state["attempts"]) + 1
+                        state["last_error"] = str(exc)
+                        backoff = min(30 * state["attempts"], 300)
+                        state["next_build_at"] = time.monotonic() + backoff
+                        logger.error(
+                            "Stichwortindex-Aufbau fehlgeschlagen (Versuch %d, "
+                            "naechster in %d s): %s",
+                            state["attempts"], backoff, exc,
+                        )
+                    finally:
+                        state["building"] = False
+                        _release_build_lock(fd)
+                        try:
+                            _cleanup_orphans(db_path)
+                        except Exception:  # noqa: BLE001
+                            pass
+                        if count is not None and complete:
+                            logger.info(
+                                "Stichwortindex gebaut: %d Punkte in %.1f s "
+                                "(rebuild_started=%d)",
+                                count, time.monotonic() - build_started,
+                                int(state.get("rebuild_started", 0)) + 1,
+                            )
+                            state["rebuild_started"] = (
+                                int(state.get("rebuild_started", 0)) + 1
+                            )
+    finally:
+        state["tick_lock"].release()
+
+
+def _tick_all(now: Optional[float] = None) -> None:
+    ts = time.monotonic() if now is None else float(now)
+    with _STATE_LOCK:
+        items = [(Path(p), st) for p, st in _STATES.items()]
+    for path, state in items:
+        try:
+            _tick_state(path, state, ts)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Stichwortindex-Takt fuer %s: %s", path, exc)
+
+
+def _tick_for_test(now: Optional[float] = None) -> None:
+    """Testhaken: fuehrt einen Worker-Takt synchron aus (NEXUS_FTS_WORKER=0)."""
+    _tick_all(now)
+
+
+def _rebuild_in_background(qdrant: Any, collection: str, path: Path) -> None:
+    """Kompatibilitaets-Wrapper (alte Aufrufer/Tests): meldet Bedarf an."""
+    db_path = Path(path)
+    state = _state_for(db_path)
+    with _STATE_LOCK:
+        state["qdrant"] = qdrant
+        state["collection"] = str(collection or state.get("collection", ""))
+        state["dirty"] = True
+        if state["next_build_at"] is None:
+            state["next_build_at"] = time.monotonic() + _env_float(
+                "NEXUS_FTS_DEBOUNCE", 2.0, 0.0, 3600.0
+            )
+    _maybe_start_worker()
 
 
 def ensure_index(qdrant: Any, collection: str,
                  path: Optional[os.PathLike] = None
                  ) -> Optional[KeywordIndex]:
-    """Liefert einen nutzbaren Index; zieht ihn sonst im Hintergrund nach.
+    """Liefert einen nutzbaren Index — ohne Netz und ohne Aufbau.
 
-    Der Aufruf blockiert nicht auf dem Aufbau: fehlt der Index oder ist er
-    veraltet, wird er in einem Hintergrundfaden gebaut und diese Runde laeuft
-    mit reiner Aehnlichkeit. Ist die Datei defekt oder gehoert sie zu einer
-    anderen Sammlung, wird sie nicht ueberschrieben; dann gibt es ``None``.
+    Der Aufruf merkt sich ``qdrant``/``collection`` fuer den Worker und prueft
+    nur die lokale Datei: passt Sammlung und ist sie nicht als unvollstaendig
+    markiert, wird der Index zurueckgegeben; sonst ``None``. Ob und wann neu
+    gebaut wird, entscheidet ausschliesslich der Worker (eine Pruefung pro
+    ``NEXUS_FTS_VERIFY_INTERVAL`` oder nach einem Schreibhinweis).
     """
     db_path = Path(path) if path is not None else default_db_path()
+    state = _state_for(db_path)
+    now = time.monotonic()
+    with _STATE_LOCK:
+        if qdrant is not None:
+            state["qdrant"] = qdrant
+        if collection:
+            state["collection"] = str(collection)
+        if state["next_verify_at"] is None or state["next_verify_at"] == 0.0:
+            state["next_verify_at"] = now
+    _maybe_start_worker()
     index = KeywordIndex(db_path, collection)
-    expected = collection_count(qdrant, collection)
     try:
-        if index.is_current(expected):
-            return index
         info = index.meta()
         if not info:
-            # Kein lesbarer Index. Nur bauen, wenn die Sammlung bekannt ist —
-            # sonst legte ein Testlauf einen Index aus einer Attrappe an.
-            if expected is not None and expected > 0:
-                _rebuild_in_background(qdrant, collection, db_path)
             return None
-        if info.get("collection") != collection:
+        if info.get("collection") != str(collection):
             # Eine andere Sammlung teilt sich die Datei nicht; nicht ueberschreiben.
             return None
-        if expected is not None:
-            _rebuild_in_background(qdrant, collection, db_path)
+        if info.get("complete") == "0":
+            return None
         # Veralteter, aber lesbarer Index: diese Runde noch verwenden.
         return index
     except Exception as exc:

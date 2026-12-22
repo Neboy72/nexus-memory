@@ -2119,8 +2119,10 @@ def _log_movement(action: str, result: str, *, text: str = "",
 
 
 def _index_written_point(payload: Dict[str, Any], collection: str) -> None:
-    """Zieht einen erfolgreich geschriebenen Punkt im Stichwortindex nach.
+    """Meldet einen erfolgreich geschriebenen Punkt dem Stichwortindex.
 
+    Kein Schreiben, kein Qdrant, kein SQLite hier: ``mark_dirty`` setzt nur
+    ein Flag und merkt den schlanken Payload fuer den einen Hintergrund-Worker.
     Fehler duerfen das Schreiben nicht verhindern: der Index ist eine Zugabe,
     fehlt der Eintrag, faellt die Einspielung auf die Aehnlichkeitssuche
     zurueck.
@@ -2128,9 +2130,9 @@ def _index_written_point(payload: Dict[str, Any], collection: str) -> None:
     if _keyword_index_mod is None:
         return
     try:
-        _keyword_index_mod.upsert_point(payload, collection=collection)
+        _keyword_index_mod.mark_dirty(collection, payload=payload)
     except Exception as exc:
-        logger.debug("Stichwortindex nicht nachgezogen: %s", exc)
+        logger.debug("Stichwortindex nicht vorgemerkt: %s", exc)
 
 # Stichwortliste je Einspielung und RRF-Daempfung. Ueber die Umgebung
 # einstellbar, damit Messlaeufe die Werte variieren koennen.

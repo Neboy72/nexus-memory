@@ -17,25 +17,145 @@ Requirements: bm25s (pip install bm25s)
 """
 
 from __future__ import annotations
-import json, logging, os, re
+import gzip, hashlib, json, logging, os, re, shutil, threading, time, uuid
+from contextlib import contextmanager
 
 from nexus.config import is_success
 from collections import defaultdict
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Optional
+from typing import TYPE_CHECKING, Any, Iterator, Optional
 
 from nexus.config import get_collection
 
 log = logging.getLogger("nexus.retrieval")
+
+
+class _ReadWriteLock:
+    """Leser-Schreiber-Sperre fuer den atomaren Tausch des BM25-Snapshots.
+
+    Leser (search/search_bm25 und Hilfsmethoden) teilen sich die Sperre und
+    duerfen im selben Thread verschachteln; der Worker tauscht den fertigen
+    Snapshot unter der Schreibsperre, sobald keine Abfrage mehr laeuft.
+    """
+
+    def __init__(self) -> None:
+        self._cond = threading.Condition(threading.Lock())
+        self._readers = 0
+        self._writer = False
+        self._waiting_writers = 0
+        self._local = threading.local()
+
+    @contextmanager
+    def read(self) -> Iterator[None]:
+        depth = getattr(self._local, "depth", 0)
+        if depth == 0:
+            with self._cond:
+                # Kein Vorrang wartender Schreiber: eine laufende Hybride-Suche
+                # (z.B. mit Rerank) darf neue Leser nicht aufhalten; der
+                # Schreiber bekommt den Tausch, sobald die Leser kurz bei 0 sind.
+                while self._writer:
+                    self._cond.wait()
+                self._readers += 1
+        depth += 1
+        self._local.depth = depth
+        try:
+            yield
+        finally:
+            depth -= 1
+            self._local.depth = depth
+            if depth == 0:
+                with self._cond:
+                    self._readers -= 1
+                    if self._readers == 0:
+                        self._cond.notify_all()
+
+    @contextmanager
+    def write(self) -> Iterator[None]:
+        with self._cond:
+            self._waiting_writers += 1
+            try:
+                while self._writer or self._readers > 0:
+                    self._cond.wait()
+                self._writer = True
+            finally:
+                self._waiting_writers -= 1
+        try:
+            yield
+        finally:
+            with self._cond:
+                self._writer = False
+                self._cond.notify_all()
+
+
+_META_INIT_LOCK = threading.Lock()
+
+
+class _SnapshotBundle(dict):
+    """Unveraenderliches Bundle-Dict mit zusaetzlichem Attributzugriff."""
+
+    def __getattr__(self, name: str) -> Any:
+        try:
+            return self[name]
+        except KeyError as exc:
+            raise AttributeError(name) from exc
+
+
+class _TokenCache:
+    """Token-Cache je Dokument-ID (Stufe 2a, 0.22.98).
+
+    ``vocab`` ist die Token-ID -> Token-Liste (stabil ueber Generationen),
+    ``doc_tokens`` sind die Token-ID-Listen je Dokument in Korpusreihenfolge,
+    ``doc_hashes`` die SHA-256-Hashes der kleingeschriebenen Texte. Die Listen
+    werden nach dem Bau als unveraenderlich behandelt und im Snapshot geteilt.
+    """
+
+    __slots__ = ("vocab", "doc_tokens", "doc_hashes")
+
+    def __init__(self, vocab: list[str], doc_tokens: list[list[int]],
+                 doc_hashes: list[str]) -> None:
+        self.vocab = vocab
+        self.doc_tokens = doc_tokens
+        self.doc_hashes = doc_hashes
+
+
+class _DocCache:
+    """Dokument-Cache fuer die Hilfsindizes (Coverage-Begriffe + Entities).
+
+    Gleiche Schluessel wie der Token-Cache: Dokument-ID plus SHA-256 des
+    kleingeschriebenen Textes und des Originaltextes (Entities sind bei
+    PERSON case-sensitiv). Unveraenderte Dokumente werden beim aux-Bau nicht
+    erneut durch die Regexe geschickt.
+    """
+
+    __slots__ = ("doc_hashes", "raw_hashes", "coverage_terms", "entities")
+
+    def __init__(self, doc_hashes: list[str], raw_hashes: list[str],
+                 coverage_terms: list[Any], entities: list[Any]) -> None:
+        self.doc_hashes = doc_hashes
+        self.raw_hashes = raw_hashes
+        self.coverage_terms = coverage_terms
+        self.entities = entities
+
+
+def _env_float(name: str, default: float, lo: float, hi: float) -> float:
+    raw = os.environ.get(name)
+    if raw is None or not str(raw).strip():
+        return default
+    try:
+        return max(lo, min(hi, float(str(raw).strip())))
+    except (TypeError, ValueError):
+        return default
 
 if TYPE_CHECKING:
     from nexus.graph.graph import SkillGraph
 
 try:
     import bm25s
+    from bm25s.tokenization import Tokenized as _BM25Tokenized
     HAS_BM25 = True
 except ImportError:
     HAS_BM25 = False
+    _BM25Tokenized = None
 
 try:
     import requests
@@ -289,12 +409,12 @@ class HybridRetriever:
         self._chunk_text_lookup: dict[str, str] = {}  # chunk_id → text (for graph expansion)
         self._entity_index: dict[str, set[str]] = {}  # entity_key → set of chunk_ids
         # Reverse lookup chunk_id → set[entity_key], built once in
-        # ``_rebuild_aux_indexes`` so ``_entity_boost`` is O(results) instead of
+        # ``_compute_aux`` so ``_entity_boost`` is O(results) instead of
         # O(results × entities) (H233).
         self._entity_index_reverse: dict[str, set[str]] = {}
         self._bm25 = None
         # Dokumenthaeufigkeit fuer die Abdeckungsregel (16.11.2026) — gefuellt
-        # in _rebuild_aux_indexes(), leer heisst: Regel feuert nicht.
+        # in _compute_aux(), leer heisst: Regel feuert nicht.
         self._df = None
         self._doc_count = 0
         # Zurueckgezogene Eintraege (deprecated/rolled_back) — sie bleiben im
@@ -302,9 +422,345 @@ class HybridRetriever:
         # bei der Abdeckungsregel nicht als sichtbarer Volltreffer.
         self._suppressed_ids: set[str] = set()
 
-        # Try to load cached BM25 index
         self._index_dir = Path.home() / ".hermes" / "nexus-bm25"
+        self._ensure_state()
         self._load_bm25_cache()
+
+    # ── Async-Zustand / Snapshot (Nachtrag 2) ───────────────────────────────
+    #
+    # Arbeitskorpus: ``_ids``, ``_texts``, ``_texts_raw`` + ``_oplog``. Die
+    # Listen werden nach dem Bootstrap nur noch vom Worker veraendert.
+    # Leser lesen ausschliesslich ``_snapshot`` (eine Referenz unter Lock,
+    # danach lock-frei). Der Write-Pfad haengt nur Ops an und setzt dirty.
+
+    def _ensure_state(self) -> None:
+        """Legt Sperren und leere Felder an (auch fuer __new__-Tests)."""
+        if getattr(self, "_lock", None) is not None:
+            return
+        with _META_INIT_LOCK:
+            if getattr(self, "_lock", None) is not None:
+                return
+            self._lock = threading.RLock()
+            self._condition = threading.Condition(self._lock)
+            self._build_lock = threading.Lock()
+            self._snap_local = threading.local()
+
+            ids = getattr(self, "_ids", None)
+            ids = list(ids) if ids is not None else []
+            texts = getattr(self, "_texts", None)
+            texts = list(texts) if texts is not None else []
+            raw = getattr(self, "_texts_raw", None)
+            raw = list(raw) if raw is not None else []
+            n = len(ids)
+            if len(texts) < n:
+                texts = texts + [""] * (n - len(texts))
+            elif len(texts) > n:
+                texts = texts[:n]
+            if len(raw) < n:
+                raw = raw + [""] * (n - len(raw))
+            elif len(raw) > n:
+                raw = raw[:n]
+            self._ids = ids
+            self._texts = texts
+            self._texts_raw = raw
+
+            if not isinstance(getattr(self, "_chunk_graph", None), dict):
+                self._chunk_graph = {}
+            if not isinstance(getattr(self, "_chunk_text_lookup", None), dict):
+                self._chunk_text_lookup = {}
+            if not isinstance(getattr(self, "_entity_index", None), dict):
+                self._entity_index = {}
+            if not isinstance(getattr(self, "_entity_index_reverse", None), dict):
+                self._entity_index_reverse = {}
+            if not hasattr(self, "_bm25"):
+                self._bm25 = None
+            if not hasattr(self, "_df"):
+                self._df = None
+            if not hasattr(self, "_doc_count"):
+                self._doc_count = 0
+            sup = getattr(self, "_suppressed_ids", None)
+            if not isinstance(sup, set):
+                self._suppressed_ids = set(sup or ())
+            if not getattr(self, "_index_dir", None):
+                self._index_dir = Path.home() / ".hermes" / "nexus-bm25"
+
+            now = time.monotonic()
+            self._oplog: list[tuple[Any, ...]] = list(getattr(self, "_oplog", None) or [])
+            self._generation = int(
+                getattr(self, "_generation", getattr(self, "_bm25_generation", 0)) or 0
+            )
+            self._bm25_generation = self._generation
+            tombstones = getattr(self, "_tombstones", None)
+            self._tombstones: set[str] = set(tombstones or ())
+            known = getattr(self, "_known_ids", None)
+            self._known_ids: set[str] = set(known) if known is not None else set(ids)
+            self._bm25_dirty = bool(getattr(self, "_bm25_dirty", False))
+            self._dirty = bool(getattr(self, "_dirty", self._bm25_dirty))
+            old_dirty_at = float(getattr(self, "_bm25_dirty_at", 0.0) or 0.0)
+            self._bm25_dirty_at = old_dirty_at
+            self._dirty_at = float(getattr(self, "_dirty_at", old_dirty_at) or old_dirty_at or now)
+            self._dirty_since = float(
+                getattr(self, "_dirty_since", self._dirty_at) or self._dirty_at
+            )
+            self._builds_total = int(
+                getattr(self, "builds_total", getattr(self, "_builds_total", 0)) or 0
+            )
+            self.builds_total = self._builds_total
+            self.last_build_seconds = float(
+                getattr(self, "last_build_seconds", 0.0) or 0.0
+            )
+            self._bm25_building = False
+            self._stop_requested = bool(getattr(self, "_stop_requested", False))
+            self._bm25_worker = getattr(self, "_bm25_worker", None)
+            if getattr(self, "_snapshot", None) is None:
+                self._snapshot = self._snapshot_from_attrs()
+
+    @staticmethod
+    def _make_bundle(
+        ids,
+        texts,
+        texts_raw,
+        aux: dict[str, Any],
+        bm25: Any,
+        generation: int,
+        built_at: float,
+        build_seconds: float,
+        token_cache: _TokenCache | None = None,
+        tokenized_docs: int = 0,
+        reused_token_docs: int = 0,
+    ) -> dict[str, Any]:
+        """Unveraenderliches Snapshot-Bundle: alle Felder aus einem Build."""
+        return _SnapshotBundle({
+            "ids": tuple(ids),
+            "texts": tuple(texts),
+            "texts_raw": tuple(texts_raw),
+            "token_cache": token_cache,
+            "doc_cache": aux.get("doc_cache"),
+            "tokenized_docs": int(tokenized_docs),
+            "reused_token_docs": int(reused_token_docs),
+            "bm25": bm25,
+            "df": aux.get("df"),
+            "doc_count": int(aux.get("doc_count") or 0),
+            "entity_index": aux.get("entity_index") or {},
+            "entity_index_reverse": aux.get("entity_index_reverse") or {},
+            "chunk_text_lookup": aux.get("chunk_text_lookup") or {},
+            "chunk_graph": aux.get("chunk_graph") or {},
+            "suppressed_ids": frozenset(aux.get("suppressed_ids") or ()),
+            "generation": int(generation),
+            "built_at": built_at,
+            "build_seconds": float(build_seconds),
+        })
+
+    def _snapshot_from_attrs(self) -> dict[str, Any]:
+        ids = tuple(getattr(self, "_ids", None) or ())
+        texts = tuple(getattr(self, "_texts", None) or ())
+        raw_obj = getattr(self, "_texts_raw", None)
+        raw = tuple(raw_obj) if isinstance(raw_obj, (list, tuple)) else ()
+        n = len(ids)
+        if len(texts) < n:
+            texts = texts + ("",) * (n - len(texts))
+        elif len(texts) > n:
+            texts = texts[:n]
+        if len(raw) < n:
+            raw = raw + ("",) * (n - len(raw))
+        elif len(raw) > n:
+            raw = raw[:n]
+        aux = {
+            "chunk_graph": getattr(self, "_chunk_graph", None) or {},
+            "chunk_text_lookup": getattr(self, "_chunk_text_lookup", None) or {},
+            "entity_index": getattr(self, "_entity_index", None) or {},
+            "entity_index_reverse": getattr(self, "_entity_index_reverse", None) or {},
+            "df": getattr(self, "_df", None),
+            "doc_count": getattr(self, "_doc_count", 0) or 0,
+            "suppressed_ids": set(getattr(self, "_suppressed_ids", None) or ()),
+        }
+        return self._make_bundle(
+            ids,
+            texts,
+            raw,
+            aux,
+            getattr(self, "_bm25", None),
+            int(getattr(self, "_generation", 0) or 0),
+            float(getattr(self, "built_at", 0.0) or 0.0),
+            float(getattr(self, "last_build_seconds", 0.0) or 0.0),
+        )
+
+    def _get_published(self) -> dict[str, Any]:
+        """Kompatibilitaetsname fuer den veroeffentlichten Snapshot."""
+        return self._get_snapshot()
+
+    def _get_snapshot(self) -> dict[str, Any]:
+        self._ensure_state()
+        with self._lock:
+            snap = getattr(self, "_snapshot", None)
+            if snap is None:
+                snap = self._snapshot_from_attrs()
+                self._snapshot = snap
+            return snap
+
+    def _get_tombstones(self) -> frozenset[str]:
+        self._ensure_state()
+        with self._lock:
+            return frozenset(self._tombstones)
+
+    def _get_snapshot_and_tombstones(self) -> tuple[dict[str, Any], frozenset[str]]:
+        self._ensure_state()
+        with self._lock:
+            snap = getattr(self, "_snapshot", None)
+            if snap is None:
+                snap = self._snapshot_from_attrs()
+                self._snapshot = snap
+            return snap, frozenset(self._tombstones)
+
+    def _apply_mirrors_locked(self, pub: dict[str, Any]) -> None:
+        """Spiegel-Attribute fuer bestehende Leser/Tests (nur unter Lock)."""
+        self._bm25 = pub.get("bm25")
+        self._chunk_graph = pub.get("chunk_graph") or {}
+        self._chunk_text_lookup = pub.get("chunk_text_lookup") or {}
+        self._entity_index = pub.get("entity_index") or {}
+        self._entity_index_reverse = pub.get("entity_index_reverse") or {}
+        self._df = pub.get("df")
+        self._doc_count = int(pub.get("doc_count") or 0)
+        self._suppressed_ids = set(pub.get("suppressed_ids") or ())
+        gen = int(pub.get("generation") or self._generation or 0)
+        self._bm25_generation = gen
+
+    def _publish_snapshot(self, pub: dict[str, Any]) -> None:
+        self._ensure_state()
+        with self._condition:
+            self._snapshot = pub
+            self._apply_mirrors_locked(pub)
+            self._condition.notify_all()
+
+    def _publish_current(self) -> None:
+        self._ensure_state()
+        with self._condition:
+            ids = list(self._ids)
+            texts = list(self._texts)
+            raw = list(self._texts_raw)
+            prev_snap = getattr(self, "_snapshot", None) or {}
+            prev_cache = prev_snap.get("token_cache") if isinstance(prev_snap, dict) else None
+            prev_ids = prev_snap.get("ids") if isinstance(prev_snap, dict) else None
+            prev_doc_cache = prev_snap.get("doc_cache") if isinstance(prev_snap, dict) else None
+        aux = self._compute_aux(
+            ids,
+            texts,
+            raw,
+            base_suppressed_ids=set(self._suppressed_ids),
+            prev_ids=prev_ids,
+            prev_doc_cache=prev_doc_cache,
+        )
+        pub = self._make_bundle(
+            ids,
+            texts,
+            raw,
+            aux,
+            self._bm25,
+            self._generation,
+            float(getattr(self, "built_at", 0.0) or 0.0),
+            float(getattr(self, "last_build_seconds", 0.0) or 0.0),
+            token_cache=prev_cache,
+        )
+        self._publish_snapshot(pub)
+
+    # ── Token-Cache (Stufe 2a, 0.22.98) ──────────────────────────────────────
+
+    @staticmethod
+    def _text_hash(text: str) -> str:
+        """SHA-256 des kleingeschriebenen Textes (Cache-Schluessel je ID)."""
+        return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+    def _tokenize_cached(
+        self,
+        ids: list[str] | tuple[str, ...],
+        texts: list[str] | tuple[str, ...],
+        prev_ids: list[str] | tuple[str, ...] | None,
+        prev_cache: _TokenCache | None,
+    ) -> tuple[Any, _TokenCache, int, int]:
+        """Tokenisiert nur neue/geaenderte Dokumente, reuse ueber Text-Hash.
+
+        Unveraenderte Dokumente liefern ihre Token-ID-Liste aus ``prev_cache``;
+        neue/geaenderte werden als ein Batch mit ``bm25s.tokenize`` (Defaults:
+        lower=True, token_pattern, stopwords="english", return_ids=True)
+        tokenisiert. Neue Tokens werden an die stabile Vokabelliste angehaengt;
+        Token-IDs bleiben ueber Generationen stabil, sodass die BM25-Scores
+        identisch zur Volltokenisierung bleiben.
+        """
+        ids_list = [str(x) for x in ids]
+        lower_texts = [str(t) for t in texts]
+        if not ids_list:
+            return _BM25Tokenized(ids=[], vocab={}), _TokenCache([], [], []), 0, 0
+        hashes = [self._text_hash(t) for t in lower_texts]
+        prev_map: dict[str, tuple[list[int], str]] = {}
+        vocab: list[str] = []
+        if prev_cache is not None and prev_ids is not None:
+            try:
+                if (
+                    len(prev_cache.doc_tokens) == len(prev_ids)
+                    and len(prev_cache.doc_hashes) == len(prev_ids)
+                    and all(isinstance(tok, str) for tok in prev_cache.vocab)
+                ):
+                    vocab = list(prev_cache.vocab)
+                    for j, pid in enumerate(prev_ids):
+                        prev_map[str(pid)] = (
+                            prev_cache.doc_tokens[j],
+                            prev_cache.doc_hashes[j],
+                        )
+            except Exception:  # noqa: BLE001 — defekter Cache -> Volltokenisierung
+                prev_map = {}
+                vocab = []
+        token_to_gid = {tok: i for i, tok in enumerate(vocab)}
+        if len(token_to_gid) != len(vocab):
+            prev_map = {}
+            vocab = []
+            token_to_gid = {}
+
+        full_tokens: list[Any] = [None] * len(ids_list)
+        dirty_positions: list[int] = []
+        reused = 0
+        n_vocab_prev = len(vocab)
+        for i, (pid, h) in enumerate(zip(ids_list, hashes)):
+            old = prev_map.get(pid)
+            if old is not None and old[1] == h:
+                toks = old[0]
+                if isinstance(toks, list) and all(
+                    isinstance(x, int) and 0 <= x < n_vocab_prev for x in toks
+                ):
+                    full_tokens[i] = toks
+                    reused += 1
+                    continue
+            dirty_positions.append(i)
+
+        tokenized_docs = len(dirty_positions)
+        if tokenized_docs:
+            dirty_texts = [lower_texts[i] for i in dirty_positions]
+            # Defaults von bm25s.tokenize beibehalten (nur Fortschrittsbalken aus).
+            dirty_tok = bm25s.tokenize(dirty_texts, show_progress=False)
+            local_to_global: dict[int, int] = {}
+            for token, local_id in dirty_tok.vocab.items():
+                gid = token_to_gid.get(token)
+                if gid is None:
+                    gid = len(vocab)
+                    vocab.append(token)
+                    token_to_gid[token] = gid
+                local_to_global[int(local_id)] = gid
+            for pos, doc_ids in zip(dirty_positions, dirty_tok.ids):
+                full_tokens[pos] = [local_to_global[int(t)] for t in doc_ids]
+
+        corpus_tokens = _BM25Tokenized(ids=full_tokens, vocab=token_to_gid)
+        cache = _TokenCache(
+            vocab=vocab,
+            doc_tokens=full_tokens,
+            doc_hashes=hashes,
+        )
+        return corpus_tokens, cache, tokenized_docs, reused
+
+    @contextmanager
+    def _read_lock(self) -> Iterator[None]:
+        """Kompatibilitaetskontext: sperrt kurz die Snapshot-Referenz."""
+        self._ensure_state()
+        with self._lock:
+            yield
 
     # ── Indexing ────────────────────────────────────────────────────────────
 
@@ -327,12 +783,9 @@ class HybridRetriever:
         turns (1-turn overlap). This improves Recall by +4-5% on conversational
         data vs treating each turn as an independent document.
 
-        Args:
-            window_size: Number of consecutive turns per chunk (default 3).
-            chunk_turns: If True, group consecutive turn points into windows.
-
-        Returns:
-            dict with stats: {indexed, bm25_built, collection}
+        Der Vollaufbau arbeitet auf lokalen Listen und veroeffentlicht erst am
+        Ende einen vollstaendigen Snapshot; der Cache wird als neue Generation
+        atomar geschrieben.
         """
         if not HAS_REQUESTS:
             raise ImportError("requests is required: pip install requests")
@@ -368,113 +821,280 @@ class HybridRetriever:
                 if str(((p.get("payload") or {}).get("source") or "")).strip().lower() not in excluded
             ]
 
-        self._ids = []
-        self._texts = []
-        self._texts_raw = []
-        # Maps every corpus id (chunk:: id or raw point id) to its session.
-        # The session graph is built on THESE ids so graph expansion matches
-        # the ids that actually end up in results (H234).
-        id_session: dict[str, str] = {}
+        self._ensure_state()
+        with self._build_lock:
+            ids: list[str] = []
+            texts: list[str] = []
+            raw: list[str] = []
+            # Maps every corpus id (chunk:: id or raw point id) to its session.
+            # The session graph is built on THESE ids so graph expansion matches
+            # the ids that actually end up in results (H234).
+            id_session: dict[str, str] = {}
 
-        if chunk_turns and window_size > 1:
-            # Conversation-aware chunking: group consecutive turn-points
-            # by session into sliding windows, keep memory-points as-is
-            turn_buckets: dict[str, list[dict[str, Any]]] = defaultdict(list)
-            memory_points = []
+            if chunk_turns and window_size > 1:
+                # Conversation-aware chunking: group consecutive turn-points
+                # by session into sliding windows, keep memory-points as-is
+                turn_buckets: dict[str, list[dict[str, Any]]] = defaultdict(list)
+                memory_points = []
 
-            for p in points:
-                payload = p.get("payload", {})
-                ptype = payload.get("type", "")
-                if ptype == "turn":
-                    sid = str(payload.get("session_id", f"turn_{p.get('id', '')}"))
-                    turn_buckets[sid].append(p)
-                else:
-                    memory_points.append(p)
-
-            # Process turn buckets into chunks
-            for sid, turn_points in turn_buckets.items():
-                # W31-5: uniform key — see _timestamp_sort_key.
-                turn_points.sort(key=_timestamp_sort_key)
-
-                # Extract texts
-                turn_texts = []
-                turn_ids = []
-                for p in turn_points:
+                for p in points:
                     payload = p.get("payload", {})
-                    text = f"{payload.get('user_content', '')} → {payload.get('assistant_content', '')}"
-                    if text.strip(" →"):
-                        turn_texts.append(text)
-                        turn_ids.append(str(p.get("id", "")))
+                    ptype = payload.get("type", "")
+                    if ptype == "turn":
+                        sid = str(payload.get("session_id", f"turn_{p.get('id', '')}"))
+                        turn_buckets[sid].append(p)
+                    else:
+                        memory_points.append(p)
 
-                # Sliding window: window_size turns, 1-turn overlap
-                n = len(turn_texts)
-                if n <= window_size and turn_texts:
-                    chunk_text = "\n".join(turn_texts)
-                    chunk_id = f"chunk::{sid}::0-{n-1}::turns"
-                    self._ids.append(chunk_id)
-                    self._texts.append(chunk_text.lower())
-                    self._texts_raw.append(chunk_text)
-                    id_session[chunk_id] = f"session:{sid}"
-                else:
-                    for start in range(0, n - window_size + 1):
-                        window_texts = turn_texts[start:start + window_size]
-                        window_ids = turn_ids[start:start + window_size]
-                        chunk_text = "\n".join(window_texts)
-                        chunk_id = f"chunk::{sid}::{start}-{start+window_size-1}::turns"
-                        self._ids.append(chunk_id)
-                        self._texts.append(chunk_text.lower())
-                        self._texts_raw.append(chunk_text)
+                # Process turn buckets into chunks
+                for sid, turn_points in turn_buckets.items():
+                    # W31-5: uniform key — see _timestamp_sort_key.
+                    turn_points.sort(key=_timestamp_sort_key)
+
+                    turn_texts = []
+                    turn_ids = []
+                    for p in turn_points:
+                        payload = p.get("payload", {})
+                        text = f"{payload.get('user_content', '')} → {payload.get('assistant_content', '')}"
+                        if text.strip(" →"):
+                            turn_texts.append(text)
+                            turn_ids.append(str(p.get("id", "")))
+
+                    # Sliding window: window_size turns, 1-turn overlap
+                    n = len(turn_texts)
+                    if n <= window_size and turn_texts:
+                        chunk_text = "\n".join(turn_texts)
+                        chunk_id = f"chunk::{sid}::0-{n-1}::turns"
+                        ids.append(chunk_id)
+                        texts.append(chunk_text.lower())
+                        raw.append(chunk_text)
                         id_session[chunk_id] = f"session:{sid}"
+                    else:
+                        for start in range(0, n - window_size + 1):
+                            window_texts = turn_texts[start:start + window_size]
+                            chunk_text = "\n".join(window_texts)
+                            chunk_id = f"chunk::{sid}::{start}-{start+window_size-1}::turns"
+                            ids.append(chunk_id)
+                            texts.append(chunk_text.lower())
+                            raw.append(chunk_text)
+                            id_session[chunk_id] = f"session:{sid}"
 
-            # Memory points stay as-is
-            for p in memory_points:
-                pid = p.get("id", "")
-                payload = p.get("payload", {})
-                text = payload.get("content", "")
-                if not isinstance(text, str):
-                    text = str(text) if text else ""
-                if not text:
-                    text = f"{payload.get('user_content', '')} → {payload.get('assistant_content', '')}"
-                pid_str = str(pid)
-                self._ids.append(pid_str)
-                self._texts.append(text.lower())
-                self._texts_raw.append(text)
-                # W31-6: real session_id keeps its shared bucket; no session →
-                # its own per-point bucket (never the blanket `type` fallback).
-                id_session[pid_str] = _session_bucket(payload, pid_str)
-        else:
-            # Original behavior: each point = one document
-            for p in points:
-                pid = p.get("id", "")
-                payload = p.get("payload", {})
-                text = payload.get("content", "")
-                if not isinstance(text, str):
-                    text = str(text) if text else ""
-                if not text:
-                    text = f"{payload.get('user_content', '')} → {payload.get('assistant_content', '')}"
-                pid_str = str(pid)
-                self._ids.append(pid_str)
-                self._texts.append(text.lower())
-                self._texts_raw.append(text)
-                # W31-6: real session_id keeps its shared bucket; no session →
-                # its own per-point bucket (never the blanket `type` fallback).
-                id_session[pid_str] = _session_bucket(payload, pid_str)
+                # Memory points stay as-is
+                for p in memory_points:
+                    pid = p.get("id", "")
+                    payload = p.get("payload", {})
+                    text = payload.get("content", "")
+                    if not isinstance(text, str):
+                        text = str(text) if text else ""
+                    if not text:
+                        text = f"{payload.get('user_content', '')} → {payload.get('assistant_content', '')}"
+                    pid_str = str(pid)
+                    ids.append(pid_str)
+                    texts.append(text.lower())
+                    raw.append(text)
+                    # W31-6: real session_id keeps its shared bucket; no session →
+                    # its own per-point bucket (never the blanket `type` fallback).
+                    id_session[pid_str] = _session_bucket(payload, pid_str)
+            else:
+                # Original behavior: each point = one document
+                for p in points:
+                    pid = p.get("id", "")
+                    payload = p.get("payload", {})
+                    text = payload.get("content", "")
+                    if not isinstance(text, str):
+                        text = str(text) if text else ""
+                    if not text:
+                        text = f"{payload.get('user_content', '')} → {payload.get('assistant_content', '')}"
+                    pid_str = str(pid)
+                    ids.append(pid_str)
+                    texts.append(text.lower())
+                    raw.append(text)
+                    # W31-6: real session_id keeps its shared bucket; no session →
+                    # its own per-point bucket (never the blanket `type` fallback).
+                    id_session[pid_str] = _session_bucket(payload, pid_str)
 
-        # Build auxiliary indexes (chunk text lookup, session chunk graph,
-        # entity index) from the freshly built corpus.
-        self._rebuild_aux_indexes(points=points, id_session=id_session)
-
-        # Build BM25 index
-        if self._texts:
-            corpus_tokens = bm25s.tokenize(self._texts)
-            self._bm25 = bm25s.BM25()
-            self._bm25.index(corpus_tokens)
-            self._save_bm25_cache()
+            with self._condition:
+                prev_snap = self._snapshot or {}
+                prev_ids = prev_snap.get("ids") if isinstance(prev_snap, dict) else None
+                prev_cache = prev_snap.get("token_cache") if isinstance(prev_snap, dict) else None
+                prev_doc_cache = prev_snap.get("doc_cache") if isinstance(prev_snap, dict) else None
+            aux = self._compute_aux(
+                ids, texts, raw, points=points, id_session=id_session,
+                prev_ids=prev_ids, prev_doc_cache=prev_doc_cache,
+            )
+            bm25_obj = None
+            corpus_tokens = None
+            token_cache = None
+            tokenized_docs = reused_token_docs = 0
+            started = time.monotonic()
+            if texts:
+                corpus_tokens, token_cache, tokenized_docs, reused_token_docs = (
+                    self._tokenize_cached(ids, texts, prev_ids, prev_cache)
+                )
+                bm25_obj = bm25s.BM25()
+                bm25_obj.index(corpus_tokens)
+            build_seconds = time.monotonic() - started
+            built_at = time.time()
+            with self._condition:
+                generation = int(self._generation or 0) + 1
+            pub = self._make_bundle(
+                ids, texts, raw, aux, bm25_obj, generation, built_at, build_seconds,
+                token_cache=token_cache,
+                tokenized_docs=tokenized_docs,
+                reused_token_docs=reused_token_docs,
+            )
+            if bm25_obj is not None:
+                self._write_bm25_cache_atomic(pub)
+            with self._condition:
+                self._ids = list(ids)
+                self._texts = list(texts)
+                self._texts_raw = list(raw)
+                self._snapshot = pub
+                self._known_ids = set(ids)
+                self._oplog.clear()
+                self._tombstones.clear()
+                self._generation = generation
+                self._bm25_generation = generation
+                self._bm25_dirty = False
+                self._dirty = False
+                self._bm25_building = False
+                self._apply_mirrors_locked(pub)
+                self._condition.notify_all()
 
         return {
-            "indexed": len(self._ids),
-            "bm25_built": self._bm25 is not None,
+            "indexed": len(ids),
+            "bm25_built": bm25_obj is not None,
             "collection": self.collection,
+        }
+
+    def _compute_aux(
+        self,
+        ids: list[str] | tuple[str, ...],
+        texts: list[str] | tuple[str, ...],
+        texts_raw: list[str] | tuple[str, ...],
+        points: list[dict[str, Any]] | None = None,
+        id_session: dict[str, str] | None = None,
+        base_suppressed_ids: set[str] | None = None,
+        prev_ids: list[str] | tuple[str, ...] | None = None,
+        prev_doc_cache: _DocCache | None = None,
+    ) -> dict[str, Any]:
+        """Berechnet die Hilfsindizes auf einer Kopie (ohne self zu aendern).
+
+        Gleiche Regeln wie bisher: chunk_id -> text, Dokumenthaeufigkeit je
+        Term fuer die Abdeckungsregel, zurueckgezogene Eintraege, Session-Graph
+        und Entity-Index (mit Reverse-Lookup). ``base_suppressed_ids`` traegt
+        beim inkrementellen Bau die bereits bekannten zurueckgezogenen IDs
+        weiter (Nachtrag-2-Nebenbefund). ``prev_doc_cache`` liefert fuer
+        unveraenderte IDs die bereits berechneten Coverage-Begriffe und
+        Entities; nur neue/geaenderte Dokumente laufen durch die Regexe."""
+        chunk_text_lookup = {
+            str(pid): txt for pid, txt in zip(ids, texts)
+        }
+
+        from collections import Counter as _Counter
+
+        prev_map: dict[str, tuple[Any, Any, Any, Any]] = {}
+        if prev_doc_cache is not None and prev_ids is not None:
+            try:
+                if (
+                    len(prev_doc_cache.coverage_terms) == len(prev_ids)
+                    and len(prev_doc_cache.entities) == len(prev_ids)
+                    and len(prev_doc_cache.doc_hashes) == len(prev_ids)
+                    and len(prev_doc_cache.raw_hashes) == len(prev_ids)
+                ):
+                    for j, pid in enumerate(prev_ids):
+                        prev_map[str(pid)] = (
+                            prev_doc_cache.doc_hashes[j],
+                            prev_doc_cache.raw_hashes[j],
+                            prev_doc_cache.coverage_terms[j],
+                            prev_doc_cache.entities[j],
+                        )
+            except Exception:  # noqa: BLE001 — defekter Cache -> Vollberechnung
+                prev_map = {}
+
+        df = _Counter()
+        doc_count = 0
+        doc_hashes: list[str] = []
+        raw_hashes: list[str] = []
+        coverage_terms: list[Any] = []
+        entities_out: list[Any] = []
+        entity_index: dict[str, set[str]] = {}
+        raw_aligned = len(texts_raw) == len(ids)
+        for i, cid in enumerate(ids):
+            txt = texts[i] if i < len(texts) else ""
+            raw_txt = texts_raw[i] if raw_aligned else txt
+            th = self._text_hash(str(txt))
+            rh = self._text_hash(str(raw_txt))
+            old = prev_map.get(str(cid))
+            if old is not None and old[0] == th and old[1] == rh:
+                terms = old[2]
+                ents = old[3]
+            else:
+                # Deterministische Reihenfolge: reproduzierbare Hashes der
+                # Generation auch ueber Prozesse/Neustarts hinweg.
+                terms = tuple(sorted(set(_coverage_terms(str(txt)))))
+                ents = tuple(sorted(self._extract_entities(str(raw_txt))))
+            doc_hashes.append(th)
+            raw_hashes.append(rh)
+            coverage_terms.append(terms)
+            entities_out.append(ents)
+            if terms:
+                doc_count += 1
+                df.update(terms)
+            for e in ents:
+                entity_index.setdefault(e, set()).add(cid)
+
+        suppressed_ids: set[str] = set()
+        if points is None:
+            suppressed_ids = set(base_suppressed_ids or ())
+        else:
+            for _p in points:
+                _pl = _p.get("payload") or {}
+                if _pl.get("lifecycle_status") in ("deprecated", "rolled_back"):
+                    _pid = str(_p.get("id") or "")
+                    if _pid:
+                        suppressed_ids.add(_pid)
+                        suppressed_ids.add(f"chunk::{_pid}")
+
+        chunk_graph: dict[str, set[str]] = {}
+        session_groups: dict[str, list[str]] = {}
+        if id_session is not None:
+            for cid in ids:
+                sid = id_session.get(cid)
+                if sid is None:
+                    continue
+                session_groups.setdefault(sid, []).append(cid)
+        elif points:
+            for p in points:
+                payload = p.get("payload", {})
+                sid = _session_bucket(payload, str(p.get("id", "")))
+                session_groups.setdefault(sid, []).append(str(p.get("id", "")))
+        for sid, pids in session_groups.items():
+            if len(pids) < 2:
+                continue
+            pset = set(pids)
+            for pid in pids:
+                chunk_graph[pid] = pset - {pid}
+
+        entity_index_reverse: dict[str, set[str]] = {}
+        for entity_key, cids in entity_index.items():
+            for cid in cids:
+                entity_index_reverse.setdefault(cid, set()).add(entity_key)
+
+        return {
+            "chunk_text_lookup": chunk_text_lookup,
+            "df": df,
+            "doc_count": doc_count,
+            "suppressed_ids": suppressed_ids,
+            "chunk_graph": chunk_graph,
+            "entity_index": entity_index,
+            "entity_index_reverse": entity_index_reverse,
+            "doc_cache": _DocCache(
+                doc_hashes=doc_hashes,
+                raw_hashes=raw_hashes,
+                coverage_terms=coverage_terms,
+                entities=entities_out,
+            ),
         }
 
     def _rebuild_aux_indexes(
@@ -484,125 +1104,447 @@ class HybridRetriever:
     ) -> None:
         """Rebuild the auxiliary indexes from the current local corpus.
 
-        Rebuilds ``_chunk_text_lookup``, ``_entity_index`` and its reverse map
-        from ``self._ids``/``self._texts`` and the session ``_chunk_graph``.
-
-        Args:
-            points: Qdrant points including payloads. Only available in the
-                full ``index_memories()`` path. In the incremental/cache paths
-                this is ``None`` — the session graph cannot be derived without
-                session metadata, so ``_chunk_graph`` is left empty (honest
-                state: ``graph_expand`` skips) rather than serving stale data.
-            id_session: Optional ``corpus_id → session`` map built alongside the
-                corpus in ``index_memories()``. Preferred over ``points``: it
-                keys the graph on the SAME ids that land in ``self._ids``
-                (chunk:: ids when conversation-aware chunking is on) instead of
-                raw Qdrant point ids, which results never match (H234).
+        Synchroner Pfad fuer Tests und ausdrueckliche Aufrufer; der Worker
+        nutzt ``_compute_aux`` auf einer Kopie und tauscht erst danach den
+        veroeffentlichten Snapshot.
         """
-        # chunk_id → text (always derivable from the local corpus)
-        self._chunk_text_lookup = {
-            str(pid): txt for pid, txt in zip(self._ids, self._texts)
-        }
-
-        # Dokumenthaeufigkeit je Term (16.11.2026) — Grundlage der
-        # Abdeckungsregel. Gezaehlt wird je Dokument EINMAL (nicht jedes
-        # Vorkommen), mit derselben Normalisierung wie die Abfrage, sonst
-        # zaehlt der Bestand andere Woerter als die Frage. Kosten: einmal pro
-        # Indexaufbau, nicht pro Abfrage.
-        from collections import Counter as _Counter
-
-        self._df = _Counter()
-        self._doc_count = 0
-        for _txt in self._texts:
-            _terme = set(_coverage_terms(_txt))
-            if not _terme:
-                continue
-            self._doc_count += 1
-            for _t in _terme:
-                self._df[_t] += 1
-
-        # Zurueckgezogene Eintraege sammeln (16.11.2026): Sie bleiben im Index
-        # (die Zeitpunkt-Abfrage braucht sie), zaehlen aber nicht als
-        # sichtbarer Volltreffer. Ohne diesen Schritt findet die
-        # Abdeckungsregel bei einem Text mit zurueckgezogenem Zwilling immer
-        # ZWEI Volltreffer und feuert nie — gemessen am 16.11.2026.
-        self._suppressed_ids = set()
-        for _p in (points or []):
-            _pl = _p.get("payload") or {}
-            if _pl.get("lifecycle_status") in ("deprecated", "rolled_back"):
-                _pid = str(_p.get("id") or "")
-                if _pid:
-                    self._suppressed_ids.add(_pid)
-                    self._suppressed_ids.add(f"chunk::{_pid}")
-
-        # Session chunk graph — keyed on the corpus ids (H234).
-        self._chunk_graph = {}
-        session_groups: dict[str, list[str]] = {}
-        if id_session is not None:
-            for cid in self._ids:
-                sid = id_session.get(cid)
-                if sid is None:
-                    continue
-                session_groups.setdefault(sid, []).append(cid)
-        elif points:
-            # Legacy path: derive groups from raw point payloads. Only used by
-            # callers that supply points without an id_session map.
-            for p in points:
-                payload = p.get("payload", {})
-                # W31-6: same bucket contract as the index_memories path.
-                sid = _session_bucket(payload, str(p.get("id", "")))
-                session_groups.setdefault(sid, []).append(str(p.get("id", "")))
-        for sid, pids in session_groups.items():
-            if len(pids) < 2:
-                continue
-            pset = set(pids)
-            for pid in pids:
-                self._chunk_graph[pid] = pset - {pid}
-
-        # entity_key → set of chunk_ids, extracted from the local corpus.
-        # Uses the retriever's own pattern extractor so the keys match the
-        # query-side entities in ``_entity_boost``. Prefer the original-cased
-        # text so the case-sensitive PERSON pattern can fire (H235).
-        self._entity_index = {}
-        raw_aligned = len(self._texts_raw) == len(self._ids)
-        for i, cid in enumerate(self._ids):
-            if raw_aligned:
-                text = self._texts_raw[i]
-            elif i < len(self._texts):
-                text = self._texts[i]
-            else:
-                continue
-            for e in self._extract_entities(text):
-                self._entity_index.setdefault(e, set()).add(cid)
-
-        # Reverse lookup so ``_entity_boost`` does not rebuild the
-        # entity → chunk map for every ranked result (H233).
-        self._entity_index_reverse = {}
-        for entity_key, cids in self._entity_index.items():
-            for cid in cids:
-                self._entity_index_reverse.setdefault(cid, set()).add(entity_key)
+        self._ensure_state()
+        with self._lock:
+            ids = list(self._ids)
+            texts = list(self._texts)
+            raw = list(self._texts_raw)
+            if len(raw) != len(ids) or len(texts) != len(ids):
+                n = len(ids)
+                texts = (texts + [""] * n)[:n]
+                raw = [
+                    raw[i] if i < len(raw) else (texts[i] if i < len(texts) else "")
+                    for i in range(n)
+                ]
+                self._texts = texts
+                self._texts_raw = raw
+            bm25_obj = self._bm25
+            generation = self._generation
+            built_at = float(getattr(self, "built_at", 0.0) or 0.0)
+            build_seconds = float(getattr(self, "last_build_seconds", 0.0) or 0.0)
+            base_suppressed = (
+                set(self._suppressed_ids)
+                if points is None and id_session is None
+                else None
+            )
+            prev_snap = self._snapshot or {}
+            prev_cache = prev_snap.get("token_cache") if isinstance(prev_snap, dict) else None
+            prev_ids = prev_snap.get("ids") if isinstance(prev_snap, dict) else None
+            prev_doc_cache = prev_snap.get("doc_cache") if isinstance(prev_snap, dict) else None
+        aux = self._compute_aux(
+            ids,
+            texts,
+            raw,
+            points=points,
+            id_session=id_session,
+            base_suppressed_ids=base_suppressed,
+            prev_ids=prev_ids,
+            prev_doc_cache=prev_doc_cache,
+        )
+        pub = self._make_bundle(
+            ids, texts, raw, aux, bm25_obj, generation, built_at, build_seconds,
+            token_cache=prev_cache,
+        )
+        with self._condition:
+            self._snapshot = pub
+            self._known_ids = set(ids)
+            self._bm25_dirty = False
+            self._dirty = False
+            self._apply_mirrors_locked(pub)
+            self._condition.notify_all()
 
     def index_from_texts(self, texts: list[str], ids: list[str]) -> dict:
         """Build BM25 index from a list of texts (no Qdrant needed).
 
-        Useful for testing or offline use.
+        Useful for testing or offline use. Dieser ausdrueckliche Vollaufbau
+        ist synchron, arbeitet auf Kopien und veroeffentlicht erst am Ende
+        einen vollstaendigen Snapshot.
         """
-        self._ids = ids
-        self._texts = [t.lower() for t in texts]
-        self._texts_raw = list(texts)
+        if not HAS_BM25:
+            raise ImportError("bm25s is required: pip install bm25s")
+        self._ensure_state()
+        ids_list = list(ids)
+        texts_lower = [t.lower() for t in texts]
+        texts_raw = list(texts)
+        n = len(ids_list)
+        if len(texts_lower) < n:
+            texts_lower += [""] * (n - len(texts_lower))
+            texts_raw += [""] * (n - len(texts_raw))
+        elif len(texts_lower) > n:
+            texts_lower = texts_lower[:n]
+            texts_raw = texts_raw[:n]
+        with self._build_lock:
+            with self._condition:
+                prev_snap = self._snapshot or {}
+                prev_ids = prev_snap.get("ids") if isinstance(prev_snap, dict) else None
+                prev_cache = prev_snap.get("token_cache") if isinstance(prev_snap, dict) else None
+                prev_doc_cache = prev_snap.get("doc_cache") if isinstance(prev_snap, dict) else None
+            aux = self._compute_aux(
+                ids_list, texts_lower, texts_raw,
+                prev_ids=prev_ids, prev_doc_cache=prev_doc_cache,
+            )
+            bm25_obj = None
+            corpus_tokens = None
+            token_cache = None
+            tokenized_docs = reused_token_docs = 0
+            started = time.monotonic()
+            if texts_lower:
+                corpus_tokens, token_cache, tokenized_docs, reused_token_docs = (
+                    self._tokenize_cached(ids_list, texts_lower, prev_ids, prev_cache)
+                )
+                bm25_obj = bm25s.BM25()
+                bm25_obj.index(corpus_tokens)
+            build_seconds = time.monotonic() - started
+            built_at = time.time()
+            with self._condition:
+                generation = int(self._generation or 0) + 1
+            pub = self._make_bundle(
+                ids_list,
+                texts_lower,
+                texts_raw,
+                aux,
+                bm25_obj,
+                generation,
+                built_at,
+                build_seconds,
+                token_cache=token_cache,
+                tokenized_docs=tokenized_docs,
+                reused_token_docs=reused_token_docs,
+            )
+            with self._condition:
+                self._ids = list(ids_list)
+                self._texts = list(texts_lower)
+                self._texts_raw = list(texts_raw)
+                self._snapshot = pub
+                self._known_ids = set(ids_list)
+                self._oplog.clear()
+                self._tombstones.clear()
+                self._generation = generation
+                self._bm25_generation = generation
+                self._bm25_dirty = False
+                self._dirty = False
+                self._bm25_building = False
+                self._apply_mirrors_locked(pub)
+                self._condition.notify_all()
+        return {"indexed": len(ids_list), "bm25_built": bm25_obj is not None}
 
-        # Rebuild the auxiliary indexes from the new corpus: without this,
-        # _chunk_text_lookup/_entity_index/_chunk_graph keep pointing at the
-        # previously loaded corpus, so graph_expand serves stale text and
-        # entity_boost boosts ids that are no longer indexed.
-        self._rebuild_aux_indexes()
+    # ── Entkoppelter BM25-Worker (Nachtrag 2) ──────────────────────────────
 
-        if self._texts:
-            corpus_tokens = bm25s.tokenize(self._texts)
-            self._bm25 = bm25s.BM25()
-            self._bm25.index(corpus_tokens)
+    @staticmethod
+    def _debounce_seconds() -> float:
+        return _env_float(
+            "NEXUS_BM25_DEBOUNCE_S",
+            _env_float("NEXUS_BM25_DEBOUNCE", 2.0, 0.0, 3600.0),
+            0.0,
+            3600.0,
+        )
 
-        return {"indexed": len(self._ids), "bm25_built": self._bm25 is not None}
+    @staticmethod
+    def _max_debounce_seconds() -> float:
+        return _env_float("NEXUS_BM25_MAX_DEBOUNCE_S", 30.0, 0.0, 86400.0)
+
+    def _ensure_bm25_worker(self) -> None:
+        """Startet den einen Daemon-Worker je Retriever beim ersten Bedarf."""
+        if os.environ.get("NEXUS_BM25_WORKER", "1").strip() == "0":
+            return
+        self._ensure_state()
+        with _META_INIT_LOCK:
+            worker = getattr(self, "_bm25_worker", None)
+            if worker is not None and worker.is_alive():
+                return
+            worker = threading.Thread(
+                target=self._bm25_worker_loop,
+                name="nexus-bm25-builder",
+                daemon=True,
+            )
+            self._bm25_worker = worker
+            worker.start()
+
+    def _bm25_worker_loop(self) -> None:
+        self._ensure_state()
+        while True:
+            with self._condition:
+                while not self._stop_requested and not self._dirty:
+                    self._condition.wait()
+                if self._stop_requested:
+                    return
+                while not self._stop_requested:
+                    if not self._dirty:
+                        break
+                    now = time.monotonic()
+                    last_change = self._dirty_at
+                    since = self._dirty_since or last_change
+                    deadline = min(
+                        last_change + self._debounce_seconds(),
+                        since + self._max_debounce_seconds(),
+                    )
+                    if now >= deadline:
+                        break
+                    self._condition.wait(timeout=max(0.01, deadline - now))
+                if self._stop_requested:
+                    return
+            try:
+                built = self._build_once(force=False)
+                if not built:
+                    with self._condition:
+                        self._condition.wait(timeout=0.05)
+            except Exception as exc:  # noqa: BLE001 — Worker laeuft weiter
+                log.warning("BM25 background rebuild failed: %s", exc)
+
+    def _apply_ops_locked(self) -> tuple[set[str], set[str]]:
+        """Wendet den Op-Log auf den Arbeitskorpus an (nur unter ``_lock``).
+
+        Liefert (entfernte IDs, neu hinzugefuegte IDs) dieses Builds.
+        """
+        ids = self._ids
+        texts = self._texts
+        raw = self._texts_raw
+        if len(texts) != len(ids) or len(raw) != len(ids):
+            n = len(ids)
+            if len(texts) < n:
+                texts.extend([""] * (n - len(texts)))
+            elif len(texts) > n:
+                del texts[n:]
+            if len(raw) < n:
+                raw.extend(texts[len(raw):n])
+            elif len(raw) > n:
+                del raw[n:]
+        if not self._oplog:
+            return set(), set()
+        pos = None
+        built_removed: set[str] = set()
+        added_ids: set[str] = set()
+        for op in self._oplog:
+            kind = op[0]
+            if kind == "add":
+                _, pid, lower, raw_text = op
+                if pos is None:
+                    pos = {p: i for i, p in enumerate(ids)}
+                if pid in pos:
+                    continue
+                pos[pid] = len(ids)
+                ids.append(pid)
+                texts.append(lower)
+                raw.append(raw_text)
+                added_ids.add(pid)
+            elif kind == "replace":
+                _, pid, lower, raw_text = op
+                if pos is None:
+                    pos = {p: i for i, p in enumerate(ids)}
+                i = pos.get(pid)
+                if i is None:
+                    continue
+                if i < len(texts):
+                    texts[i] = lower
+                else:
+                    while len(texts) <= i:
+                        texts.append("")
+                    texts[i] = lower
+                while len(raw) <= i:
+                    raw.append("")
+                raw[i] = raw_text
+            elif kind == "remove":
+                _, rem_ids = op
+                if not rem_ids:
+                    continue
+                remove_set = set(rem_ids)
+                keep = [i for i, p in enumerate(ids) if p not in remove_set]
+                if len(keep) != len(ids):
+                    old_ids, old_texts, old_raw = ids, texts, raw
+                    ids = [old_ids[i] for i in keep]
+                    texts = [old_texts[i] if i < len(old_texts) else "" for i in keep]
+                    raw = [old_raw[i] if i < len(old_raw) else "" for i in keep]
+                    self._ids, self._texts, self._texts_raw = ids, texts, raw
+                    pos = None
+                built_removed.update(remove_set)
+        self._oplog.clear()
+        # Listen sicher ausrichten (nie IndexError bei einem halben Stand).
+        n = len(ids)
+        if len(texts) < n:
+            texts.extend([""] * (n - len(texts)))
+        elif len(texts) > n:
+            del texts[n:]
+        if len(raw) < n:
+            raw.extend([""] * (n - len(raw)))
+        elif len(raw) > n:
+            del raw[n:]
+        return built_removed, added_ids
+
+    def _build_once(
+        self,
+        force: bool = False,
+        timeout: float | None = None,
+        wait: bool = False,
+    ) -> bool:
+        """Ein einzelner Single-Flight-Bau (Worker oder flush)."""
+        self._ensure_state()
+        if not HAS_BM25:
+            return False
+        if wait:
+            if timeout is not None:
+                acquired = self._build_lock.acquire(timeout=max(0.0, timeout))
+            else:
+                acquired = self._build_lock.acquire()
+        else:
+            acquired = self._build_lock.acquire(blocking=False)
+        if not acquired:
+            return False
+        try:
+            return self._build_locked(force=force)
+        finally:
+            self._build_lock.release()
+
+    def _build_locked(self, force: bool = False) -> bool:
+        """Baut den anstehenden Stand; der Aufrufer haelt ``_build_lock``."""
+        with self._condition:
+            if not self._dirty:
+                return False
+            if not force:
+                now = time.monotonic()
+                last_change = self._dirty_at
+                since = self._dirty_since or last_change
+                deadline = min(
+                    last_change + self._debounce_seconds(),
+                    since + self._max_debounce_seconds(),
+                )
+                if now < deadline:
+                    return False
+            built_removed, added_ids = self._apply_ops_locked()
+            ids = tuple(self._ids)
+            texts = tuple(self._texts)
+            raw = tuple(self._texts_raw)
+            generation = int(self._generation or 0)
+            prev_snap = self._snapshot or {}
+            prev_ids = prev_snap.get("ids") if isinstance(prev_snap, dict) else None
+            prev_cache = prev_snap.get("token_cache") if isinstance(prev_snap, dict) else None
+            prev_doc_cache = prev_snap.get("doc_cache") if isinstance(prev_snap, dict) else None
+            suppressed_base = set(self._snapshot.get("suppressed_ids") or ())
+            suppressed_base.update(built_removed)
+            suppressed_base.difference_update(added_ids)
+            built_at = time.time()
+            self._dirty = False
+            self._bm25_dirty = False
+            self._bm25_building = True
+        started = time.monotonic()
+        try:
+            aux = self._compute_aux(
+                list(ids),
+                list(texts),
+                list(raw),
+                base_suppressed_ids=suppressed_base,
+                prev_ids=prev_ids,
+                prev_doc_cache=prev_doc_cache,
+            )
+            bm25_obj = None
+            token_cache = None
+            tokenized_docs = reused_token_docs = 0
+            if texts:
+                corpus_tokens, token_cache, tokenized_docs, reused_token_docs = (
+                    self._tokenize_cached(
+                        list(ids), list(texts), prev_ids, prev_cache
+                    )
+                )
+                bm25_obj = bm25s.BM25()
+                bm25_obj.index(corpus_tokens)
+            build_seconds = time.monotonic() - started
+            pub = self._make_bundle(
+                ids, texts, raw, aux, bm25_obj, generation, built_at, build_seconds,
+                token_cache=token_cache,
+                tokenized_docs=tokenized_docs,
+                reused_token_docs=reused_token_docs,
+            )
+            if bm25_obj is not None:
+                try:
+                    self._write_bm25_cache_atomic(pub)
+                except Exception as exc:  # noqa: BLE001 — Snapshot gilt trotzdem
+                    log.warning("BM25 cache save failed (%s): %s", self._index_dir, exc)
+            with self._condition:
+                self._snapshot = pub
+                self._tombstones.difference_update(built_removed)
+                self._builds_total += 1
+                self.builds_total = self._builds_total
+                self.last_build_seconds = build_seconds
+                self._bm25_building = False
+                self._apply_mirrors_locked(pub)
+                self._condition.notify_all()
+            return True
+        except Exception as exc:  # noqa: BLE001 — alter Index bleibt dienend
+            with self._condition:
+                self._bm25_building = False
+                self._dirty = True
+                self._bm25_dirty = True
+                now = time.monotonic()
+                self._dirty_at = now
+                self._bm25_dirty_at = now
+                self._dirty_since = now
+                self._condition.notify_all()
+            log.warning("BM25 background rebuild failed: %s", exc)
+            return False
+
+    def _bm25_tick_for_test(
+        self, now: float | None = None, force: bool = False
+    ) -> bool:
+        """Testhaken: prueft die Ruhefrist zu ``now`` und baut synchron."""
+        self._ensure_state()
+        with self._condition:
+            if not self._dirty:
+                return False
+            if not force:
+                last_change = self._dirty_at
+                since = self._dirty_since or last_change
+                deadline = min(
+                    last_change + self._debounce_seconds(),
+                    since + self._max_debounce_seconds(),
+                )
+                if now is not None and float(now) < deadline:
+                    return False
+        return self._build_once(force=True, wait=True)
+
+    def _flush_bm25(self, timeout: float | None = None) -> bool:
+        """Baut einen anstehenden BM25-Stand sofort (fuer Tests/Aufrufer)."""
+        return self.flush(timeout=timeout)
+
+    def flush(self, timeout: float | None = None) -> bool:
+        """Baut dirty sofort und wartet bis zum Publish (nicht im Write-Pfad)."""
+        self._ensure_state()
+        if not HAS_BM25:
+            return False
+        acquired = (
+            self._build_lock.acquire(timeout=max(0.0, timeout))
+            if timeout is not None
+            else self._build_lock.acquire()
+        )
+        if not acquired:
+            log.warning("BM25 flush timed out waiting for build lock")
+            return False
+        try:
+            return self._build_locked(force=True)
+        finally:
+            self._build_lock.release()
+
+    def stop(self, timeout: float = 60.0) -> bool:
+        """Sauberes Herunterfahren: letzter flush() mit Timeout, Worker endet."""
+        self._ensure_state()
+        with self._condition:
+            self._stop_requested = True
+            worker = self._bm25_worker
+            self._condition.notify_all()
+        built = False
+        try:
+            if self._bm25_dirty:
+                built = self.flush(timeout=timeout)
+        finally:
+            if (
+                worker is not None
+                and worker.is_alive()
+                and worker is not threading.current_thread()
+            ):
+                worker.join(timeout=min(5.0, max(0.1, timeout)))
+        return built
 
     def update_index(
         self,
@@ -611,109 +1553,80 @@ class HybridRetriever:
     ) -> dict:
         """Incrementally update the BM25 index without a full Qdrant scroll.
 
-        Adds new memories and/or removes specified entries. BM25 is rebuilt
-        from the updated internal corpus (no Qdrant round-trip). This is
-        significantly faster than ``index_memories()`` which scrolls every
-        point from Qdrant.
-
-        Args:
-            memories_to_add: List of ``(id, text)`` tuples to insert.
-            memories_to_remove: List of IDs to remove from the index.
+        Der Write-Pfad ist O(1): unter kurzer Sperre werden nur Ops an den
+        Op-Log angehaengt (``add``/``replace``/``remove``), ``_generation``
+        erhoeht, ``dirty`` gesetzt und entfernte IDs in ``_tombstones``
+        eingetragen. Kein Tokenize, kein Rebuild, kein Disk-I/O. Der einzelne
+        Worker baut nach ~2 s Ruhe (Cap 30 s) auf einer Kopie und tauscht den
+        Snapshot unter kurzer Sperre.
 
         Returns:
-            dict with stats: {added, removed, total_ids, bm25_built}
-
-        Raises:
-            ImportError: If bm25s is not installed.
+            dict mit ``added``, ``removed`` (angenommene Ops), ``total_ids``
+            (Schätzung: Stand des Snapshots plus ausstehender Saldo),
+            ``bm25_built`` und ``pending``.
         """
         if not HAS_BM25:
             raise ImportError("bm25s is required: pip install bm25s")
 
-        added = 0
-        removed = 0
+        self._ensure_state()
         to_add = memories_to_add or []
         to_remove = memories_to_remove or []
-
-        # --- Handle removals: filter out removed IDs ---
-        raw_aligned = len(self._texts_raw) == len(self._ids)
-        if to_remove and self._ids:
-            remove_set = set(to_remove)
-            surviving_ids = []
-            surviving_texts = []
-            surviving_raw = []
-            for i, pid in enumerate(self._ids):
-                if pid not in remove_set:
-                    surviving_ids.append(pid)
-                    surviving_texts.append(self._texts[i] if i < len(self._texts) else "")
-                    if raw_aligned:
-                        surviving_raw.append(self._texts_raw[i])
-            removed = len(self._ids) - len(surviving_ids)
-            self._ids = surviving_ids
-            self._texts = surviving_texts
-            # If the sidecar had already drifted, drop it rather than keep a
-            # misaligned copy (entity extraction falls back to the lowercased
-            # corpus in that case).
-            self._texts_raw = surviving_raw if raw_aligned else []
-
-        # --- Handle additions ---
-        if to_add:
-            new_ids = []
-            new_texts = []
-            new_raw = []
-            # Idempotenz: eine bereits indexierte ID darf NICHT ein zweites Mal
-            # angehaengt werden. Vorher war das ein reines extend(), was jeden
-            # Aufruf mit derselben ID zum Duplikat machte. Das blockierte auch
-            # jeden UPDATE-Pfad (geaenderter Text, gleiche ID): der Aufruf konnte
-            # gar nicht angerufen werden, ohne den Index zu verdoppeln.
-            existing = set(self._ids)
-            dup_added = 0
-            for pid, text in to_add:
-                if isinstance(pid, str) and isinstance(text, str):
-                    if pid in existing:
-                        dup_added += 1
+        added = 0
+        removed = 0
+        changed = False
+        with self._condition:
+            if to_remove:
+                rem_ids: list[str] = []
+                seen_rem: set[str] = set()
+                for pid in to_remove:
+                    if not isinstance(pid, str):
                         continue
-                    existing.add(pid)
-                    new_ids.append(pid)
-                    new_texts.append(text.lower())
-                    new_raw.append(text)
+                    if pid in self._known_ids:
+                        self._known_ids.discard(pid)
+                        removed += 1
+                        if pid not in seen_rem:
+                            seen_rem.add(pid)
+                            rem_ids.append(pid)
+                        self._tombstones.add(pid)
+                if rem_ids:
+                    self._oplog.append(("remove", tuple(rem_ids)))
+                    changed = True
+
+            if to_add:
+                for pid, text in to_add:
+                    if not isinstance(pid, str) or not isinstance(text, str):
+                        continue
+                    if pid in self._known_ids:
+                        continue
+                    self._known_ids.add(pid)
+                    self._oplog.append(("add", pid, text.lower(), text))
+                    self._tombstones.discard(pid)
                     added += 1
+                    changed = True
 
-            if new_ids:
-                raw_was_aligned = len(self._texts_raw) == len(self._ids)
-                self._ids.extend(new_ids)
-                self._texts.extend(new_texts)
-                if raw_was_aligned:
-                    self._texts_raw.extend(new_raw)
-                else:
-                    self._texts_raw = []
+            if changed:
+                self._generation += 1
+                was_dirty = self._dirty
+                now = time.monotonic()
+                self._dirty = True
+                self._bm25_dirty = True
+                self._dirty_at = now
+                self._bm25_dirty_at = now
+                if not was_dirty:
+                    self._dirty_since = now
+                self._condition.notify_all()
+            total_ids = len(self._known_ids)
+            snap = self._snapshot
 
-        # Keep the auxiliary indexes in sync with the mutated corpus —
-        # otherwise graph_expand/entity_boost would serve stale or empty data
-        # after add/remove.
-        if added > 0 or removed > 0:
-            self._rebuild_aux_indexes()
-
-        # Rebuild BM25 from the updated corpus (only if something changed)
-        if (added > 0 or removed > 0) and self._texts:
-            corpus_tokens = bm25s.tokenize(self._texts)
-            self._bm25 = bm25s.BM25()
-            self._bm25.index(corpus_tokens)
-            # Persist the incremental update — otherwise the next process start
-            # reloads the stale ids.json/texts.json from disk and the new
-            # memories silently fall out of keyword search.
-            self._save_bm25_cache()
-        elif not self._texts:
-            # Corpus fully emptied — invalidate so search_bm25 returns [].
-            self._bm25 = None
-
+        if changed:
+            self._ensure_bm25_worker()
         return {
             "added": added,
             "removed": removed,
-            "total_ids": len(self._ids),
-            "bm25_built": self._bm25 is not None,
+            "total_ids": total_ids,
+            "bm25_built": snap.get("bm25") is not None,
+            "pending": True,
         }
-
-    # ── BM25 Cache ───────────────────────────────────────────────────────────
 
     def replace_indexed(
         self,
@@ -721,48 +1634,55 @@ class HybridRetriever:
     ) -> dict:
         """Replace the indexed text of EXISTING ids (BM25 + raw sidecar).
 
-        The update path (``nexus_update`` / the Hermes plugin's in-place edit)
-        rewrites the same point id, so there is nothing to add or remove — only
-        the stored text to swap. ``update_index`` cannot express that: it only
-        appends new ids and drops removed ones, which is why corrected memories
-        kept their OLD text in the keyword index (found 02.10.2026).
+        Der alte Text bleibt bis zum Publish (Debounce + Baudauer) auffindbar;
+        danach ist der Stand konsistent. Der Write-Pfad haengt nur Replace-Ops
+        an den Op-Log an.
 
-        Unknown ids are ignored (nothing to replace), and the BM25 corpus is
-        rebuilt from the mutated text so the very next search sees the new text.
-
-        Returns: {replaced, missing, total_ids, bm25_built}
+        Returns: {replaced, missing, total_ids, bm25_built, pending}
         """
         if not HAS_BM25:
             raise ImportError("bm25s is required: pip install bm25s")
-        pairs = [(pid, text) for pid, text in (replacements or [])
-                 if isinstance(pid, str) and isinstance(text, str)]
-        if not pairs or not self._ids:
-            return {"replaced": 0, "missing": len(pairs), "total_ids": len(self._ids),
-                    "bm25_built": self._bm25 is not None}
-
-        pos = {pid: i for i, pid in enumerate(self._ids)}
-        raw_aligned = len(self._texts_raw) == len(self._ids)
+        self._ensure_state()
+        pairs = [
+            (pid, text)
+            for pid, text in (replacements or [])
+            if isinstance(pid, str) and isinstance(text, str)
+        ]
         replaced = 0
         missing = 0
-        for pid, text in pairs:
-            i = pos.get(pid)
-            if i is None:
-                missing += 1
-                continue
-            self._texts[i] = text.lower()
-            if raw_aligned:
-                self._texts_raw[i] = text
-            replaced += 1
+        changed = False
+        with self._condition:
+            if pairs:
+                for pid, text in pairs:
+                    if pid not in self._known_ids:
+                        missing += 1
+                        continue
+                    self._oplog.append(("replace", pid, text.lower(), text))
+                    replaced += 1
+                    changed = True
+            if changed:
+                self._generation += 1
+                was_dirty = self._dirty
+                now = time.monotonic()
+                self._dirty = True
+                self._bm25_dirty = True
+                self._dirty_at = now
+                self._bm25_dirty_at = now
+                if not was_dirty:
+                    self._dirty_since = now
+                self._condition.notify_all()
+            total_ids = len(self._known_ids)
+            snap = self._snapshot
 
-        if replaced:
-            self._rebuild_aux_indexes()
-            if self._texts:
-                corpus_tokens = bm25s.tokenize(self._texts)
-                self._bm25 = bm25s.BM25()
-                self._bm25.index(corpus_tokens)
-                self._save_bm25_cache()
-        return {"replaced": replaced, "missing": missing,
-                "total_ids": len(self._ids), "bm25_built": self._bm25 is not None}
+        if changed:
+            self._ensure_bm25_worker()
+        return {
+            "replaced": replaced,
+            "missing": missing,
+            "total_ids": total_ids,
+            "bm25_built": snap.get("bm25") is not None,
+            "pending": True,
+        }
 
     def _refresh_suppressed_ids(self) -> None:
         """Zurueckgezogene Eintraege aus Qdrant holen (16.11.2026).
@@ -813,102 +1733,663 @@ class HybridRetriever:
             log.warning("Zurueckgezogene Eintraege nicht lesbar: %s", fehler)
             self._suppressed_ids = set()
 
-    def _load_bm25_cache(self) -> bool:
-        """Load persisted BM25 index from disk. Returns True if loaded."""
-        idx_dir = self._index_dir / "bm25"
-        ids_file = self._index_dir / "ids.json"
-        texts_file = self._index_dir / "texts.json"
-        raw_texts_file = self._index_dir / "texts_raw.json"
+    # ── BM25 Cache (Generationen + Symlink + Manifest, Nachtrag 2) ──────────
 
-        if not (idx_dir.is_dir() and ids_file.exists() and texts_file.exists()):
-            return False
+    @contextmanager
+    def _cache_write_lock(self) -> Iterator[None]:
+        """Optionales prozessweites flock um das Schreiben der Generation."""
+        lock_file = None
+        locked = False
+        try:
+            lock_path = self._index_dir / "build.lock"
+            lock_file = open(lock_path, "a+")
+            try:
+                import fcntl
+
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+                locked = True
+            except Exception:
+                locked = False
+            yield
+        finally:
+            if lock_file is not None:
+                try:
+                    if locked:
+                        import fcntl
+
+                        fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+                except Exception:
+                    pass
+                try:
+                    lock_file.close()
+                except Exception:
+                    pass
+
+    def _load_bm25_cache(self) -> bool:
+        """Load persisted BM25 index from disk. Returns True if loaded.
+
+        Aufloesung: ``current``-Symlink -> Generation; Manifest pruefen
+        (count, Hashes, optional collection). Bei Fehler wird die naechste
+        Generation versucht (Rueckfall auf die vorige). Existiert kein
+        ``current``, wird das alte Layout (``bm25/`` + ``ids.json`` direkt im
+        Basisordner bzw. ein ``CURRENT``-Zeiger) gelesen.
+        """
+        self._ensure_state()
+        base = self._index_dir
+
+        def _try_gen(gen_dir: Path, legacy_direct: bool = False) -> dict[str, Any]:
+            manifest = None
+            manifest_path = gen_dir / "manifest.json"
+            manifest_bytes = None
+            if not legacy_direct and manifest_path.exists():
+                manifest_bytes = manifest_path.read_bytes()
+                try:
+                    manifest = json.loads(manifest_bytes.decode("utf-8"))
+                except Exception as exc:
+                    raise ValueError(f"manifest unlesbar: {exc}") from exc
+                if not isinstance(manifest, dict):
+                    raise ValueError("manifest ist kein Objekt")
+            ids_file = gen_dir / "ids.json"
+            texts_file = gen_dir / "texts.json"
+            raw_file = gen_dir / "texts_raw.json"
+            bm25_dir = gen_dir / "bm25"
+            if not (bm25_dir.is_dir() and ids_file.exists() and texts_file.exists()):
+                raise FileNotFoundError(f"unvollstaendige Generation: {gen_dir}")
+            ids_bytes = ids_file.read_bytes()
+            texts_bytes = texts_file.read_bytes()
+            try:
+                ids_obj = json.loads(ids_bytes.decode("utf-8"))
+                texts_obj = json.loads(texts_bytes.decode("utf-8"))
+            except Exception as exc:
+                raise ValueError(f"JSON unlesbar: {exc}") from exc
+            if not isinstance(ids_obj, list) or not isinstance(texts_obj, list):
+                raise ValueError("ids/texts sind keine Listen")
+            if len(texts_obj) != len(ids_obj):
+                raise ValueError(
+                    f"BM25 cache misaligned: {len(ids_obj)} ids vs "
+                    f"{len(texts_obj)} texts ({base})"
+                )
+            raw_bytes = b""
+            raw_obj: list[str] = []
+            if raw_file.exists():
+                raw_bytes = raw_file.read_bytes()
+                raw_parsed = json.loads(raw_bytes.decode("utf-8"))
+                if isinstance(raw_parsed, list) and len(raw_parsed) == len(ids_obj):
+                    raw_obj = raw_parsed
+                elif manifest is not None:
+                    raise ValueError("texts_raw.json passt nicht zu ids")
+                else:
+                    raw_bytes = b""
+            elif manifest is not None:
+                # Manifest verlangt auch den Hash der Roh-Texte.
+                raw_bytes = b""
+            if manifest is not None:
+                if manifest.get("version") not in (2, None):
+                    raise ValueError(f"unbekannte Manifest-Version {manifest.get('version')}")
+                coll = manifest.get("collection")
+                if coll and getattr(self, "collection", None) and coll != self.collection:
+                    raise ValueError(
+                        f"Manifest-Collection {coll!r} passt nicht zu {self.collection!r}"
+                    )
+                if manifest.get("count") != len(ids_obj):
+                    raise ValueError(
+                        f"Manifest count {manifest.get('count')} != {len(ids_obj)}"
+                    )
+                checks = {
+                    "sha256_ids": ids_bytes,
+                    "sha256_texts": texts_bytes,
+                    "sha256_texts_raw": raw_bytes,
+                }
+                for key, data in checks.items():
+                    expected = manifest.get(key)
+                    actual = hashlib.sha256(data).hexdigest()
+                    if not expected or expected != actual:
+                        raise ValueError(
+                            f"Manifest {key} mismatch (hash mismatch) in {gen_dir.name}"
+                        )
+            # Token-Cache (Stufe 2a): fehlend/kaputt/alt -> Warnung + beim
+            # naechsten Bau Volltokenisierung, Generation selbst bleibt gueltig.
+            token_cache: _TokenCache | None = None
+            manifest_dict = manifest or {}
+            tokens_sha = manifest_dict.get("sha256_tokens")
+            tokens_name = manifest_dict.get("tokens_file") or "tokens.json.gz"
+            tokens_file = gen_dir / tokens_name
+            if not tokens_sha:
+                log.warning(
+                    "BM25 token cache missing (%s, legacy generation without tokens): "
+                    "full tokenization on next rebuild",
+                    gen_dir.name if not legacy_direct else gen_dir,
+                )
+            else:
+                try:
+                    tokens_version = manifest_dict.get("tokens_version")
+                    if tokens_version != 1:
+                        raise ValueError(
+                            f"unsupported tokens_version {tokens_version!r}"
+                        )
+                    if not tokens_file.exists():
+                        raise FileNotFoundError(f"tokens file missing: {tokens_name}")
+                    token_bytes = tokens_file.read_bytes()
+                    if hashlib.sha256(token_bytes).hexdigest() != tokens_sha:
+                        raise ValueError("tokens sha256 mismatch (hash mismatch)")
+                    token_data = json.loads(gzip.decompress(token_bytes).decode("utf-8"))
+                    if not isinstance(token_data, dict):
+                        raise ValueError("tokens payload is not an object")
+                    vocab = token_data.get("vocab")
+                    doc_tokens = token_data.get("tokens")
+                    doc_hashes = token_data.get("hashes")
+                    if not isinstance(vocab, list) or not all(
+                        isinstance(tok, str) for tok in vocab
+                    ):
+                        raise ValueError("tokens vocab invalid")
+                    if len(set(vocab)) != len(vocab):
+                        raise ValueError("tokens vocab has duplicates")
+                    if not isinstance(doc_tokens, list) or not isinstance(doc_hashes, list):
+                        raise ValueError("tokens/hashes are not lists")
+                    if len(doc_tokens) != len(ids_obj) or len(doc_hashes) != len(ids_obj):
+                        raise ValueError(
+                            f"tokens count mismatch: tokens={len(doc_tokens)} "
+                            f"hashes={len(doc_hashes)} ids={len(ids_obj)}"
+                        )
+                    n_vocab = len(vocab)
+                    for i, doc in enumerate(doc_tokens):
+                        if not isinstance(doc, list) or any(
+                            not isinstance(x, int) or x < 0 or x >= n_vocab
+                            for x in doc
+                        ):
+                            raise ValueError(f"tokens ids invalid in doc {i}")
+                        if doc_hashes[i] != self._text_hash(str(texts_obj[i])):
+                            raise ValueError(f"tokens text hash mismatch in doc {i}")
+                    token_cache = _TokenCache(
+                        vocab=list(vocab),
+                        doc_tokens=[list(d) for d in doc_tokens],
+                        doc_hashes=list(doc_hashes),
+                    )
+                except Exception as tok_exc:  # noqa: BLE001 — Index bleibt gueltig
+                    log.warning(
+                        "BM25 token cache invalid (%s): %s — full tokenization on next rebuild",
+                        gen_dir,
+                        tok_exc,
+                    )
+                    token_cache = None
+            # Dokument-Cache fuer Coverage-Begriffe + Entities (Stufe 2a):
+            # fehlend/kaputt/alt -> Warnung + beim naechsten Bau Vollberechnung.
+            doc_cache: _DocCache | None = None
+            manifest_dict = manifest or {}
+            doc_aux_sha = manifest_dict.get("sha256_doc_aux")
+            doc_aux_name = manifest_dict.get("doc_aux_file") or "doc_aux.json.gz"
+            doc_aux_file = gen_dir / doc_aux_name
+            if not doc_aux_sha:
+                log.warning(
+                    "BM25 doc aux cache missing (%s, legacy generation without doc aux): "
+                    "full aux on next rebuild",
+                    gen_dir.name if not legacy_direct else gen_dir,
+                )
+            else:
+                try:
+                    doc_aux_version = manifest_dict.get("doc_aux_version")
+                    if doc_aux_version != 1:
+                        raise ValueError(
+                            f"unsupported doc_aux_version {doc_aux_version!r}"
+                        )
+                    if not doc_aux_file.exists():
+                        raise FileNotFoundError(f"doc aux file missing: {doc_aux_name}")
+                    doc_aux_bytes = doc_aux_file.read_bytes()
+                    if hashlib.sha256(doc_aux_bytes).hexdigest() != doc_aux_sha:
+                        raise ValueError("doc aux sha256 mismatch (hash mismatch)")
+                    doc_aux_data = json.loads(
+                        gzip.decompress(doc_aux_bytes).decode("utf-8")
+                    )
+                    if not isinstance(doc_aux_data, dict):
+                        raise ValueError("doc aux payload is not an object")
+                    d_text_hashes = doc_aux_data.get("text_hashes")
+                    d_raw_hashes = doc_aux_data.get("raw_hashes")
+                    d_coverage = doc_aux_data.get("coverage")
+                    d_entities = doc_aux_data.get("entities")
+                    if not (
+                        isinstance(d_text_hashes, list)
+                        and isinstance(d_raw_hashes, list)
+                        and isinstance(d_coverage, list)
+                        and isinstance(d_entities, list)
+                    ):
+                        raise ValueError("doc aux fields are not lists")
+                    n_docs = len(ids_obj)
+                    if not (
+                        len(d_text_hashes) == n_docs
+                        and len(d_raw_hashes) == n_docs
+                        and len(d_coverage) == n_docs
+                        and len(d_entities) == n_docs
+                    ):
+                        raise ValueError(
+                            f"doc aux count mismatch: text={len(d_text_hashes)} "
+                            f"raw={len(d_raw_hashes)} coverage={len(d_coverage)} "
+                            f"entities={len(d_entities)} ids={n_docs}"
+                        )
+                    cov_out: list[tuple[str, ...]] = []
+                    ent_out: list[tuple[str, ...]] = []
+                    for i in range(n_docs):
+                        if d_text_hashes[i] != self._text_hash(str(texts_obj[i])):
+                            raise ValueError(f"doc aux text hash mismatch in doc {i}")
+                        if d_raw_hashes[i] != self._text_hash(str(raw_obj[i])):
+                            raise ValueError(f"doc aux raw hash mismatch in doc {i}")
+                        terms = d_coverage[i]
+                        ents = d_entities[i]
+                        if not isinstance(terms, list) or not all(
+                            isinstance(x, str) for x in terms
+                        ):
+                            raise ValueError(f"doc aux coverage invalid in doc {i}")
+                        if not isinstance(ents, list) or not all(
+                            isinstance(x, str) for x in ents
+                        ):
+                            raise ValueError(f"doc aux entities invalid in doc {i}")
+                        cov_out.append(tuple(terms))
+                        ent_out.append(tuple(ents))
+                    doc_cache = _DocCache(
+                        doc_hashes=list(d_text_hashes),
+                        raw_hashes=list(d_raw_hashes),
+                        coverage_terms=cov_out,
+                        entities=ent_out,
+                    )
+                except Exception as aux_exc:  # noqa: BLE001 — Index bleibt gueltig
+                    log.warning(
+                        "BM25 doc aux cache invalid (%s): %s — full aux on next rebuild",
+                        gen_dir,
+                        aux_exc,
+                    )
+                    doc_cache = None
+            bm25_obj = bm25s.BM25.load(bm25_dir)
+            return {
+                "ids": list(ids_obj),
+                "texts": list(texts_obj),
+                "texts_raw": list(raw_obj),
+                "bm25": bm25_obj,
+                "manifest": manifest or {},
+                "legacy": manifest is None,
+                "token_cache": token_cache,
+                "doc_cache": doc_cache,
+            }
+
+        candidates: list[tuple[Path, bool]] = []
+        warnings_seen: list[str] = []
+
+        def _add_candidate(path: Path, legacy: bool = False) -> None:
+            try:
+                rp = path.resolve()
+            except OSError:
+                rp = path
+            for p, _ in candidates:
+                try:
+                    if p.resolve() == rp:
+                        return
+                except OSError:
+                    if p == path:
+                        return
+            candidates.append((path, legacy))
+
+        current_link = base / "current"
+        if current_link.is_symlink() or current_link.exists():
+            try:
+                target = os.readlink(current_link)
+                target_path = Path(target)
+                if not target_path.is_absolute():
+                    target_path = base / target_path
+                if target_path.exists():
+                    _add_candidate(target_path)
+                else:
+                    warnings_seen.append(f"current zeigt auf fehlendes Ziel {target!r}")
+            except OSError as exc:
+                warnings_seen.append(f"current nicht lesbar: {exc}")
+
+        legacy_pointer = base / "CURRENT"
+        if legacy_pointer.is_file():
+            try:
+                gen = legacy_pointer.read_text(encoding="utf-8").strip()
+                if gen and "/" not in gen and "\\" not in gen and gen not in (".", ".."):
+                    _add_candidate(base / gen)
+            except OSError as exc:
+                warnings_seen.append(f"CURRENT nicht lesbar: {exc}")
 
         try:
-            self._bm25 = bm25s.BM25.load(idx_dir)
-            with open(ids_file) as f:
-                self._ids = json.load(f)
-            with open(texts_file) as f:
-                self._texts = json.load(f)
-            # ids/texts are written to two independent files: a save that was
-            # interrupted between them (or an externally edited cache) leaves
-            # the lists misaligned, which later raises IndexError on
-            # self._texts[idx]. Reject the cache instead of serving it.
-            if len(self._texts) != len(self._ids):
-                raise ValueError(
-                    f"BM25 cache misaligned: {len(self._ids)} ids vs "
-                    f"{len(self._texts)} texts ({self._index_dir})"
+            if base.is_dir():
+                for child in sorted(
+                    base.iterdir(),
+                    key=lambda p: p.stat().st_mtime if p.exists() else 0.0,
+                    reverse=True,
+                ):
+                    if (
+                        child.is_dir()
+                        and child.name.startswith("gen-")
+                        and ".tmp-" not in child.name
+                    ):
+                        _add_candidate(child)
+        except OSError:
+            pass
+
+        # Altes Layout direkt im Basisordner (Vor-Generationen-Layout).
+        if (base / "bm25").is_dir() and (base / "ids.json").exists():
+            _add_candidate(base, legacy=True)
+
+        last_error: Exception | None = None
+        for path, legacy in candidates:
+            try:
+                loaded = _try_gen(path, legacy_direct=legacy)
+                ids = loaded["ids"]
+                texts = loaded["texts"]
+                raw = loaded["texts_raw"]
+                manifest = loaded["manifest"]
+                loaded_doc_cache = loaded.get("doc_cache")
+                aux = self._compute_aux(
+                    ids, texts, raw,
+                    prev_ids=ids, prev_doc_cache=loaded_doc_cache,
                 )
-            # Original-cased texts (optional sidecar, H235). Absent in caches
-            # written by older versions → entity extraction falls back to the
-            # lowercased corpus.
-            self._texts_raw = []
-            if raw_texts_file.exists():
-                with open(raw_texts_file) as f:
-                    raw = json.load(f)
-                if isinstance(raw, list) and len(raw) == len(self._ids):
-                    self._texts_raw = raw
-            # Restore the auxiliary indexes from the reloaded corpus —
-            # they are not persisted, so without this they'd stay empty
-            # after a restart and graph_expand/entity_boost would no-op.
-            self._rebuild_aux_indexes()
-            # Aus dem Cache kommen keine Payloads mit — die zurueckgezogenen
-            # Eintraege fehlen dann, und die Abdeckungsregel wuerde bei einem
-            # Text mit Zwilling zwei Volltreffer finden und nie feuern.
-            self._refresh_suppressed_ids()
-            return True
-        except Exception as exc:
-            # A corrupt/partial cache must not look identical to "no cache" —
-            # log it so index-loading failures are diagnosable.
-            log.warning("BM25 cache load failed (%s): %s", self._index_dir, exc)
-            self._bm25 = None
+                self._refresh_suppressed_ids()
+                aux["suppressed_ids"] = set(self._suppressed_ids or ())
+                generation = int(manifest.get("generation") or 0)
+                built_at = float(manifest.get("built_at") or 0.0)
+                build_seconds = float(manifest.get("build_seconds") or 0.0)
+                loaded_cache = loaded.get("token_cache")
+                pub = self._make_bundle(
+                    ids,
+                    texts,
+                    raw,
+                    aux,
+                    loaded["bm25"],
+                    generation,
+                    built_at,
+                    build_seconds,
+                    token_cache=loaded_cache,
+                    tokenized_docs=0,
+                    reused_token_docs=len(ids) if loaded_cache is not None else 0,
+                )
+                with self._condition:
+                    self._ids = list(ids)
+                    self._texts = list(texts)
+                    self._texts_raw = list(raw)
+                    self._snapshot = pub
+                    self._known_ids = set(ids)
+                    self._oplog.clear()
+                    self._tombstones.clear()
+                    self._generation = generation
+                    self._bm25_generation = generation
+                    self._bm25_dirty = False
+                    self._dirty = False
+                    self._bm25_building = False
+                    self._apply_mirrors_locked(pub)
+                    self._condition.notify_all()
+                return True
+            except Exception as exc:
+                last_error = exc
+                log.warning("BM25 cache load failed (%s): %s", path, exc)
+
+        for w in warnings_seen:
+            log.warning("BM25 cache load warning (%s): %s", base, w)
+        if candidates and last_error is not None:
+            log.warning("BM25 cache load failed (%s): %s", base, last_error)
+        empty_aux = {
+            "chunk_text_lookup": {},
+            "df": None,
+            "doc_count": 0,
+            "suppressed_ids": set(),
+            "chunk_graph": {},
+            "entity_index": {},
+            "entity_index_reverse": {},
+        }
+        with self._condition:
             self._ids = []
             self._texts = []
             self._texts_raw = []
+            self._snapshot = self._make_bundle(
+                [], [], [], empty_aux, None, self._generation, 0.0, 0.0
+            )
+            self._known_ids = set()
+            self._oplog.clear()
+            self._tombstones.clear()
+            self._bm25_dirty = False
+            self._dirty = False
+            self._apply_mirrors_locked(self._snapshot)
+            self._condition.notify_all()
+        return False
+
+    @staticmethod
+    def _fsync_dir(path: Path) -> None:
+        try:
+            fd = os.open(str(path), os.O_RDONLY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        except OSError:
+            pass
+
+    def _write_bm25_cache_atomic(self, pub: dict[str, Any]) -> bool:
+        """Schreibt eine neue Generation + Manifest und tauscht ``current``.
+
+        Layout: ``gen-<n>/`` mit ``bm25/``, ``ids.json``, ``texts.json``,
+        ``texts_raw.json``, ``tokens.json.gz`` (Token-Cache, Stufe 2a) und
+        ``manifest.json``; ``current`` ist ein Symlink auf die neue Generation
+        und wird per os.replace auf einem Temp-Symlink atomar gesetzt. Alte
+        Generationen werden auf die letzten 2 gepruned.
+        """
+        if pub.get("bm25") is None:
+            return False
+        tmp_dir: Path | None = None
+        tmp_link: Path | None = None
+        final_dir: Path | None = None
+        try:
+            self._index_dir.mkdir(parents=True, exist_ok=True)
+            with self._cache_write_lock():
+                generation = int(pub.get("generation") or 0)
+                uniq = f"{os.getpid()}-{uuid.uuid4().hex[:8]}"
+                gen_name = f"gen-{generation}"
+                if (self._index_dir / gen_name).exists():
+                    # Kollision (z. B. zweiter Prozess mit gleicher Generation):
+                    # eindeutiger Name, Manifest behaelt die Generation.
+                    gen_name = f"gen-{generation}-{uniq}"
+                tmp_dir = self._index_dir / f"gen-{generation}.tmp-{uniq}"
+                tmp_dir.mkdir(parents=True, exist_ok=False)
+                ids_list = list(pub.get("ids") or ())
+                texts_list = list(pub.get("texts") or ())
+                raw_list = list(pub.get("texts_raw") or ())
+                ids_bytes = json.dumps(ids_list, ensure_ascii=False).encode("utf-8")
+                texts_bytes = json.dumps(texts_list, ensure_ascii=False).encode("utf-8")
+                raw_bytes = json.dumps(raw_list, ensure_ascii=False).encode("utf-8")
+
+                token_cache = pub.get("token_cache")
+                tokens_bytes = None
+                if (
+                    token_cache is not None
+                    and len(getattr(token_cache, "doc_tokens", []) or []) == len(ids_list)
+                    and len(getattr(token_cache, "doc_hashes", []) or []) == len(ids_list)
+                ):
+                    token_payload = {
+                        "version": 1,
+                        "algorithm": "sha256",
+                        "vocab": list(token_cache.vocab),
+                        "tokens": token_cache.doc_tokens,
+                        "hashes": token_cache.doc_hashes,
+                    }
+                    raw_tokens = json.dumps(
+                        token_payload, ensure_ascii=False, separators=(",", ":")
+                    ).encode("utf-8")
+                    tokens_bytes = gzip.compress(raw_tokens, compresslevel=1)
+
+                doc_cache = pub.get("doc_cache")
+                doc_aux_bytes = None
+                if (
+                    doc_cache is not None
+                    and len(getattr(doc_cache, "coverage_terms", []) or []) == len(ids_list)
+                    and len(getattr(doc_cache, "entities", []) or []) == len(ids_list)
+                    and len(getattr(doc_cache, "doc_hashes", []) or []) == len(ids_list)
+                    and len(getattr(doc_cache, "raw_hashes", []) or []) == len(ids_list)
+                ):
+                    doc_aux_payload = {
+                        "version": 1,
+                        "algorithm": "sha256",
+                        "text_hashes": doc_cache.doc_hashes,
+                        "raw_hashes": doc_cache.raw_hashes,
+                        "coverage": [list(t) for t in doc_cache.coverage_terms],
+                        "entities": [list(e) for e in doc_cache.entities],
+                    }
+                    raw_doc_aux = json.dumps(
+                        doc_aux_payload, ensure_ascii=False, separators=(",", ":")
+                    ).encode("utf-8")
+                    doc_aux_bytes = gzip.compress(raw_doc_aux, compresslevel=1)
+
+                bm25_dir = tmp_dir / "bm25"
+                pub["bm25"].save(bm25_dir, show_progress=False)
+                files_to_write = [
+                    ("ids.json", ids_bytes),
+                    ("texts.json", texts_bytes),
+                    ("texts_raw.json", raw_bytes),
+                ]
+                if tokens_bytes is not None:
+                    files_to_write.append(("tokens.json.gz", tokens_bytes))
+                if doc_aux_bytes is not None:
+                    files_to_write.append(("doc_aux.json.gz", doc_aux_bytes))
+                for name, data in files_to_write:
+                    with open(tmp_dir / name, "wb") as f:
+                        f.write(data)
+                        f.flush()
+                        os.fsync(f.fileno())
+                manifest = {
+                    "version": 2,
+                    "generation": generation,
+                    "collection": self.collection,
+                    "count": len(ids_list),
+                    "sha256_ids": hashlib.sha256(ids_bytes).hexdigest(),
+                    "sha256_texts": hashlib.sha256(texts_bytes).hexdigest(),
+                    "sha256_texts_raw": hashlib.sha256(raw_bytes).hexdigest(),
+                    "built_at": pub.get("built_at", time.time()),
+                    "build_seconds": float(pub.get("build_seconds") or 0.0),
+                    "tokenized_docs": int(pub.get("tokenized_docs") or 0),
+                    "reused_token_docs": int(pub.get("reused_token_docs") or 0),
+                }
+                # Regel: Jede Aenderung an Tokenisierungsparametern, an
+                # _coverage_terms oder an _extract_entities erhoeht die
+                # jeweilige Cache-Version; der Loader akzeptiert nur == 1.
+                if tokens_bytes is not None:
+                    manifest["sha256_tokens"] = hashlib.sha256(tokens_bytes).hexdigest()
+                    manifest["tokens_file"] = "tokens.json.gz"
+                    manifest["tokens_version"] = 1
+                if doc_aux_bytes is not None:
+                    manifest["sha256_doc_aux"] = hashlib.sha256(doc_aux_bytes).hexdigest()
+                    manifest["doc_aux_file"] = "doc_aux.json.gz"
+                    manifest["doc_aux_version"] = 1
+                with open(tmp_dir / "manifest.json", "wb") as f:
+                    f.write(json.dumps(manifest, ensure_ascii=False).encode("utf-8"))
+                    f.flush()
+                    os.fsync(f.fileno())
+                # auch die von bm25s geschriebenen Dateien sichern
+                for root, _dirs, files in os.walk(tmp_dir):
+                    for fname in files:
+                        try:
+                            fd = os.open(os.path.join(root, fname), os.O_RDONLY)
+                            try:
+                                os.fsync(fd)
+                            finally:
+                                os.close(fd)
+                        except OSError:
+                            pass
+                    self._fsync_dir(Path(root))
+
+                final_dir = self._index_dir / gen_name
+                os.rename(tmp_dir, final_dir)
+                tmp_dir = None
+                self._fsync_dir(self._index_dir)
+
+                tmp_link = self._index_dir / f".current.tmp-{uniq}"
+                os.symlink(gen_name, tmp_link)
+                os.replace(tmp_link, self._index_dir / "current")
+                tmp_link = None
+                self._fsync_dir(self._index_dir)
+
+                # Alte Generationen auf die letzten 2 pruefen.
+                gen_dirs = [
+                    d
+                    for d in self._index_dir.iterdir()
+                    if d.is_dir()
+                    and d.name.startswith("gen-")
+                    and ".tmp-" not in d.name
+                ]
+                gen_dirs.sort(
+                    key=lambda p: p.stat().st_mtime if p.exists() else 0.0,
+                    reverse=True,
+                )
+                keep = [final_dir]
+                for d in gen_dirs:
+                    if d.name != final_dir.name and len(keep) < 2:
+                        keep.append(d)
+                keep_names = {d.name for d in keep}
+                for d in gen_dirs:
+                    if d.name not in keep_names:
+                        shutil.rmtree(d, ignore_errors=True)
+            return True
+        except Exception as exc:
+            if tmp_link is not None:
+                try:
+                    os.unlink(tmp_link)
+                except OSError:
+                    pass
+            if tmp_dir is not None:
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+            # Eine bereits umbenannte, aber nicht als current gesetzte
+            # Generation ist ein harmloser Waisenordner; der Loader faellt
+            # auf current zurueck. Nichts Loeschen ausserhalb des Caches.
+            try:
+                if getattr(self, "_index_dir", None):
+                    self._index_dir.mkdir(parents=True, exist_ok=True)
+                    log.warning("BM25 cache save failed (%s): %s", self._index_dir, exc)
+            except Exception:
+                pass
             return False
 
     def _save_bm25_cache(self) -> bool:
-        """Persist current BM25 index to disk. Returns True on success."""
-        if self._bm25 is None:
+        """Persist current BM25 snapshot to disk. Returns True on success."""
+        self._ensure_state()
+        pub = self._get_snapshot()
+        if pub.get("bm25") is None:
             return False
-        try:
-            idx_dir = self._index_dir / "bm25"
-            idx_dir.mkdir(parents=True, exist_ok=True)
-            self._bm25.save(idx_dir)
-            with open(self._index_dir / "ids.json", "w") as f:
-                json.dump(self._ids, f)
-            with open(self._index_dir / "texts.json", "w") as f:
-                json.dump(self._texts, f)
-            # Original-cased corpus (H235), only when it is aligned with ids.
-            if len(self._texts_raw) == len(self._ids):
-                with open(self._index_dir / "texts_raw.json", "w") as f:
-                    json.dump(self._texts_raw, f)
-            return True
-        except Exception as exc:
-            # A failed/partial persistence is otherwise invisible: callers
-            # report success and the next startup silently rebuilds from Qdrant.
-            log.warning("BM25 cache save failed (%s): %s", self._index_dir, exc)
-            return False
+        return self._write_bm25_cache_atomic(pub)
 
     # ── Search ──────────────────────────────────────────────────────────────
 
     def search_bm25(self, query: str, top_k: int = 10) -> list[dict]:
-        """Keyword search via BM25."""
-        if self._bm25 is None:
+        """Keyword search via BM25.
+
+        Liest einmal den veroeffentlichten Snapshot (IDs, Texte und BM25 aus
+        derselben Generation) und filtert Tombstones heraus. Waehrend eines
+        Rebuilds liefert die Suche weiter den alten vollstaendigen Index.
+        """
+        local_snap = getattr(getattr(self, "_snap_local", None), "snap", None)
+        if local_snap is not None:
+            snap = local_snap
+            tombstones = getattr(self._snap_local, "tombstones", frozenset())
+        else:
+            snap, tombstones = self._get_snapshot_and_tombstones()
+        bm25_obj = snap.get("bm25")
+        ids = snap.get("ids") or ()
+        texts = snap.get("texts") or ()
+        if bm25_obj is None or not ids:
             return []
         query_tokens = bm25s.tokenize(query.lower(), show_progress=False)
-        results = self._bm25.retrieve(query_tokens, k=min(top_k, len(self._ids)), show_progress=False)
+        results = bm25_obj.retrieve(
+            query_tokens, k=min(top_k, len(ids)), show_progress=False
+        )
 
         hits = []
         for rank, doc_idx in enumerate(results.documents[0]):
             score = float(results.scores[0][rank])
             idx = int(doc_idx)
-            if idx < len(self._ids):
+            if idx < len(ids):
+                doc_id = ids[idx]
+                if doc_id in tombstones:
+                    continue
                 hits.append({
-                    "id": self._ids[idx],
+                    "id": doc_id,
                     "score": score,
                     "rank": rank + 1,
                     "method": "bm25",
-                    "text": self._texts[idx][:200],
+                    "text": (texts[idx] if idx < len(texts) else "")[:200],
                 })
         return hits
 
@@ -1021,6 +2502,47 @@ class HybridRetriever:
         graph_expand: bool = False,
         entity_boost: bool = False,
     ) -> list[dict]:
+        """Full hybrid search ueber genau einen veroeffentlichten Snapshot."""
+        snap, tombstones = self._get_snapshot_and_tombstones()
+        local = self._snap_local
+        prev_snap = getattr(local, "snap", None)
+        prev_tomb = getattr(local, "tombstones", frozenset())
+        local.snap = snap
+        local.tombstones = tombstones
+        try:
+            return self._search_hybrid_locked(
+                query=query,
+                query_vector=query_vector,
+                top_k=top_k,
+                graph_boost=graph_boost,
+                rerank=rerank,
+                reranker=reranker,
+                stepback_query=stepback_query,
+                stepback_weight=stepback_weight,
+                graph_expand=graph_expand,
+                entity_boost=entity_boost,
+                _snap=snap,
+                _tombstones=tombstones,
+            )
+        finally:
+            local.snap = prev_snap
+            local.tombstones = prev_tomb
+
+    def _search_hybrid_locked(
+        self,
+        query: str,
+        query_vector: list[float] | None = None,
+        top_k: int = 10,
+        graph_boost: bool = False,
+        rerank: bool = False,
+        reranker: str = "cross-encoder",
+        stepback_query: str | None = None,
+        stepback_weight: float = 0.9,
+        graph_expand: bool = False,
+        entity_boost: bool = False,
+        _snap: dict[str, Any] | None = None,
+        _tombstones: frozenset[str] | None = None,
+    ) -> list[dict]:
         """Full hybrid search: BM25 + (optional) vector + RRF + tier + graph + rerank + stepback + expansion.
 
         Args:
@@ -1044,6 +2566,14 @@ class HybridRetriever:
         # Grenze nicht der Anfang des Ergebnisses fuer eine grosse — die
         # Rangfolge verschiebt sich mit der Ausgabegrenze. Mit festem Boden
         # gilt die Praefix-Invariante (Test: test_recall_limit_controls_output_only).
+        if _snap is None or _tombstones is None:
+            snap, tombstones = self._get_snapshot_and_tombstones()
+            if _snap is None:
+                _snap = snap
+            if _tombstones is None:
+                _tombstones = tombstones
+        snap = _snap
+        tombstones = _tombstones or frozenset()
         pool_k = max(POOL_FLOOR, top_k * 5 if rerank else top_k * 2)
         
         bm25_hits = self.search_bm25(query, top_k=pool_k)
@@ -1060,6 +2590,8 @@ class HybridRetriever:
 
         # Reciprocal Rank Fusion
         fused = self._rrf(bm25_hits, vector_hits)
+        if tombstones:
+            fused = [r for r in fused if r.get("id") not in tombstones]
 
         # Tier boost
         fused = self._tier_boost(fused)
@@ -1106,11 +2638,11 @@ class HybridRetriever:
 
         # Graph Expansion: add session-neighbors to results
         if graph_expand and fused:
-            fused = self._graph_expand(fused, top_k)
+            fused = self._graph_expand(fused, top_k, _snap=snap)
 
         # Entity Boost: promote results matching query entities
         if entity_boost and fused:
-            fused = self._entity_boost(fused, query)
+            fused = self._entity_boost(fused, query, _snap=snap)
             fused.sort(key=lambda x: x.get("rrf_score", 0), reverse=True)
 
         # Abdeckungsregel (16.11.2026): Deckt genau ein Eintrag die Abfrage
@@ -1120,7 +2652,11 @@ class HybridRetriever:
         # rufen sogar sort()), und ein frueherer Einschub wurde davon wieder
         # aufgehoben — gemessen am 16.11.2026: isoliert wirkte die Regel, im
         # Dienst nicht.
-        fused = self._apply_coverage(fused, query)
+        fused = self._apply_coverage(
+            fused, query, _snap=snap, _tombstones=tombstones
+        )
+        if tombstones:
+            fused = [r for r in fused if r.get("id") not in tombstones]
 
         return fused[:top_k]
 
@@ -1160,20 +2696,21 @@ class HybridRetriever:
 
     # ── Graph Expansion ────────────────────────────────────────────────────────
 
-    def _graph_expand(self, ranked: list[dict], top_k: int) -> list[dict]:
+    def _graph_expand(
+        self,
+        ranked: list[dict],
+        top_k: int,
+        _snap: dict[str, Any] | None = None,
+    ) -> list[dict]:
         """Expand results with graph neighbors from the same session.
 
-        For each result in ``ranked``, finds all other chunks from the same
-        session (via ``self._chunk_graph``) and adds them to the pool with a
-        0.8x score multiplier. Deduplicates by ID.
-
-        This improves Multi-hop and Temporal recall by surfacing adjacent
-        conversation turns that the primary search might have missed.
-
-        Returns:
-            Expanded list, sorted by score, truncated to ``top_k``.
+        Liest Session-Graph und Text-Lookup aus demselben veroeffentlichten
+        Snapshot, nie aus einem halb getauschten Stand.
         """
-        if not self._chunk_graph:
+        pub = _snap if _snap is not None else self._get_snapshot()
+        chunk_graph = pub.get("chunk_graph") or {}
+        chunk_text_lookup = pub.get("chunk_text_lookup") or {}
+        if not chunk_graph:
             return ranked[:top_k]
 
         seen_ids = {r.get("id", "") for r in ranked}
@@ -1181,11 +2718,11 @@ class HybridRetriever:
 
         for r in ranked:
             cid = r.get("id", "")
-            neighbors = self._chunk_graph.get(cid, set())
+            neighbors = chunk_graph.get(cid, set())
             for nid in neighbors:
                 if nid not in seen_ids:
                     seen_ids.add(nid)
-                    neighbor_text = self._chunk_text_lookup.get(nid, "")
+                    neighbor_text = chunk_text_lookup.get(nid, "")
                     expanded.append({
                         "id": nid,
                         "rrf_score": r.get("rrf_score", 0) * 0.8,
@@ -1224,43 +2761,41 @@ class HybridRetriever:
                 entities.add(f"{etype}:{value}")
         return entities
 
-    def _entity_boost(self, ranked: list[dict], query: str) -> list[dict]:
+    def _entity_boost(
+        self,
+        ranked: list[dict],
+        query: str,
+        _snap: dict[str, Any] | None = None,
+    ) -> list[dict]:
         """Boost results that contain entities matching the query.
 
-        For each result, checks if any of its stored entities appear in the
-        query's entity set. Matching results get a 1.2x boost.
-
-        No-op if no entity index was built (no texts indexed).
+        Nutzt den Entity-Index und den Reverse-Lookup aus demselben
+        veroeffentlichten Snapshot.
         """
-        if not self._entity_index:
+        pub = _snap if _snap is not None else self._get_snapshot()
+        entity_index = pub.get("entity_index") or {}
+        entity_index_reverse = pub.get("entity_index_reverse") or {}
+        if not entity_index:
             return ranked
-
         query_entities = self._extract_entities(query)
         if not query_entities:
             return ranked
-
-        # O(1) reverse lookup (H233). Built once in _rebuild_aux_indexes; fall
-        # back to an on-demand build only if the index was populated directly
-        # (e.g. by an external caller) without a rebuild.
-        if not self._entity_index_reverse:
-            self._entity_index_reverse = {}
-            for entity_key, cids in self._entity_index.items():
+        if not entity_index_reverse:
+            entity_index_reverse = {}
+            for entity_key, cids in entity_index.items():
                 for cid in cids:
-                    self._entity_index_reverse.setdefault(cid, set()).add(entity_key)
-
+                    entity_index_reverse.setdefault(cid, set()).add(entity_key)
         for item in ranked:
             cid = item.get("id", "")
             if not cid:
                 continue
-            # Check if any chunk entity matches any query entity
-            chunk_ents = self._entity_index_reverse.get(cid, set())
+            chunk_ents = entity_index_reverse.get(cid, set())
             matches = chunk_ents & query_entities
             if matches:
-                boost = 1.0 + min(len(matches), 3) * 0.1  # +0.1 per match, max +0.3
+                boost = 1.0 + min(len(matches), 3) * 0.1
                 item["rrf_score"] *= boost
                 item["entity_boost"] = round(boost, 3)
                 item["entity_matches"] = list(matches)[:5]
-
         return ranked
 
     # ── Internal ────────────────────────────────────────────────────────────
@@ -1278,46 +2813,47 @@ class HybridRetriever:
             return False
         return bool(IDENTIFIER_PATTERN.search(text))
 
-    def _rare_query_terms(self, query: str) -> list[str]:
-        """Terme der Abfrage, die im eigenen Bestand selten sind (16.11.2026).
-
-        Ein Term gilt als aussagekraeftig, wenn er in hoechstens
-        COVERAGE_RARE_DF_RATIO der Eintraege vorkommt. Damit fallen "du",
-        "den", "ist", "the" von selbst heraus, ohne Stoppwortliste — und eine
-        Abfrage aus lauter Fuellwoertern hat weniger als zwei solche Terme,
-        loest die Abdeckungsregel also nicht aus.
-        """
-        if not self._df or not self._doc_count:
+    def _rare_query_terms(
+        self,
+        query: str,
+        _snap: dict[str, Any] | None = None,
+    ) -> list[str]:
+        """Terme der Abfrage, die im eigenen Bestand selten sind (16.11.2026)."""
+        pub = _snap if _snap is not None else self._get_snapshot()
+        df = pub.get("df")
+        doc_count = pub.get("doc_count") or 0
+        if not df or not doc_count:
             return []
         gesehen: list[str] = []
         for term in _coverage_terms(query):
             if term in gesehen:
                 continue
-            if self._df.get(term, 0) / self._doc_count <= COVERAGE_RARE_DF_RATIO:
+            if df.get(term, 0) / doc_count <= COVERAGE_RARE_DF_RATIO:
                 gesehen.append(term)
         return gesehen
 
-    def _apply_coverage(self, ranked: list[dict], query: str) -> list[dict]:
-        """Der einzige Volltreffer kommt nach vorn (16.11.2026).
-
-        Ausloeser, kein Gewicht: Nur wenn die Abfrage genug aussagekraeftige
-        Terme hat UND genau EIN Eintrag sie alle enthaelt, rueckt dieser auf
-        Platz 1. Deckt keiner oder mehr als einer ab, bleibt die Reihenfolge
-        unveraendert — deshalb werden umformulierte Fragen nicht schlechter.
-
-        Schreibvarianten sind vorher geglaettet ("scheiss" und "scheiß" sind
-        derselbe Term); ein echter Tippfehler zaehlt nicht als Deckung.
-        """
+    def _apply_coverage(
+        self,
+        ranked: list[dict],
+        query: str,
+        _snap: dict[str, Any] | None = None,
+        _tombstones: frozenset[str] | None = None,
+    ) -> list[dict]:
+        """Der einzige Volltreffer kommt nach vorn (16.11.2026)."""
         if len(ranked) < 2:
             return ranked
-        _selten = self._rare_query_terms(query)
+        pub = _snap if _snap is not None else self._get_snapshot()
+        _selten = self._rare_query_terms(query, _snap=pub)
         if len(_selten) < COVERAGE_MIN_RARE_TERMS:
             return ranked
+        suppressed_ids = set(pub.get("suppressed_ids") or ())
+        if _tombstones:
+            suppressed_ids.update(_tombstones)
 
         gesucht = _coverage_terms(query)
         volltreffer = []
         for treffer in ranked:
-            if str(treffer.get("id") or "") in self._suppressed_ids:
+            if str(treffer.get("id") or "") in suppressed_ids:
                 continue  # zurueckgezogen — nicht sichtbar, darf nicht zaehlen
             vorhanden = set(_coverage_terms(treffer.get("text") or ""))
             if all(term in vorhanden for term in gesucht):
@@ -1326,15 +2862,8 @@ class HybridRetriever:
         if len(volltreffer) != 1:
             return ranked
         sieger = volltreffer[0]
-        # Markierung fuer den Aufrufer (16.11.2026): Der Dienst sortiert die
-        # Treffer am Ende neu (nach Nutzungswert). Ohne diese Spur waere die
-        # Umsortierung hier wirkungslos — gemessen: der Retriever setzte den
-        # Volltreffer auf Platz 1, die Antwort zeigte ihn auf Platz 2.
         sieger = dict(sieger)
         sieger["coverage_win"] = True
-        # Nach Kennung filtern, nicht nach Objektidentitaet: `sieger` ist eine
-        # Kopie, das Original steckt noch in `ranked` — sonst stuende der
-        # Eintrag zweimal in der Liste (vom Test gefangen).
         _sid = str(sieger.get("id"))
         return [sieger] + [t for t in ranked if str(t.get("id")) != _sid]
 
@@ -1415,12 +2944,16 @@ class HybridRetriever:
             if isinstance(hit_text, str) and hit_text and doc_id not in hit_texts:
                 hit_texts[doc_id] = hit_text
 
-        # Text lookup
+        # Text lookup (aus demselben veroeffentlichten Snapshot wie BM25)
         id_to_text = {}
-        if self._ids and self._texts:
-            for i, did in enumerate(self._ids):
-                if i < len(self._texts):
-                    id_to_text[did] = self._texts[i][:200]
+        with self._read_lock():
+            pub = self._get_published()
+            pub_ids = pub.get("ids") or []
+            pub_texts = pub.get("texts") or []
+        if pub_ids and pub_texts:
+            for i, did in enumerate(pub_ids):
+                if i < len(pub_texts):
+                    id_to_text[did] = pub_texts[i][:200]
 
         # Bei gleichem Fusionswert entscheidet der staerkere woertliche Beleg,
         # nicht die Reihenfolge der Listen (16.11.2026).
