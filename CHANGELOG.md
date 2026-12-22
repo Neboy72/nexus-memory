@@ -1,3 +1,11 @@
+## [0.22.101] - 2026-12-22
+
+**OpenClaw privacy gates: fresh sender-bound room observation, provider-scoped owners, deterministic security-gate responses.**
+
+Three findings from the ClawHub scan of 1.22.100. Reads above `public` now require a fresh (120 s), sender-bound owner observation of the same provider/account-qualified room: a direct chat with an unknown room, missing/invalid platform, room or sender id, a stale observation, an observation error, a restart or an evicted room all stay `public`; group turns still also need the explicit `privateRooms` release. `ownerUserIds` is now a provider-to-owner-id map (same shape as `owner.json` v2) and only the current platform's owner id is used; the legacy flat array is ignored with one migration warning. `privateRooms` entries must be provider-qualified. `before_tool_call` no longer performs a pre-action recall: security-gate responses are deterministic and `blockReason` contains only the gate rule, never memories or a "use this context" instruction. OpenClaw plugin version bumped to 1.22.101.
+
+Tests: `plugins/openclaw/test-room-auth-provider.mjs` (17 cases) plus updated existing room/owner/gate tests.
+
 ## [0.22.100] - 2026-12-22
 
 **OpenClaw guardrail: deletion is recognized by the verb, and protection rules can no longer be forgotten.**
