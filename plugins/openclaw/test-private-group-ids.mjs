@@ -309,14 +309,27 @@ await t("e2) fremder Kanal → Capture gesperrt (unveraendert)", async () => {
   assert.strictEqual(upserts.length, 0)
 })
 
-await t("e3) Einzelchat → Capture speichert (Harness-Gegenprobe)", async () => {
-  const { handler, upserts } = captureHandler(cfgFor())
+await t("e3) Einzelchat mit frisch verifiziertem Owner → Capture speichert private (0.22.105)", async () => {
+  const cfg = cfgFor({ ownerUserIds: { telegram: GROUP } })
+  const dmFields = {
+    channelId: "telegram",
+    accountId: "",
+    chatId: "dm-chat-e3",
+    sessionKey: "dm-e3",
+    senderId: GROUP,
+    groupId: null,
+  }
+  buildMessageReceivedHandler(cfg)(
+    { senderId: GROUP, from: `telegram:${GROUP}`, content: "hallo" },
+    { ...dmFields },
+  )
+  const { handler, upserts } = captureHandler(cfg)
   await handler(captureEvent("DM-Nachricht fuer das private Gedaechtnis des Eigentuemers"), {
     trigger: "user",
     messageProvider: "telegram",
-    groupId: null,
+    ...dmFields,
   })
-  assert.strictEqual(upserts.length, 1, "DM muss weiterhin gespeichert werden")
+  assert.strictEqual(upserts.length, 1, "verifizierter Owner-DM muss weiterhin gespeichert werden")
   assert.strictEqual(upserts[0].payload.access_level, "private")
 })
 

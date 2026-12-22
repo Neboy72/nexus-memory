@@ -208,14 +208,31 @@ try {
     assert.strictEqual(capturedUpserts.length, before, "blank groupId MUSS wie Gruppe behandelt werden (skip)");
   });
 
-  // 2. capture DM → speichert
-  await t("capture DM → upsert", async () => {
+  // 2. capture DM mit frisch verifiziertem Owner → speichert private (0.22.105)
+  await t("capture DM (verifizierter Owner) → upsert", async () => {
     const before = capturedUpserts.length;
+    const fields = {
+      channelId: "telegram",
+      accountId: "",
+      chatId: "dm-chat-capture",
+      sessionKey: "dm-session-capture",
+      senderId: "test-owner",
+      groupId: null,
+    };
+    await handlers["message_received"](
+      { senderId: "test-owner", from: "telegram:test-owner", content: "DM" },
+      { ...fields },
+    );
     await handlers["agent_end"](
       { success: true, messages: [{ role: "user", content: "DM-Nachricht fürs private Gedächtnis" }] },
-      { trigger: "user", messageProvider: "telegram", groupId: null },
+      { trigger: "user", messageProvider: "telegram", ...fields },
     );
-    assert.ok(capturedUpserts.length > before, "DM-Turn MUSS gespeichert werden");
+    assert.ok(capturedUpserts.length > before, "verifizierter Owner-DM MUSS gespeichert werden");
+    assert.strictEqual(
+      capturedUpserts[capturedUpserts.length - 1].body.access_level,
+      "private",
+      "Owner-DM darf nicht still auf public hochgestuft werden",
+    );
   });
 
   // 3. recall MIT groupId → accessLevel=public im Search

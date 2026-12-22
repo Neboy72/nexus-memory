@@ -27,6 +27,7 @@ process.env.NEXUS_CAPTURE_QUEUE_FILE = join(
 register("./_typebox-test-loader.mjs", import.meta.url)
 const { registerStoreTool } = await import("./tools/store.ts")
 const { buildCaptureHandler } = await import("./hooks/capture.ts")
+const { buildMessageReceivedHandler } = await import("./hooks/room-observer.ts")
 const { pointText } = await import("./lib/qdrant-client.ts")
 
 let failed = 0
@@ -88,7 +89,7 @@ await t("store: Wiki-Weg (explizite Quelle) trägt content", async () => {
 
 // --- Capture-Hook -----------------------------------------------------------
 
-function makeCapture(cfg = { accessLevel: "public" }) {
+function makeCapture(cfg = { accessLevel: "public", ownerUserIds: { openai: "owner-1" } }) {
   let captured = null
   const handler = buildCaptureHandler(
     { embed: async () => [0.1, 0.2] },
@@ -104,13 +105,27 @@ function makeCapture(cfg = { accessLevel: "public" }) {
 }
 
 await t("capture: Payload trägt content (und text)", async () => {
-  const { handler, payload } = makeCapture()
+  const cfg = { accessLevel: "public", ownerUserIds: { openai: "owner-1" } }
+  const fields = {
+    channelId: "openai",
+    accountId: "",
+    chatId: "dm-content",
+    sessionKey: "dm-content",
+    senderId: "owner-1",
+    groupId: null,
+  }
+  // 0.22.105: DM-Capture braucht eine frische Owner-Beobachtung im selben Raum.
+  buildMessageReceivedHandler(cfg)(
+    { senderId: "owner-1", from: "openai:owner-1" },
+    { ...fields },
+  )
+  const { handler, payload } = makeCapture(cfg)
   await handler(
     {
       success: true,
       messages: [{ role: "user", content: TEXT }],
     },
-    { trigger: "user", messageProvider: "openai", groupId: null },
+    { trigger: "user", messageProvider: "openai", ...fields },
   )
   const written = payload()
   assert.ok(written, "der Capture-Hook hat nichts geschrieben")
@@ -123,6 +138,7 @@ await t("capture: Payload trägt content (und text)", async () => {
     written.text,
     "content und text müssen denselben Text tragen",
   )
+  assert.strictEqual(written.access_level, "public", "explizit konfiguriertes public bleibt public")
 })
 
 // --- Lesen: der Rückfall, den die Schreiber nötig machten --------------------

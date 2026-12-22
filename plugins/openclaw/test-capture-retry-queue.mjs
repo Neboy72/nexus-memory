@@ -17,6 +17,7 @@ register("./_typebox-test-loader.mjs", import.meta.url)
 // H3/H4: Direkt-Import der lokalen Quelle (Node type-stripping, kein Build nötig).
 import { enqueueCapture, readQueue, writeQueue, drainQueue, queueSize } from "./hooks/capture-retry-queue.ts"
 import { buildCaptureHandler } from "./hooks/capture.ts"
+import { buildMessageReceivedHandler } from "./hooks/room-observer.ts"
 
 // T4/W27: Sandbox-Queue — der Test setzt NEXUS_CAPTURE_QUEUE_FILE, bevor
 // irgendeine Queue-Funktion läuft (queueFile() löst zur Call-Zeit auf).
@@ -79,6 +80,7 @@ const mockApi = {
     autoRecall: false,
     autoCapture: true,
     accessLevel: "private",
+    ownerUserIds: { telegram: "owner-1" },
     writeGate: { url: "http://127.0.0.1:9122", key: "test-key" },
     embedding: { provider: "openai", apiKey: "test" },
   },
@@ -103,6 +105,45 @@ assert.ok(captureHandler, "agent_end (capture) muss registriert sein")
   process.exit(1)
 }
 
+// 0.22.105: Auto-Capture in Direktchats verlangt einen frisch verifizierten
+// Owner im selben provider-/account-qualifizierten Raum. Die Queue-Tests
+// stellen den echten Ablauf her: eine frische Owner-Nachricht beobachten.
+const OWNER = "owner-1"
+const OWNER_FIELDS = {
+  channelId: "telegram",
+  accountId: "",
+  chatId: "dm-owner-queue",
+  sessionKey: "dm-owner-queue",
+  senderId: OWNER,
+  groupId: null,
+}
+const ownerCtx = (provider = "telegram") => ({
+  trigger: "user",
+  messageProvider: provider,
+  ...OWNER_FIELDS,
+})
+function observeOwner(cfg, fields = OWNER_FIELDS) {
+  buildMessageReceivedHandler(cfg)(
+    { senderId: fields.senderId, from: `telegram:${fields.senderId}` },
+    {
+      channelId: fields.channelId,
+      accountId: fields.accountId,
+      chatId: fields.chatId,
+      sessionKey: fields.sessionKey,
+      groupId: fields.groupId,
+      senderId: fields.senderId,
+    },
+  )
+}
+function observePluginOwner() {
+  const h = handlers["message_received"]?.[0]
+  assert.ok(h, "message_received (room-observer) muss registriert sein")
+  h(
+    { senderId: OWNER, from: `telegram:${OWNER}`, content: "hallo" },
+    { ...OWNER_FIELDS },
+  )
+}
+
 // H166: statt festem 500ms-Sleep (unter Last zu kurz = false FAIL) pollen wir
 // die Queue-Datei bis sie leer ist — Timeout 3s, dann beschreibender FAIL.
 async function waitForQueueEmpty(timeoutMs = 3000, intervalMs = 50) {
@@ -121,9 +162,10 @@ async function waitForQueueEmpty(timeoutMs = 3000, intervalMs = 50) {
 
 try {
   await t("Storage down → capture landet in Queue, kein Verlust", async () => {
+    observePluginOwner()
     await captureHandler(
       { success: true, messages: [{ role: "user", content: "Wichtige Erinnerung während des Ausfalls: Testeintrag Drain-B" }] },
-      { trigger: "user", messageProvider: "telegram", groupId: null },
+      ownerCtx(),
     )
     let q
     try { q = readFileSync(QUEUE, "utf8") } catch (e) {
@@ -137,9 +179,10 @@ try {
 
   await t("Storage up → nächster Capture draint Queue", async () => {
     qdrantUp = true
+    observePluginOwner()
     await captureHandler(
       { success: true, messages: [{ role: "user", content: "Frischer Capture nach Wiederherstellung Drain-B" }] },
-      { trigger: "user", messageProvider: "telegram", groupId: null },
+      ownerCtx(),
     )
     // Drain läuft im Capture — auf leere Queue warten (H166: Poll statt fester Sleep)
     await waitForQueueEmpty()
@@ -200,13 +243,15 @@ try {
     const embedder = { embed: async () => [1, 0, 0] }
     const qdrant = { upsert: async (id) => { seenIds.push(id); throw new Error("storage down") } }
     const centroidCache = { get: async () => ({ work: [1, 0, 0] }) } // darf NICHT zu scope "work" führen
-    const cfg = { accessLevel: "private" }
+    const cfg = { accessLevel: "private", ownerUserIds: { telegram: OWNER } }
     const { scopeBundle } = await import("./lib/qdrant-client.ts")
     const expectedScope = scopeBundle(cfg)
+    const h5Fields = { ...OWNER_FIELDS, chatId: "dm-owner-h5", sessionKey: "dm-owner-h5" }
+    observeOwner(cfg, h5Fields)
     const handler = buildCaptureHandler(embedder, qdrant, cfg, centroidCache)
     await handler(
       { success: true, messages: [{ role: "user", content: "Wichtige Erinnerung: Requeue-ID-und-Scope-Test" }] },
-      { trigger: "user", messageProvider: "telegram", groupId: null },
+      { trigger: "user", messageProvider: "telegram", ...h5Fields },
     )
     const q = await readQueue()
     assert.strictEqual(q.length, 1, "genau ein Queue-Eintrag erwartet")
@@ -226,10 +271,13 @@ try {
         )
       },
     }
-    const handler = buildCaptureHandler(embedder, writer, { accessLevel: "private" })
+    const rejectCfg = { accessLevel: "private", ownerUserIds: { telegram: OWNER } }
+    const rejectFields = { ...OWNER_FIELDS, chatId: "dm-owner-422", sessionKey: "dm-owner-422" }
+    observeOwner(rejectCfg, rejectFields)
+    const handler = buildCaptureHandler(embedder, writer, rejectCfg)
     await handler(
       { success: true, messages: [{ role: "user", content: "Ein Text den das Tor abweisen wird" }] },
-      { trigger: "user", messageProvider: "telegram", groupId: null },
+      { trigger: "user", messageProvider: "telegram", ...rejectFields },
     )
     assert.strictEqual(await queueSize(), 0, "eine Abweisung darf nie erneut versucht werden")
   })

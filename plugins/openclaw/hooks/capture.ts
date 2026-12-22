@@ -5,7 +5,7 @@ import type { NexusConfig } from "../lib/config.ts"
 import { ScopeCentroidCache } from "../lib/scope-auto.ts"
 import { scopeBundle } from "../lib/qdrant-client.ts"
 import { neutralizeContextClose, stripNexusContextBlock } from "../lib/prompt-safety.ts"
-import { isRoomShared, roomKeyOf } from "../lib/room-state.ts"
+import { evaluateTurnContext } from "../lib/turn-context.ts"
 import { log } from "../logger.ts"
 import { isInteractiveTrigger } from "./trigger.ts"
 import { enqueueCapture, drainQueue } from "./capture-retry-queue.ts"
@@ -125,6 +125,31 @@ export function buildCaptureHandler(
     )
       return
 
+    // 0.22.105 (ClawHub: "Automatic Capture Publishes Non-Owner Direct
+    // Messages as Public Memories", CWE-863/CWE-200):
+    // Auto-capture into a direct chat is allowed ONLY when THIS sending
+    // context has a FRESH, sender/provider/account-bound owner observation
+    // and the room is observed as NOT shared. Shared, unknown or unverified
+    // rooms and missing sender/platform/owner configuration skip entirely
+    // BEFORE any content processing, embedding, write or retry enqueue.
+    //
+    // The previous code turned `roomShared === true` into `access_level:
+    // "public"` — a restrictive room verdict must never become a publication
+    // decision. With a verified owner the configured level is used unchanged
+    // (private stays private; public only when the owner configured it).
+    const evaluation = evaluateTurnContext(cfg, ctx, Date.now())
+    if (
+      evaluation.isGroup ||
+      evaluation.ownerVerified !== true ||
+      evaluation.roomShared !== false ||
+      evaluation.roomKey === null
+    ) {
+      log.info(
+        `nexus: capture skipped — direct chat requires a fresh verified owner and a non-shared room (ownerVerified=${evaluation.ownerVerified}, roomShared=${String(evaluation.roomShared)})`,
+      )
+      return
+    }
+
     const lastTurn = getLastTurn(event.messages)
 
     const texts: string[] = []
@@ -176,21 +201,9 @@ export function buildCaptureHandler(
     // ID und denselben Scope wiederverwenden — sonst kann
     // derselbe Text unter 2 IDs doppelt im Store landen.
 
-    // Write-side room cap (13.11.2026): in a shared room "public" is the
-    // ceiling for what this turn writes, whatever the configured level says.
-    // Same verdict and same key derivation as the recall hook
-    // (`lib/room-state.ts`); a room that was never observed as shared stays
-    // exactly as before, and nothing is ever rejected — only the level drops.
-    const roomShared = isRoomShared(
-      roomKeyOf({
-        channelId: ctx.channelId ?? ctx.channel,
-        accountId: ctx.accountId,
-        sessionKey: ctx.sessionKey,
-        chatId: ctx.chatId,
-        groupId: rawGroupId,
-      }),
-    )
-
+    // 0.22.105: the direct-chat owner/room gate above already decided this
+    // turn. Do NOT downgrade a shared room to "public" and do NOT publish a
+    // non-owner DM: the configured level applies unchanged to verified owners.
     const id = randomUUID()
     // Scope of a capture — exactly two targets (15.11.2026). Auto-capture only
     // writes `category: "session"`, and a session log belongs to this agent's
@@ -206,7 +219,7 @@ export function buildCaptureHandler(
       // gemessen 15.11.2026) und in jedem `content`-Leser unsichtbar waren.
       content,
       text: content,
-      access_level: roomShared === true ? "public" : cfg.accessLevel,
+      access_level: cfg.accessLevel,
       category: "session",
       // fetchCentroids() (lib/scope-auto.ts) scrolls with a
       // lifecycle_status == "canonical" filter; a point without the field is

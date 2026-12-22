@@ -34,14 +34,15 @@ Qdrant, kein Netz, kein Embedder):
    eigene Stufen-Ableitung; die Stufe kommt aus ``toolCallAccessLevel`` und
    ``blockReason`` enthaelt nur die Gate-Regel.
 2. ``plugins/openclaw/tools/store.ts`` lehnt ab, statt zu senken;
-   ``hooks/capture.ts`` deckelt weiter die KONFIGURIERTE Stufe (dort gibt es
-   keine angeforderte Stufe, also auch nichts abzulehnen).
+   ``hooks/capture.ts`` schreibt in Direktchats seit 0.22.105 nur bei frisch
+   verifiziertem Owner im nicht geteilten Raum und uebernimmt dann
+   ``cfg.accessLevel`` unveraendert (kein public-Downgrade, sonst skip).
 3. ``plugins/memory/nexus/__init__.py`` — ``nexus_remember`` lehnt eine zu hohe
    Stufe im geteilten Raum ab (gleiche Kennung und Felder wie der TS-Weg), und
    ``sync_turn`` schreibt in einem geteilten Raum gar kein Sitzungsprotokoll
    mehr, statt es auf ``public`` zu senken.
-4. Der Lesedeckel und der Capture-Deckel werfen nicht und lehnen nicht ab; beide
-   Schreibwege lehnen ab, bevor etwas eingebettet oder geschrieben wird.
+4. Der Lesedeckel und der Capture-Skip werfen nicht und lehnen nicht ab; der
+   Store-Weg lehnt ab, bevor etwas eingebettet oder geschrieben wird.
 
 Die Tests pruefen Quelltext, weil alle Stellen TS-Hooks bzw. ein Hermes-Plugin
 sind: ein echter Aufruf braeuchte Gateway, Qdrant und Embedder. Das Verhalten
@@ -240,7 +241,7 @@ class TestReadPathUsesTheRoomLevel:
 
 
 class TestWritePathRejectsInASharedRoom:
-    """2. store.ts lehnt ab; capture.ts deckelt weiter (ohne Anfrage)."""
+    """2. store.ts lehnt ab; capture.ts ueberspringt nicht-verifizierte DMs."""
 
     def test_the_store_tool_rejects_a_requested_level_above_public(self):
         src = _read(STORE)
@@ -301,31 +302,60 @@ class TestWritePathRejectsInASharedRoom:
             "nicht einmal Vorarbeit)."
         )
 
-    def test_capture_caps_the_configured_level_in_a_shared_room(self):
+    def test_capture_requires_fresh_owner_and_keeps_configured_level(self):
+        # 0.22.105 (ClawHub "Automatic Capture Publishes Non-Owner Direct
+        # Messages as Public Memories"): capture.ts darf einen geteilten oder
+        # unverifizierten DM nicht mehr auf public hochstufen, sondern muss
+        # vor Embed/Write/Queue ueberspringen; fuer den verifizierten Owner gilt
+        # cfg.accessLevel unveraendert.
         src = _read(CAPTURE)
-        cap = _slice(src, "// Write-side room cap", "lifecycle_status:", rel=CAPTURE)
+        cap = _slice(src, "// 0.22.105 (ClawHub", "try {", rel=CAPTURE)
 
-        assert "isRoomShared(" in cap and "roomKeyOf({" in cap, (
-            "capture.ts hat ctx: die Raumstufe muss wie in hooks/recall.ts ueber "
-            "roomKeyOf(...) + isRoomShared(...) bestimmt werden."
+        assert "evaluateTurnContext(cfg, ctx, Date.now())" in cap, (
+            "capture.ts muss die frische Owner-/Raum-Ableitung aus "
+            "lib/turn-context.ts verwenden."
         )
-        assert 'access_level: roomShared === true ? "public" : cfg.accessLevel,' in cap, (
-            "in einem geteilten Raum ist public die Obergrenze; sonst bleibt "
-            "cfg.accessLevel exakt wie heute."
+        assert "evaluation.ownerVerified !== true" in cap, (
+            "ohne frische Owner-Verifikation darf kein Capture stattfinden."
         )
-        assert cap.index("const roomShared = isRoomShared(") < cap.index("access_level:"), (
-            "die Raumstufe muss VOR dem Payload berechnet werden."
+        assert "evaluation.roomShared !== false" in cap, (
+            "ein geteilter oder unbekannter Raum muss den Capture ueberspringen."
+        )
+        assert "evaluation.roomKey === null" in cap, (
+            "ohne provider-/account-qualifizierten Raum kein Capture."
+        )
+        assert "return" in cap, "der Skip-Zweig muss vor der weiteren Verarbeitung zurueckkehren."
+        assert 'access_level: cfg.accessLevel,' in cap, (
+            "fuer den verifizierten Owner gilt cfg.accessLevel unveraendert."
+        )
+        assert 'roomShared === true ? "public"' not in src, (
+            "die alte Hochstufung roomShared -> public muss verschwunden sein."
+        )
+        assert "isRoomShared(" not in src and "roomKeyOf({" not in src, (
+            "capture.ts darf keine eigene Raum-/Stufen-Ableitung mehr haben."
+        )
+        assert src.index("evaluation.ownerVerified !== true") < src.index("await embedder.embed("), (
+            "Skip muss VOR dem Embed stehen (keine Embed-Kosten)."
+        )
+        assert src.index("evaluation.ownerVerified !== true") < src.index("await writer.upsert("), (
+            "Skip muss VOR dem Schreiben stehen."
+        )
+        assert src.index("evaluation.ownerVerified !== true") < src.index("enqueueCapture({"), (
+            "Skip muss VOR dem Retry-Enqueue stehen."
         )
 
     def test_only_a_proven_shared_room_rejects(self):
-        """Die Absage haengt an ``shared`` ODER ``unknown`` — nie an ``private``."""
+        """Store lehnt bei shared/unknown ab; Capture ueberspringt shared/unknown."""
         for rel, marker in ((STORE, "writeRoomVerdictForToolCall(toolCallId)"),
-                            (CAPTURE, "roomShared === true")):
+                            (CAPTURE, "evaluation.roomShared !== false")):
             src = _read(rel)
             assert marker in src, f"{rel}: Raumurteil nicht gefunden"
 
-        # capture.ts: ausdruecklich nur bei beobachtetem Fremden.
-        assert 'access_level: roomShared === true ? "public" : cfg.accessLevel,' in _read(CAPTURE)
+        cap = _read(CAPTURE)
+        assert "evaluation.ownerVerified !== true" in cap
+        assert 'access_level: roomShared === true ? "public" : cfg.accessLevel,' not in cap, (
+            "geteilter DM darf nie als public gespeichert werden."
+        )
         # store.ts: toolCallWriteRoomShared ist die eine Schreibregel aus
         # lib/turn-context.ts (nur ein nachweislich geteilter Raum lehnt ab).
         turn = _read("plugins/openclaw/lib/turn-context.ts")
@@ -521,23 +551,24 @@ class TestReadCapsAndCaptureDoNotReject:
         assert "block: true" not in cap
         assert "isError" not in cap
 
-    def test_the_store_rejects_but_the_capture_cap_does_not(self):
+    def test_the_store_rejects_but_the_capture_skips_without_error(self):
         store_rule = _slice(_read(STORE), "// Write-side room rule", "// Scope normalization",
                             rel=STORE)
-        capture_cap = _slice(_read(CAPTURE), "// Write-side room cap", "lifecycle_status:",
-                             rel=CAPTURE)
+        capture_gate = _slice(_read(CAPTURE), "// 0.22.105 (ClawHub",
+                              "const lastTurn = getLastTurn", rel=CAPTURE)
 
         # Der Store-Weg lehnt ab — mit dem Fehlervertrag der Datei, vor jeder
         # Vorarbeit.
         assert "isError: true" in store_rule, "store.ts muss ablehnen, nicht senken."
         assert "throw" not in store_rule, "die Absage ist eine Antwort, kein Wurf."
 
-        # Der Capture-Deckel schreibt die KONFIGURIERTE Stufe gedeckelt; dort
-        # gibt es keine angeforderte Stufe, also auch nichts abzulehnen.
-        for name, cap in (("capture.ts", capture_cap),):
-            assert "throw" not in cap, f"{name}: der Deckel darf nicht werfen."
-            assert "isError" not in cap, f"{name}: der Deckel lehnt nichts ab."
-            assert "return {" not in cap, f"{name}: der Deckel ist keine Fehlerantwort."
+        # Der Capture-Weg ueberspringt still (return), ohne Wurf und ohne
+        # Fehlerantwort; der Text wird weder eingebettet noch geschrieben.
+        for name, cap in (("capture.ts", capture_gate),):
+            assert "throw" not in cap, f"{name}: der Skip darf nicht werfen."
+            assert "isError" not in cap, f"{name}: der Skip ist keine Fehlerantwort."
+            assert "return {" not in cap, f"{name}: der Skip ist keine Fehlerantwort."
+            assert "return" in cap, f"{name}: der Skip muss vor der Verarbeitung zurueckkehren."
 
     def test_the_hermes_rejection_is_an_answer_not_an_exception(self):
         """Die Absage im Hermes-Weg ist ein Ergebnis, kein Wurf."""

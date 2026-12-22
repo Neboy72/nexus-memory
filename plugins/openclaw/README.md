@@ -309,7 +309,8 @@ exist.
 
 A stored point without an `access_level` counts as `private` (fail-closed), so
 legacy or foreign writers can never accidentally publish data. Auto-Capture
-writes every new memory at the configured `accessLevel` (default `private`).
+writes a new memory at the configured `accessLevel` (default `private`) only in
+a direct chat with a fresh verified owner (0.22.105, see below).
 
 ### Owner (`ownerUserIds`)
 
@@ -509,6 +510,41 @@ Once installed and configured, the plugin works automatically:
 - **Auto-Recall** (`before_prompt_build` event) — Before every AI turn, the user's message is embedded and used to search Qdrant for semantically similar memories. Results are injected as context wrapped in `<nexus-context>` tags. Memories are filtered by the agent's access level.
 
 - **Auto-Capture** (`agent_end` event) — After every successful AI turn, the last conversation turn (user + assistant messages) is embedded and stored in Qdrant. Automated triggers (exec-event, cron-event, heartbeat) are skipped. Previously injected context tags are cleaned from the capture.
+
+### Capture in direct chats requires verified owner (0.22.105)
+
+Auto-Capture now skips a direct chat unless the sending context is a fresh,
+sender-bound, provider-/account-bound verified owner of that room **and** the
+room is observed as not shared. The check uses the same `evaluateTurnContext`
+derivation as recall (`ownerUserIds` provider map or existing `owner.json` v2,
+fresh owner observation younger than 120 s, matching platform/account/sender
+and room key). Fail-closed skip (before content processing, embedding, write
+or retry enqueue) applies to:
+
+- shared rooms (`roomShared === true`), including DMs where a non-owner wrote;
+- unknown/never-observed rooms, missing or expired owner observations;
+- missing `senderId`, missing/invalid platform or room, missing owner
+  configuration, or a legacy flat-array `ownerUserIds`;
+- group turns and blank `groupId` (unchanged: groups are never captured).
+
+A restrictive room verdict is never converted into a `public` write anymore.
+For a verified owner in a non-shared direct chat the configured `accessLevel`
+applies unchanged: `private` stays `private`; `public` is written only when the
+owner configured it explicitly.
+
+**Hygiene note (existing data):** Auto-Capture entries created before 0.22.105
+with `category: "session"`, `source: "openclaw"` and `access_level: "public"`
+may have come from the old shared-DM promotion. The plugin no longer creates
+them; the operator should review those existing public session memories in
+Qdrant (for example by `access_level`/`source`/`category`) and delete or
+reclassify them if they contain non-owner conversation text. Old public
+session entries already in the capture retry queue are **not** deleted: the
+drain restores them unchanged and logs a warning for operator review.
+
+Tests: `test-capture-direct-owner.mjs` covers the matrix (non-owner/shared DM,
+unknown room, missing owner/sender, expired observation, verified owner
+private/public, account/provider binding, group/blank groupId, second-user
+read attempt, legacy queue drain warning).
 
 ### Capture retry queue limits (0.22.103)
 

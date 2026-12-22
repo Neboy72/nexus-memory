@@ -812,10 +812,22 @@ export async function drainQueue(
     }
     attempted++
     try {
+      const legacyPublicSession =
+        entry.payload?.category === "session" &&
+        entry.payload?.source === "openclaw" &&
+        entry.payload?.access_level === "public"
       const vector = await embed(entry.text)
       await upsert(entry.id, vector, entry.payload)
       restoredIds.add(entry.id)
       log.info(`capture-retry: restored (id=${entry.id})`)
+      if (legacyPublicSession) {
+        // 0.22.105: old captures from before the direct-owner gate could be
+        // queued as public session entries. Do NOT delete them silently; warn
+        // so the operator can review the legacy public session data.
+        log.warn(
+          `capture-retry: restored legacy public openclaw session entry (id=${entry.id}) — not deleted; review legacy public captures`,
+        )
+      }
     } catch (err) {
       if (isPermanentRejection?.(err)) {
         droppedIds.add(entry.id)

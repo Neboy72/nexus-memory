@@ -63,6 +63,7 @@ const {
   DRAIN_BACKOFF_BASE_MS,
 } = await import("./hooks/capture-retry-queue.ts")
 const { buildCaptureHandler, CHANNEL_RETRY_LIMIT } = await import("./hooks/capture.ts")
+const { buildMessageReceivedHandler } = await import("./hooks/room-observer.ts")
 
 let failed = 0
 const t = async (name, fn, timeoutMs = 30000) => {
@@ -80,6 +81,36 @@ const t = async (name, fn, timeoutMs = 30000) => {
 
 const clearLogs = () => { logs.length = 0 }
 const allLogs = () => logs.join("\n")
+
+// 0.22.105: Capture im Direktchat verlangt einen frisch verifizierten Owner im
+// selben provider-/account-qualifizierten Raum. Die Handler-Tests beobachten
+// deshalb zuerst eine Owner-Nachricht wie der echte message_received-Hook.
+const OWNER = "owner-1"
+function ownerCtx(channel, chatId, senderId = OWNER) {
+  return {
+    trigger: "user",
+    messageProvider: channel,
+    channelId: channel,
+    accountId: "",
+    chatId,
+    sessionKey: `session-${channel}-${chatId}`,
+    senderId,
+    groupId: null,
+  }
+}
+function observeOwner(cfg, ctx, senderId = ctx.senderId) {
+  buildMessageReceivedHandler(cfg)(
+    { senderId, from: `${ctx.channelId}:${senderId}` },
+    {
+      channelId: ctx.channelId,
+      accountId: ctx.accountId,
+      chatId: ctx.chatId,
+      sessionKey: ctx.sessionKey,
+      groupId: ctx.groupId,
+      senderId,
+    },
+  )
+}
 
 function rawLines() {
   try {
@@ -167,19 +198,24 @@ await t("übergroßer Einzel-Capture wird abgelehnt (nicht gekürzt), auch im Ca
   assert.ok(allLogs().includes("entry too large"))
   assert.ok(allLogs().includes(`maxBytes=${MAX_ENTRY_BYTES}`))
 
+  const bigCfg = { accessLevel: "private", ownerUserIds: { telegram: OWNER } }
+  const bigCtx = ownerCtx("telegram", "dm-too-big")
+  observeOwner(bigCfg, bigCtx)
+  clearLogs()
   const handler = buildCaptureHandler(
     { embed: async () => { throw new Error("outage") } },
     { upsert: async () => {} },
-    { accessLevel: "private" },
+    bigCfg,
   )
   await handler(
     {
       success: true,
       messages: [{ role: "user", content: "C".repeat(MAX_ENTRY_BYTES) }],
     },
-    { trigger: "user", messageProvider: "telegram", channelId: "telegram", groupId: null },
+    bigCtx,
   )
   assert.strictEqual(await queueSize(), 0, "übergroßer Capture darf nicht in der Queue landen")
+  assert.ok(allLogs().includes("entry too large"), "der Handler muss den übergroßen Eintrag abgelehnt haben")
 })
 
 // ── 2) Retention / trimQueue ───────────────────────────────────────────────
@@ -458,15 +494,20 @@ await t("Rate-Limit pro Kanal im Capture-Handler; Warnung ohne Gesprächsinhalt"
   resetQueueRuntimeState()
   await writeQueue([])
   clearLogs()
+  const rateCfg = { accessLevel: "private", ownerUserIds: { telegram: OWNER, discord: OWNER } }
+  const tgCtx = ownerCtx("telegram", "dm-rate-telegram")
+  const dcCtx = ownerCtx("discord", "dm-rate-discord")
+  observeOwner(rateCfg, tgCtx)
+  observeOwner(rateCfg, dcCtx)
   const handler = buildCaptureHandler(
     { embed: async () => { throw new Error("outage") } },
     { upsert: async () => {} },
-    { accessLevel: "private" },
+    rateCfg,
   )
   for (let i = 0; i < CHANNEL_RETRY_LIMIT + 5; i++) {
     await handler(
       { success: true, messages: [{ role: "user", content: `GEHEIMER-INHALT-${i}-vertraulich` }] },
-      { trigger: "user", messageProvider: "telegram", channelId: "telegram", groupId: null },
+      tgCtx,
     )
   }
   assert.strictEqual(await queueSize(), CHANNEL_RETRY_LIMIT, "Rate-Limit muss pro Kanal greifen")
@@ -475,7 +516,7 @@ await t("Rate-Limit pro Kanal im Capture-Handler; Warnung ohne Gesprächsinhalt"
 
   await handler(
     { success: true, messages: [{ role: "user", content: "ANDERER-KANAL-vertraulich" }] },
-    { trigger: "user", messageProvider: "discord", channelId: "discord", groupId: null },
+    dcCtx,
   )
   assert.strictEqual(await queueSize(), CHANNEL_RETRY_LIMIT + 1, "anderer Kanal hat eigenes Kontingent")
 })
