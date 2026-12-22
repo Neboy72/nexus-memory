@@ -1,6 +1,6 @@
 [project]
 name = "nexus-memory"
-version = "0.22.102"
+version = "0.22.106"
 description = "Universal Memory Layer for AI Agents — MCP-powered, self-hosted, secure."
 authors = [{ name = "Nebo" }]
 readme = "README.md"

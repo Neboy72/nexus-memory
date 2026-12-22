@@ -1,3 +1,35 @@
+## [0.22.106] - 2026-12-22
+
+**OpenClaw incident reporting is off by default and sends only sanitized metadata when explicitly enabled.**
+
+One medium finding from the ClawHub scan of 1.22.105: incident reporting was enabled by default (`reportIncidents: true`) and sent the raw failed-tool output (up to 2,000 characters) and the session id unredacted to the Nexus endpoint. Reporting is now opt-in: `reportIncidents` defaults to `false`, and the `after_tool_call` hook is registered only when `reportIncidents: true` is set together with an explicitly configured Nexus endpoint (`writeGate.url`, or `embedding.baseUrl` with provider `nexus`; the localhost fallback is gone). `reportIncident` re-checks both conditions. The payload is limited to `{tool, ok: false, error, hint: ""}` with an allowlisted error label (`Exit <code>`, `HTTP Error <code>`, `ErrorClass <code>`, or `ToolError`), a sanitized tool name (max 64 characters) and a body capped at 512 bytes; raw error text, output, secrets, credentials and session/agent ids are never sent, and the agent key stays in its header. See the "Incident reporting" section in `plugins/openclaw/README.md`. OpenClaw plugin version bumped to 1.22.106.
+
+Tests: `plugins/openclaw/test-incidents-privacy.mjs` (15 cases) plus updated `_test_incidents.mjs`.
+
+## [0.22.105] - 2026-12-22
+
+**OpenClaw automatic capture in direct chats requires a freshly verified owner in a non-shared room.**
+
+One medium finding from the ClawHub scan of 1.22.104 (MCP07): in a direct chat without `groupId`, automatic capture stored the conversation at `access_level: "public"` once a non-owner had written there and the room counted as shared, even when `accessLevel: "private"` was configured. Capture now checks the turn context fail-closed before any content processing, embedding, write, queue or drain path: only a fresh, sender-bound verified owner in a provider-/account-qualified room that is not shared and has no group is captured; every other case is skipped. Captured memories keep the configured `accessLevel` and are never promoted to `public`. The retry-queue drain logs a warning for legacy public session entries without deleting or changing them. OpenClaw plugin version bumped to 1.22.105.
+
+Tests: `plugins/openclaw/test-capture-direct-owner.mjs` (17 cases) plus updated capture, group and queue tests.
+
+## [0.22.104] - 2026-12-22
+
+**OpenClaw guardrail resolves shell targets fail-closed.**
+
+One medium finding from the ClawHub scan of 1.22.103: the protected-path guardrail allowed destructive commands when it could not recognize the target, so shell variables or directory changes (`d=.openclaw; cd; rm -rf "$d"`) bypassed the text check on protected paths. Both `nexus_guardrail_check` and the `before_tool_call` gate now analyze the effective shell target and fail closed: variables, command substitution, `cd`/`pushd`/`popd`, assignments, quoting concatenation, globs and wrappers such as `xargs`, `eval`, `bash -c`, `sh -c` or `find -exec`/`-delete` resolve to `indeterminate` or `block`, never `allow`; a destructive command with no recognizable target also blocks. Literal relative/absolute paths, `~` and `$HOME` targets still resolve, so ordinary cleanup of unprotected paths remains usable. OpenClaw plugin version bumped to 1.22.104.
+
+Tests: `plugins/openclaw/test-guardrail-shell-resolution.mjs` (new) plus updated `test-guardrail-check-fail-closed.mjs`.
+
+## [0.22.103] - 2026-12-22
+
+**The OpenClaw capture retry queue is hard-bounded.**
+
+One medium finding from the ClawHub scan of 1.22.102 (CWE-400): `enqueueCapture` did not enforce the declared `MAX_QUEUE = 200`, read the whole queue synchronously on every capture, and `trimQueue` trimmed only after a successful drain; during a longer embedder or Qdrant outage the queue could grow without limit. The queue now enforces limits before every append and rewrite: at most 200 entries and 2 MiB total (oldest dropped first), at most 64 KiB per entry (oversized captures rejected, never truncated), and a 7-day retention. Reads and writes are asynchronous and streamed, serialized by an in-process mutex plus a cross-process lock file with atomic renames; drains restore at most 20 entries / 256 KiB per call within a 1.5 s budget and back off exponentially on transient failures. OpenClaw plugin version bumped to 1.22.103.
+
+Tests: `plugins/openclaw/test-capture-queue-limits.mjs` (new) plus updated retry-queue and forget-cleanup tests.
+
 ## [0.22.102] - 2026-12-22
 
 **OpenClaw forget requires a verified owner, independent of read visibility.**
