@@ -1,6 +1,8 @@
 import { localEmbeddingProvider, providerApiKeyFromEnv, type EmbeddingProvider } from "./embedding-env.ts"
 import { normalizeRoomKey } from "./room-state.ts"
+import { normalizeOwnerMap, warnLegacyOwnerConfigOnce } from "./owner.ts"
 import { validateConfigScope } from "./scope-auto.ts"
+import { log } from "../logger.ts"
 
 export type AccessLevel = "public" | "trusted" | "private"
 
@@ -85,24 +87,22 @@ export type NexusConfig = {
   /** Plan-Gate level 3 (the plan lock). Default off; the level-1 guardrails
    *  stay active regardless of this switch. */
   planGate: PlanGateConfig
-  /** Owner identities (09.11.2026): ONE entry per platform, because the same
-   *  person has a different id on every platform. Used only by the room rule
-   *  (lib/room-state.ts) to tell the owner apart from a stranger.
+  /** Owner identities (since 0.22.101, ClawHub finding 2): an explicit
+   *  provider→id map, e.g. {"telegram":"123","discord":"456"} (same shape as
+   *  owner.json v2). Only the id of the CURRENT authenticated platform is used
+   *  — never a union across platforms. The legacy flat array is ignored with
+   *  one migration warning (fail-closed).
    *
-   *  Since 14.11.2026 (ClawHub audit MCP07-1) this list and an already
-   *  existing `<stateDir>/nexus/owner.json` are the ONLY sources of an owner.
-   *  The plugin no longer claims the first human who writes as its owner — a
-   *  stranger who wrote first got private memories that way. With neither a
-   *  list nor a file the owner is unknown, every human message marks its room
-   *  shared, and reads stay "public" (fail-closed). */
-  ownerUserIds: string[]
-  /** Rooms explicitly released for PRIVATE delivery (14.11.2026, ClawHub
-   *  audit MCP07-2). Default empty: every group turn reads "public".
-   *
-   *  Entries are room keys or bare chat ids — a bare id means `chat:<id>`
-   *  (the form `lib/room-state.ts` builds first); `session:<key>` addresses a
-   *  turn that carries no chat id. Nothing is inferred from silence any more,
-   *  so this list is the only way a group channel gets private memories. */
+   *  This map and an already existing `<stateDir>/nexus/owner.json` are the
+   *  ONLY sources of an owner. The plugin never claims an owner itself. With
+   *  neither, the owner is unknown and reads stay "public". */
+  ownerUserIds: Record<string, string>
+  /** Rooms explicitly released for PRIVATE delivery (provider-qualified since
+   *  0.22.101), e.g. "telegram:chat:-100123" or
+   *  "telegram:session:agent:main:main". Legacy unqualified entries match
+   *  nothing (fail-closed). A group turn still needs a fresh owner observation
+   *  in addition to this release. Default empty: every group turn reads
+   *  "public". */
   privateRooms: string[]
   debug: boolean
 }
@@ -281,25 +281,23 @@ export function normalizeGroupId(value: unknown): string {
 }
 
 /**
- * Parse `ownerUserIds` — the identities that count as "the owner" when the
- * room rule decides whether a stranger has spoken (lib/room-state.ts).
+ * Parse `ownerUserIds` — the provider→owner-id map (0.22.101).
  *
- * One entry per platform: a person has a different id on Telegram and on
- * Discord, so this is a SET and never a single comparison. Entries are
- * normalized like every other id (string/number, trimmed); blanks, containers
- * and duplicates drop out. A non-array (config typo) yields [] — the owner is
- * then unknown, so any human message marks its room shared. That is the
- * fail-closed direction on purpose: a broken entry must never widen access.
+ * Only an explicit provider map is accepted; keys are normalized platform
+ * slugs, values scalar ids (string/number, trimmed). Blanks, containers and
+ * invalid platforms drop out. The legacy flat array is ignored and logs one
+ * migration warning per process (fail-closed: no owner, reads stay public).
+ * Any other shape yields {} as well.
  */
-function parseOwnerUserIds(value: unknown): string[] {
-  const values = Array.isArray(value) ? value : []
-  const ids: string[] = []
-  for (const entry of values) {
-    const id = normalizeGroupId(entry)
-    if (id !== "" && !ids.includes(id)) ids.push(id)
+function parseOwnerUserIds(value: unknown): Record<string, string> {
+  if (Array.isArray(value)) {
+    warnLegacyOwnerConfigOnce()
+    return {}
   }
-  return ids
+  return normalizeOwnerMap(value)
 }
+
+let warnedLegacyPrivateRooms = false
 
 /**
  * Parse `privateRooms` — the rooms explicitly released for private delivery.
@@ -315,12 +313,20 @@ function parsePrivateRooms(value: unknown): string[] {
   const values = Array.isArray(value) ? value : []
   const rooms: string[] = []
   for (const entry of values) {
-    // Only scalars: `normalizeRoomKey` would turn `true` into "chat:true"
-    // (normalizeId stringifies booleans), and a typo must not become a room.
+    // Only scalars: a typo must not become a room.
     const id = normalizeGroupId(entry)
     if (id === "") continue
     const key = normalizeRoomKey(id)
-    if (key !== "" && !rooms.includes(key)) rooms.push(key)
+    if (key === "") {
+      if (!warnedLegacyPrivateRooms) {
+        warnedLegacyPrivateRooms = true
+        log.warn(
+          'config: privateRooms entry ignored — entries must be provider-qualified (e.g. "telegram:chat:-100123" or "telegram:session:agent:main:main"); unqualified legacy entries no longer grant private reads',
+        )
+      }
+      continue
+    }
+    if (!rooms.includes(key)) rooms.push(key)
   }
   return rooms
 }
@@ -580,8 +586,8 @@ export const nexusConfigSchema = {
         },
       },
       ownerUserIds: {
-        type: "array",
-        items: { type: ["string", "number"] },
+        type: "object",
+        additionalProperties: { type: ["string", "number"] },
       },
       privateRooms: {
         type: "array",

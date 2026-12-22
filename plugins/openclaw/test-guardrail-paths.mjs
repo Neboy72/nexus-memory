@@ -20,14 +20,13 @@ process.env.HOME = "/home/tester"
 
 register("./_typebox-test-loader.mjs", import.meta.url)
 const { registerGuardrailCheckTool } = await import("./tools/guardrail_check.ts")
-const { setTurnContext, bindToolSession } = await import("./lib/turn-context.ts")
+const { grantPrivateTurn } = await import("./_test-turn-auth.mjs")
 
 // Deterministic viewer level: rule DETAILS are only disclosed at the rule's
 // level (ClawHub audit 14.11.2026, MCP07). A direct chat at cfg.accessLevel
 // "private" is the owner's own session — the case these tests are about.
 const SESSION = "guardrail-paths"
-setTurnContext(false, SESSION, Date.now(), false, false, true)
-bindToolSession("id", SESSION)
+grantPrivateTurn(SESSION, "id")
 
 let failed = 0
 // Fund W37 (low): stack + timeout statt nur e.message.

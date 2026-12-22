@@ -17,13 +17,13 @@ try {
   process.exitCode = 1
   process.exit(process.exitCode)
 }
-let normalizeEdge, isActiveEdge, registerGraphTraverseTool, registerGetRelatedTool, setTurnContext, resetTurnContext, bindToolSession
+let normalizeEdge, isActiveEdge, registerGraphTraverseTool, registerGetRelatedTool, grantPrivateTurn
 try {
   ;({ normalizeEdge, isActiveEdge } = await import("./lib/edge.ts"))
   ;({ registerGraphTraverseTool, registerGetRelatedTool } = await import("./tools/graph_traverse.ts"))
   // ClawHub-Audit 1.22.0: die Werkzeuge lesen ihre Stufe aus dem Turn-Kontext
   // (ohne Merkmal fail-closed "public").
-  ;({ setTurnContext, resetTurnContext, bindToolSession } = await import("./lib/turn-context.ts"))
+  ;({ grantPrivateTurn } = await import("./_test-turn-auth.mjs"))
 } catch (e) {
   console.log("FAIL ", "Modul-Import", "— edge.ts/graph_traverse.ts unresolvable (node TS-Flag aktiv?):", e?.message, "\n", e?.stack)
   process.exitCode = 1
@@ -116,11 +116,8 @@ function registerToolFor(fn, client) {
   // dem Werkzeug deshalb den Config-Default "private" (sieht alle Stufen).
   // ClawHub-Audit 1.22.0: die Stufe kommt jetzt aus dem Turn-Kontext — ein
   // Direktchat-Turn macht cfg.accessLevel wirksam.
-  resetTurnContext()
-  // ClawHub-Audit 1.22.4: das Merkmal ist sitzungsgebunden; die Aufruf-ID
-  // dieses Tests gehoert zu genau dieser Sitzung.
-  setTurnContext(false, "edge-validation")
-  bindToolSession("id", "edge-validation")
+  // ClawHub-Audit 1.22.4 + 0.22.101: sitzungsgebunden, frische Owner-Beobachtung.
+  grantPrivateTurn("edge-validation", "id")
   fn(api, client, { accessLevel: "private" })
   if (registered === 0 || !tool) {
     throw new Error(`Registrierung fehlgeschlagen: registerTool wurde ${registered}× gerufen (Export umbenannt? Signatur geändert?)`)

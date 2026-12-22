@@ -34,7 +34,7 @@ const {
 } = await import("./lib/qdrant-client.ts")
 const { buildRecallHandler } = await import("./hooks/recall.ts")
 const { registerFindEntitiesTool } = await import("./tools/graph_traverse.ts")
-const { setTurnContext, resetTurnContext, bindToolSession } = await import("./lib/turn-context.ts")
+const { grantPrivateTurn, resetTurnAuth } = await import("./_test-turn-auth.mjs")
 
 let failed = 0
 const t = (name, fn) =>
@@ -189,7 +189,7 @@ const CFG = {
   maxRecallResults: 8,
   scope: "",
   privateRooms: [],
-  ownerUserIds: ["owner-1"],
+  ownerUserIds: { telegram: "owner-1" },
   autoRecall: true,
 }
 
@@ -231,7 +231,7 @@ function fakeClient(neighbours) {
 }
 
 async function recallContext(neighbours, cfgScope = "") {
-  resetTurnContext()
+  resetTurnAuth()
   const handler = buildRecallHandler(
     { embed: async () => [0.1, 0.2] },
     fakeClient(neighbours),
@@ -272,11 +272,9 @@ await t("graphBoost: eigener Config-Bereich statt 'openclaw'", async () => {
 // ── 3) Entity-Aufloesung ───────────────────────────────────────────────────
 
 function entityTool(points, cfg = { accessLevel: "public" }) {
-  resetTurnContext()
   const SESSION = "scope-probe"
-  setTurnContext(false, SESSION)
   for (const id of ["e1", ...Array.from({ length: 20 }, (_, i) => `e${i + 2}`)]) {
-    bindToolSession(id, SESSION)
+    grantPrivateTurn(SESSION, id)
   }
   // Der Stub wendet den ECHTEN Filter an (must = UND, should = ODER) — was
   // Qdrant nicht sehen wuerde, kommt auch hier nicht zurueck.

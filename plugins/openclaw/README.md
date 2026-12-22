@@ -185,8 +185,8 @@ Add to `~/.openclaw/openclaw.json`:
 | `reportIncidents` | `boolean` | `true` | Report failed tool calls to the Nexus service (`POST /events`) so the nightly learner sees them; the error text is sent, no prompt content |
 | `maxRecallResults` | `number` | `10` | Max memories injected per turn (1–20) |
 | `accessLevel` | `string` | `private` | Agent access level: `public`, `trusted`, or `private` |
-| `ownerUserIds` | `string[]` | `[]` | Owner identities (the human), one per platform. The only owner source besides an already existing `owner.json`; the plugin never claims an owner itself. Empty and no file = owner unknown, all reads `public` (see "Owner") |
-| `privateRooms` | `string[]` | `[]` | Rooms explicitly released for memories above `public`. Empty = every group/channel turn reads `public` (see "Released rooms") |
+| `ownerUserIds` | `object` (provider→id) | `{}` | Owner identities as an explicit provider map, e.g. `{"telegram":"123","discord":"456"}`. Only the current platform's id is used; the legacy flat array is ignored with one warning. The only owner source besides an already existing `owner.json`; empty and no file = owner unknown, reads stay `public` (see "Owner") |
+| `privateRooms` | `string[]` | `[]` | Provider-qualified rooms explicitly released for memories above `public`, e.g. `telegram:chat:-100123` or `telegram:session:agent:main:main`. Empty = every group/channel turn reads `public`. A release never replaces the fresh owner observation (see "Released rooms") |
 | `debug` | `boolean` | `false` | Verbose debug logs |
 | `cronFormGate.enabled` | `boolean` | `false` | Master switch for the unattended-send gate (cron/heartbeat sessions) |
 | `cronFormGate.titles` | `string[]` | `[]` | Exact allowed first-line titles; `enabled` with an empty list keeps the gate off |
@@ -285,22 +285,42 @@ The plugin never decides on its own who its owner is. There are exactly two
 sources — configuration, or an owner file that already exists:
 
 ```json
-"ownerUserIds": ["123456789", "987654321"]
+"ownerUserIds": {
+  "telegram": "1234567890",
+  "discord": "111222333444555666"
+}
 ```
 
-One ID per platform, because the same person has a different ID on Telegram and
-on Discord. A non-empty list always wins and the file is then not read.
+The key is the platform (`channelId` of the hook context: `telegram`, `discord`,
+…), the value is the owner's channel-scoped sender ID on that platform. A
+non-empty map always wins and the file is then not read. **Only the owner ID of
+the current authenticated platform is used** — there is no union across
+platforms. A sender ID on Discord that happens to equal the Telegram owner ID
+is still a stranger on Discord. A missing or invalid platform yields no owner,
+so every human there counts as a stranger and reads stay `public`.
 
-Without a list, the plugin reads `<OPENCLAW_STATE_DIR>/nexus/owner.json`
-(default `~/.openclaw`), if that file exists:
+> **Migration from the old flat list.** `"ownerUserIds": ["123456789", "987654321"]`
+> is ignored with one warning in the log (it is not silently reused globally).
+> Convert it to the provider map above, assigning each ID to the platform it
+> belongs to:
+>
+> ```json
+> // old (ignored)
+> "ownerUserIds": ["123456789", "987654321"]
+> // new (provider → ID)
+> "ownerUserIds": {"telegram": "123456789", "discord": "987654321"}
+> ```
+
+Without a configured map, the plugin reads
+`<OPENCLAW_STATE_DIR>/nexus/owner.json` (default `~/.openclaw`), if that file
+exists:
 
 ```json
 {"version":2,"owners":{"telegram":"1234567890","discord":"111222333444555666"}}
 ```
 
-The key is the `channelId` of the hook context (`telegram`, `discord`, …). Room
-reads compare the author against the owners of **all** platforms, so the owner
-stays the owner on every one of them.
+Only `owners[<current platform>]` is used; the other entries are never compared.
+The same provider map is accepted in `ownerUserIds`.
 
 **The plugin never writes this file.** Up to 1.22.3 it did: the first human who
 wrote on a platform became that platform's owner, which meant that a stranger
@@ -311,7 +331,7 @@ state after the update; it is simply never extended or rewritten.
 
 To set an owner, do one of these and restart the gateway:
 
-- put the IDs in `ownerUserIds` (preferred — no file to protect), or
+- put the provider map in `ownerUserIds` (preferred — no file to protect), or
 - place the file above yourself (mode `0600`).
 
 To reset the owner, delete the file — reads fall back to `public` at once,
@@ -326,24 +346,62 @@ attributed to one; it is ignored (not deleted) with one log line, and reads stay
 `public` until you set an owner the current way. A corrupt file is reported once
 and treated as absent.
 
-An owner counts as known when either `ownerUserIds` is non-empty or the file
-yields at least one entry. **With no known owner every read is `public`** —
-direct chats included, not only groups: the plugin cannot tell its owner's chat
-from a stranger's, so it delivers nothing above `public` anywhere. That is the
-fail-closed direction on purpose. Auto-Capture stays blocked in every group
-regardless.
+#### Fresh, sender-bound observation required (0.22.101)
+
+Knowing an owner is not enough. Since 0.22.101 a direct chat with an unknown or
+unobserved room stays `public` just like a group. Reads above `public` are
+granted only when ALL of these hold:
+
+- the platform (`channelId`), the room (chat/conversation or session key) and
+  the current sender (`senderId`) are present and valid;
+- the same provider-qualified room (including `accountId` when the host reports
+  one) was observed in the last 120 seconds by `message_received`;
+- that observation is not marked shared (the last human author was not a
+  stranger);
+- the last observed author is the owner of that platform **and** the current
+  sender is that same owner (`ownerUserIds[<platform>]` or `owner.json`).
+
+No observation, a stale observation, an observation error, a process restart
+until the owner writes again, an unknown room, a shared room, or a missing /
+invalid platform, room or sender ID all yield `public`. The observation state
+stays in memory and keeps only a truncated SHA-256 of the author — never a raw
+name or sender ID.
+
+**With no known owner every read is `public`** — direct chats included, not
+only groups: the plugin cannot tell its owner's chat from a stranger's, so it
+delivers nothing above `public` anywhere. That is the fail-closed direction on
+purpose. Auto-Capture stays blocked in every group regardless.
 
 ### Released rooms (`privateRooms`)
 
-Group and channel turns are `public` unless the room is explicitly released:
+Group and channel turns are `public` unless the room is explicitly released
+**and** has a fresh owner observation (the release alone is not enough):
 
 ```json
-"privateRooms": ["-1001234567890", "session:agent:main:discord:channel:42"]
+"privateRooms": [
+  "telegram:chat:-1001234567890",
+  "telegram:session:agent:main:main"
+]
 ```
 
-Default: empty — every group turn reads `public`. A bare chat ID means
-`chat:<id>`; use the `session:` form for a turn that carries no chat id at all.
-Only these rooms may see memories above `public`.
+Default: empty — every group turn reads `public`. Entries are
+provider-qualified: `<platform>:chat:<chatId>`,
+`<platform>:session:<sessionKey>`, or `<platform>@<accountId>:…` when the host
+reports an account. Only these rooms may see memories above `public`, and only
+while the fresh, sender-bound owner observation above holds (a stranger writing
+there, or a stale/unknown observation, still caps to `public`).
+
+> **Migration.** Old unqualified entries like `"-1001234567890"`
+> (formerly `chat:<id>`) or `"session:agent:main:discord:channel:42"` match
+> nothing any more — fail-closed. Prefix them with the platform (and account,
+> if you use one):
+>
+> ```json
+> // old (ignored)
+> "privateRooms": ["-1001234567890", "session:agent:main:discord:channel:42"]
+> // new
+> "privateRooms": ["telegram:chat:-1001234567890", "discord:session:agent:main:discord:channel:42"]
+> ```
 
 This list exists because the plugin used to infer privacy from silence: a room
 counted as private as long as no stranger had written in it. Silent readers,
@@ -360,12 +418,16 @@ empty one. The `message_received` payload has no explicit "is this a DM" flag; i
 carry bot indicators under several field names (`isBot`, `senderIsBot`, `fromBot`, …),
 which the plugin checks when present, and no indicator simply means "treat as human".
 
-The room key is taken from the first identifier that is present, in this order:
-`conversationId`, `chatId`, `groupId`, then `sessionKey`. The observer only ever passes
-`chatId`, `groupId` and `sessionKey`, so in practice the chat id decides and the
-session key is used only for a turn that carries neither of the other two. A turn that
-carries no identifier at all has no room, and reads on it are capped to the public
-level, the same as in a room marked shared.
+The room key is provider-qualified and taken from the first room identifier that
+is present, in this order: `conversationId`, `chatId`, `groupId`, then
+`sessionKey`, prefixed with `<channelId>` (and `@<accountId>` when present). The
+observer and the agent hooks use the verified OpenClaw context fields: on
+`message_received`, `ctx.channelId`, `ctx.accountId`, `ctx.conversationId`,
+`ctx.sessionKey`, `ctx.senderId` (event: `senderId`, `from`, `sessionKey`); on
+`before_prompt_build`, `ctx.channelId`/`ctx.channel`, `ctx.accountId`,
+`ctx.chatId`/`ctx.groupId`, `ctx.sessionKey`, `ctx.senderId`. The same chat ID
+on two platforms (or two accounts) is never the same room. A turn that carries
+no valid platform or no room identifier has no room, and reads stay `public`.
 
 Auto-Capture is skipped whenever the payload carries a `groupId`, including an empty
 one; only a payload without a `groupId` can be captured.
@@ -375,12 +437,15 @@ one; only a payload without a `groupId` can be captured.
 The AI tools (`nexus_search`, `nexus_forget`, the graph tools, `nexus_store`) get
 no turn context from the host, so the plugin records the turn's decision when it
 builds the prompt and hands it to the call: `before_tool_call` ties each tool call
-to the session it runs in, and the tool reads the level of *that* session only.
-A call that cannot be tied to a session — no session key in the hook context, an
-expired entry (older than 120 s), or a call that never went through
-`before_tool_call` — reads `public`. It never inherits "the level that was seen
-last", which is what made two parallel conversations able to mix up their
-permissions (ClawHub audit MCP07-3).
+to the session AND requester identity it runs in (`ctx.requester.channel`,
+`accountId`, `senderId`, platform fallback `ctx.channelId`, plus `ctx.sessionKey`),
+and the tool reads the level of *that* session only. The marker's fresh owner
+observation is re-checked at tool time against the live room state, and the
+requester's platform/account/sender must match the marker's. A call that cannot
+be tied to a session, has a missing/mismatched identity, an expired entry (older
+than 120 s), or never went through `before_tool_call` reads `public`. It never
+inherits "the level that was seen last", which is what made two parallel
+conversations able to mix up their permissions (ClawHub audit MCP07-3).
 
 ## How it works
 

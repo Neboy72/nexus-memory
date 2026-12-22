@@ -5,7 +5,7 @@
  * stranger if it knows the owner. This module is the single place that answers
  * "who is the owner", from TWO sources only:
  *
- *   1. configuration — `ownerUserIds`, one entry per platform;
+ *   1. configuration — `ownerUserIds`, a provider→id map (0.22.101);
  *   2. an owner file that already exists on disk —
  *      `<stateDir>/nexus/owner.json`, shape `{"version":2,"owners":{…}}`.
  *
@@ -36,6 +36,17 @@
  * attributed to a platform, so it is discarded and noted once in the log;
  * applying it globally is exactly the bug that change removed.
  *
+ * Since 0.22.101 (ClawHub finding "Owner Authorization Discards Messaging-
+ * Platform Identity") the configuration uses the SAME provider→id map shape
+ * as owner.json v2:
+ *
+ *     {"telegram":"1234567890","discord":"111222333444555666"}
+ *
+ * The old flat array is ignored and warned about once (fail-closed): a flat
+ * set let an owner id of one platform match an unrelated sender with the same
+ * raw id on another platform. Resolution uses ONLY the current valid platform;
+ * a missing/invalid platform or no id for that platform yields "no owner".
+ *
  * Precedence: configuration always wins over the file.
  *
  * Fail-closed everywhere else: no configuration and no readable file means
@@ -47,7 +58,7 @@ import { readFileSync } from "node:fs"
 import { homedir } from "node:os"
 import { join } from "node:path"
 import { log } from "../logger.ts"
-import { normalizeId, normalizeOwnerIds } from "./room-state.ts"
+import { normalizeId, normalizePlatform } from "./room-state.ts"
 
 /**
  * A direct chat in a session key: a `direct`/`dm` segment, at the start or
@@ -63,14 +74,7 @@ import { normalizeId, normalizeOwnerIds } from "./room-state.ts"
  */
 const DIRECT_SESSION_KEY_PATTERN = /(^|:)(direct|dm):/i
 
-/**
- * A platform key: lowercase slug as the host reports it in `channelId`
- * ("telegram", "discord", "slack"). Anything else — a path, a chat id, an
- * object — is not a platform and never keys an owner (fail-closed).
- */
-const PLATFORM_PATTERN = /^[a-z0-9][a-z0-9._-]*$/
-
-/** Anything carrying the config's owner list — the hook passes NexusConfig. */
+/** Anything carrying the config's owner map — the hook passes NexusConfig. */
 export type OwnerConfigLike = { ownerUserIds?: unknown } | null | undefined
 
 /** Shape of `<stateDir>/nexus/owner.json` (version 2). */
@@ -93,13 +97,29 @@ export function isDirectSessionKey(sessionKey: unknown): boolean {
   return key !== "" && DIRECT_SESSION_KEY_PATTERN.test(key)
 }
 
+export { normalizePlatform }
+
 /**
- * A platform key, normalized: trimmed, lowercased, or "" when the host gave
- * nothing usable as a platform.
+ * A provider→owner-id map from configuration, cleaned: valid platform keys
+ * and scalar ids (string or finite number) only. Arrays — the legacy flat
+ * `ownerUserIds: ["123"]` config — and all other shapes yield {} (fail-closed).
  */
-export function normalizePlatform(raw: unknown): string {
-  const value = normalizeId(raw).toLowerCase()
-  return PLATFORM_PATTERN.test(value) ? value : ""
+export function normalizeOwnerMap(raw: unknown): Record<string, string> {
+  const map: Record<string, string> = {}
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return map
+  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+    const platform = normalizePlatform(key)
+    let id = ""
+    if (typeof value === "string") id = value.trim()
+    else if (typeof value === "number" && Number.isFinite(value)) id = String(value)
+    if (platform && id) map[platform] = id
+  }
+  return map
+}
+
+/** True when the raw value is the legacy flat owner list. */
+export function isLegacyOwnerArray(raw: unknown): boolean {
+  return Array.isArray(raw)
 }
 
 /**
@@ -132,6 +152,17 @@ function warnOnce(file: string, err: unknown): void {
 
 /** Paths already told about a discarded version-1 record — also once per process. */
 const notedPaths = new Set<string>()
+
+/** One migration warning per process for the legacy flat ownerUserIds array. */
+let warnedLegacyOwnerArray = false
+
+export function warnLegacyOwnerConfigOnce(): void {
+  if (warnedLegacyOwnerArray) return
+  warnedLegacyOwnerArray = true
+  log.warn(
+    'owner: ownerUserIds as a flat array is ignored — use a provider map, e.g. {"telegram":"123","discord":"456"}; until migrated no owner is configured, so reads stay public',
+  )
+}
 
 function noteDiscardedV1Once(file: string): void {
   if (notedPaths.has(file)) return
@@ -211,56 +242,61 @@ export function readLearnedOwner(stateDir?: unknown): OwnerRecord | null {
   }
 }
 
-/** True when `ownerUserIds` names at least one owner (config wins over the file). */
-export function hasConfiguredOwner(cfg: OwnerConfigLike): boolean {
-  return normalizeOwnerIds(cfg?.ownerUserIds).size > 0
-}
-
 /**
- * True when the owner is known at all — from configuration or from an owner
- * file that already exists.
- *
- * This is the fail-closed switch of the ClawHub audit MCP07-1 fix: with no
- * owner the plugin cannot tell its owner's chat from a stranger's, so READS
- * stay at "public" everywhere. A room that nobody has written in yet has no
- * observation to fall back on — without this flag a never-seen direct chat
- * would still have been served at the configured level.
+ * True when the configuration names an owner for the given platform (or at
+ * least one platform when `channelId` is omitted). Config wins over the file.
  */
-export function hasKnownOwner(cfg: OwnerConfigLike, stateDir?: unknown): boolean {
-  if (hasConfiguredOwner(cfg)) return true
-  return readLearnedOwner(stateDir) !== null
+export function hasConfiguredOwner(cfg: OwnerConfigLike, channelId?: unknown): boolean {
+  const configured = normalizeOwnerMap(cfg?.ownerUserIds)
+  if (channelId === undefined) return Object.keys(configured).length > 0
+  const platform = normalizePlatform(channelId)
+  return platform !== "" && configured[platform] !== undefined
 }
 
 /**
- * The owner set the room rule compares against: the configured ids if there
- * are any, otherwise the ids of ALL platforms from an existing owner file.
+ * True when the owner of THIS platform is known — from configuration or from
+ * an existing owner file. Missing/invalid platform → false (fail-closed).
+ * This is only a configuration probe; reads additionally require a fresh,
+ * sender-bound room observation (lib/turn-context.ts).
+ */
+export function hasKnownOwner(
+  cfg: OwnerConfigLike,
+  channelId?: unknown,
+  stateDir?: unknown,
+): boolean {
+  const platform = normalizePlatform(channelId)
+  if (!platform) return false
+  const configured = normalizeOwnerMap(cfg?.ownerUserIds)
+  if (Object.keys(configured).length > 0) return configured[platform] !== undefined
+  const learned = readLearnedOwner(stateDir)
+  return learned !== null && learned.owners[platform] !== undefined
+}
+
+/**
+ * The owner ids that apply on the CURRENT authenticated platform only.
  *
- * All platforms, because a room does not distinguish platforms: the same
- * person writing from Discord is still the owner. When `channelId` is given,
- * that platform's id comes first (it is what `resolveOwnerId` returns), the
- * remaining platforms follow in file order.
- *
- * Empty means "owner unknown" — every human message then marks its room shared.
+ * Configuration (`ownerUserIds` provider map) wins over owner.json v2; both
+ * are keyed by platform. There is never a union of other platforms' ids: the
+ * same raw sender id on another platform is not the owner here. Missing or
+ * invalid `channelId` → [] (fail-closed, every human is a stranger).
  */
 export function resolveOwnerIds(
   cfg: OwnerConfigLike,
   channelId?: unknown,
   stateDir?: unknown,
 ): string[] {
-  const configured = normalizeOwnerIds(cfg?.ownerUserIds)
-  if (configured.size > 0) return [...configured]
+  const platform = normalizePlatform(channelId)
+  if (!platform) return []
+
+  const configured = normalizeOwnerMap(cfg?.ownerUserIds)
+  if (Object.keys(configured).length > 0) {
+    const id = configured[platform]
+    return id ? [id] : []
+  }
 
   const learned = readLearnedOwner(stateDir)
-  if (!learned) return []
-
-  const platform = normalizePlatform(channelId)
-  const ids: string[] = []
-  const own = platform ? learned.owners[platform] : ""
-  if (own) ids.push(own)
-  for (const id of Object.values(learned.owners)) {
-    if (!ids.includes(id)) ids.push(id)
-  }
-  return ids
+  const id = learned?.owners[platform] ?? ""
+  return id ? [id] : []
 }
 
 /** The primary owner id (first of `resolveOwnerIds`), or null when unknown. */
@@ -276,4 +312,5 @@ export function resolveOwnerId(
 export function resetOwnerWarnings(): void {
   warnedPaths.clear()
   notedPaths.clear()
+  warnedLegacyOwnerArray = false
 }

@@ -141,6 +141,8 @@ export function buildCaptureHandler(
     // exactly as before, and nothing is ever rejected — only the level drops.
     const roomShared = isRoomShared(
       roomKeyOf({
+        channelId: ctx.channelId ?? ctx.channel,
+        accountId: ctx.accountId,
         sessionKey: ctx.sessionKey,
         chatId: ctx.chatId,
         groupId: rawGroupId,

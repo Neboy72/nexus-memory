@@ -20,7 +20,7 @@ process.env.NEXUS_AGENT_SELFTEST = "1"
 writeFileSync(QUEUE, "", "utf8")
 
 const { registerForgetTool } = await import("./tools/forget.ts")
-const { setTurnContext, resetTurnContext, bindToolSession } = await import("./lib/turn-context.ts")
+const { resetTurnAuth, grantPrivateTurn } = await import("./_test-turn-auth.mjs")
 
 let failed = 0
 const t = async (name, fn) => {
@@ -43,10 +43,9 @@ function makeTool({
   results = [],
   cfg = {},
 } = {}) {
-  resetTurnContext()
+  resetTurnAuth()
   const SESSION = "forget-rules"
-  setTurnContext(false, SESSION)
-  bindToolSession("id", SESSION)
+  grantPrivateTurn(SESSION, "id")
   let tool
   const deleted = []
   const lookups = []

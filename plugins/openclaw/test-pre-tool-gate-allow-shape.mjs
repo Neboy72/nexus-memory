@@ -5,8 +5,11 @@
  * `{ params, _nexusRecallContext }` zurück. before_tool_call kennt aber nur
  * zwei gültige Shapes: `{}` (allow) und `{ block, blockReason }` (deny) — das
  * Framework injizierte weder params noch den Kontext, und das params-Echo
- * konnte Args korrumpieren. Jetzt: allow → `{}`; der Kontext bleibt auf den
- * Block-Pfaden (blockReason) erhalten.
+ * konnte Args korrumpieren.
+ *
+ * Seit 0.22.101 (ClawHub finding 3) sind Gate-Antworten deterministisch:
+ * preActionRecall ist entfernt, blockReason enthaelt nur die Gate-Regel und
+ * niemals abgerufene Memories oder "NUTZE diesen Kontext".
  */
 import assert from "node:assert"
 import { existsSync, readFileSync, writeFileSync, unlinkSync, utimesSync } from "node:fs"
@@ -50,11 +53,11 @@ function makeHandler(planGate = PLAN_GATE_ON) {
   return { handler, state }
 }
 
-// ── Allow-Pfad: Kontext wird berechnet, aber NICHT als params-Echo geliefert ─
+// ── Allow-Pfad: kein Recall, kein params-Echo ──────────────────────────────
 
-await t("allow-Pfad gibt {} zurück — kein params-Echo, kein _nexusRecallContext, params unverändert", async () => {
+await t("allow-Pfad gibt {} zurück — kein params-Echo, kein _nexusRecallContext, kein Embed", async () => {
   const { handler, state } = makeHandler()
-  // "browser" ist kein Plan-Trigger, "qdrant" triggert Pre-Action-Recall.
+  // "qdrant" triggerte früher Pre-Action-Recall; jetzt bleibt das Gate stumm.
   const params = { command: "qdrant status" }
   const res = await handler({ toolName: "browser", params }, {})
   assert.deepStrictEqual(res, {}, `allow muss genau {} liefern, bekam: ${JSON.stringify(res)}`)
@@ -62,7 +65,7 @@ await t("allow-Pfad gibt {} zurück — kein params-Echo, kein _nexusRecallConte
   // die Datenintegrität wird jetzt bewiesen (deepStrictEqual deckt Extra-Keys ab,
   // hier zusätzlich: kein in-place-Mutieren des Caller-Objekts).
   assert.deepStrictEqual(params, { command: "qdrant status" }, "params darf nicht mutiert werden")
-  assert.ok(state.embed >= 1, "Recall-Kontext wurde berechnet (embed lief) — exakte Count-Kopplung bewusst gelockert (W39/F4)")
+  assert.strictEqual(state.embed, 0, "Pre-Action-Recall ist entfernt — kein embed() im Gate")
 })
 
 await t("allow-Pfad ohne Recall-Keyword gibt ebenfalls {} zurück", async () => {
@@ -71,9 +74,9 @@ await t("allow-Pfad ohne Recall-Keyword gibt ebenfalls {} zurück", async () => 
   assert.deepStrictEqual(res, {})
 })
 
-// ── Block-Pfad: Kontext bleibt in blockReason ───────────────────────────────
+// ── Block-Pfad: deterministische Regel, keine Memory-Inhalte ────────────────
 
-await t("block-Pfad (Plan-Zwang) enthält recallContext in blockReason", async () => {
+await t("block-Pfad (Plan-Zwang) enthält nur die Plan-Regel, keinen Memory-Text", async () => {
   // Deterministischer Zustand statt stiller SKIP: Eine evtl. vorhandene,
   // FRISCHE Maschinen-Lock-Datei würde hasValidPlan()=true liefern und den
   // Plan-Zwang nicht greifen lassen. Wir sichern sie und ersetzen sie durch
@@ -112,12 +115,15 @@ async function assertBlockPath() {
     res.blockReason.includes(PLAN_LOCK_PATH),
     "Lock-Pfad muss in der Meldung stehen — sonst ist sie nicht handlungsfähig",
   )
-  assert.match(
-    res.blockReason,
-    /VORBEREITUNG-GATE \(pre-action recall\)/,
-    "recallContext muss weiterhin im blockReason hängen",
+  assert.ok(
+    !/VORBEREITUNG-GATE|pre-action recall|NUTZE diesen Kontext/i.test(res.blockReason),
+    `blockReason darf keinen Pre-Action-Recall enthalten: ${res.blockReason}`,
   )
-  assert.strictEqual(state.embed, 1)
+  assert.ok(
+    !res.blockReason.includes("relevantes Memory"),
+    "abgerufene Memory-Inhalte duerfen nicht im Sicherheits-Gate stehen",
+  )
+  assert.strictEqual(state.embed, 0, "kein embed() fuer das Gate")
 }
 
 await t("Guardrail-Block liefert {block, blockReason} (Shape unverändert)", async () => {

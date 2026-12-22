@@ -1,6 +1,6 @@
 /**
  * Regressionstest: Turn-Kontext ist SITZUNGSGEBUNDEN
- * (ClawHub-Audit 14.11.2026, MCP07-3)
+ * (ClawHub-Audit 14.11.2026, MCP07-3; 0.22.101: frische Owner-Beobachtung)
  *
  * Befund: Die Autorisierung eines Turns lag prozessglobal in einer einzigen
  * Variablen. Bei parallelen oder verschachtelten Laeufen (zwei Chats, ein
@@ -9,9 +9,12 @@
  * werden.
  *
  * Regel seit 1.22.4: Das Merkmal liegt in einer Map nach Sitzungsschluessel.
- * `before_tool_call` bindet jeden Werkzeugaufruf an seine Sitzung
- * (`bindToolSession`), das Werkzeug liest ausschliesslich das Merkmal DIESER
- * Sitzung. Fehlt die Bindung, gilt `public` — nie "die zuletzt gesehene Stufe".
+ * `before_tool_call` bindet jeden Werkzeugaufruf an seine Sitzung UND
+ * Requester-Identitaet (`bindToolSession`), das Werkzeug liest ausschliesslich
+ * das Merkmal DIESER Sitzung. Seit 0.22.101 gilt zusaetzlich: "private" nur
+ * mit frischer, sendergebundener Owner-Beobachtung desselben Raums; fehlende
+ * oder abweichende Identitaet, ungebundene Aufrufe und abgelaufene Merkmale
+ * ergeben "public".
  *
  * Geprueft wird:
  *   a) zwei parallele Sitzungen mit unterschiedlicher Stufe stoeren sich nicht
@@ -19,6 +22,7 @@
  *   c) ein abgelaufenes Merkmal kappt nur seine eigene Sitzung
  *   d) ohne Sitzungsschluessel wird kein Merkmal gespeichert
  *   e) Ende-zu-Ende: nexus_search fragt je Aufruf die Stufe SEINER Sitzung ab
+ *   f) die Regel selbst
  */
 import assert from "node:assert"
 import { register } from "node:module"
@@ -43,7 +47,9 @@ const {
   resolveReadLevel,
   TURN_MARKER_TTL_MS,
 } = await import("./lib/turn-context.ts")
+const { resetRoomState } = await import("./lib/room-state.ts")
 const { registerSearchTool } = await import("./tools/search.ts")
+const { grantPrivateTurn, resetTurnAuth } = await import("./_test-turn-auth.mjs")
 
 let failed = 0
 const t = (name, fn) =>
@@ -58,15 +64,12 @@ const t = (name, fn) =>
 // ── a) zwei parallele Sitzungen ───────────────────────────────────────────
 
 await t("a) zwei Sitzungen mit unterschiedlicher Stufe stoeren sich nicht", () => {
-  resetTurnContext()
+  resetTurnAuth()
 
   // Sitzung A: Gruppen-Turn, Raum NICHT freigegeben → public.
-  setTurnContext(true, "session-a", Date.now(), null, false, true)
-  // Sitzung B: Direktchat, Eigentuemer bekannt → cfg-Stufe.
-  setTurnContext(false, "session-b", Date.now(), false, false, true)
-
-  bindToolSession("call-a", "session-a")
-  bindToolSession("call-b", "session-b")
+  grantPrivateTurn("session-a", "call-a", { isGroup: true, approved: false })
+  // Sitzung B: Direktchat mit frischer Owner-Beobachtung → cfg-Stufe.
+  grantPrivateTurn("session-b", "call-b")
 
   assert.strictEqual(toolCallAccessLevel("private", "call-a"), "public", "A bleibt public")
   assert.strictEqual(toolCallAccessLevel("private", "call-b"), "private", "B behaelt die cfg-Stufe")
@@ -81,9 +84,8 @@ await t("a) zwei Sitzungen mit unterschiedlicher Stufe stoeren sich nicht", () =
 // ── b) ungebundener Aufruf ────────────────────────────────────────────────
 
 await t("b) ungebundener Aufruf erbt nichts von einer privaten Sitzung", () => {
-  resetTurnContext()
-  setTurnContext(false, "privat", Date.now(), false, false, true)
-  bindToolSession("call-privat", "privat")
+  resetTurnAuth()
+  grantPrivateTurn("privat", "call-privat")
 
   assert.strictEqual(toolCallAccessLevel("private", "call-privat"), "private")
   assert.strictEqual(
@@ -96,15 +98,44 @@ await t("b) ungebundener Aufruf erbt nichts von einer privaten Sitzung", () => {
   assert.strictEqual(sessionKeyForToolCall("call-unbekannt"), undefined)
 })
 
+// ── b2) falsche Identitaet an der Tool-Grenze ─────────────────────────────
+
+await t("b2) Bindung mit abweichendem Sender/Plattform → public", () => {
+  resetTurnAuth()
+  grantPrivateTurn("session-id", undefined)
+
+  bindToolSession("call-falscher-sender", "session-id", {
+    channelId: "telegram",
+    accountId: "",
+    senderId: "fremder",
+  })
+  assert.strictEqual(toolCallAccessLevel("private", "call-falscher-sender"), "public")
+
+  bindToolSession("call-falsche-plattform", "session-id", {
+    channelId: "discord",
+    accountId: "",
+    senderId: "owner-1",
+  })
+  assert.strictEqual(toolCallAccessLevel("private", "call-falsche-plattform"), "public")
+
+  bindToolSession("call-ohne-identitaet", "session-id")
+  assert.strictEqual(toolCallAccessLevel("private", "call-ohne-identitaet"), "public")
+
+  bindToolSession("call-passend", "session-id", {
+    channelId: "telegram",
+    accountId: "",
+    senderId: "owner-1",
+  })
+  assert.strictEqual(toolCallAccessLevel("private", "call-passend"), "private")
+})
+
 // ── c) abgelaufenes Merkmal ───────────────────────────────────────────────
 
 await t("c) abgelaufenes Merkmal kappt nur seine eigene Sitzung", () => {
-  resetTurnContext()
+  resetTurnAuth()
   const alt = Date.now() - TURN_MARKER_TTL_MS
-  setTurnContext(false, "alt", alt, false, false, true)
-  setTurnContext(false, "frisch", Date.now(), false, false, true)
-  bindToolSession("call-alt", "alt")
-  bindToolSession("call-frisch", "frisch")
+  grantPrivateTurn("alt", "call-alt", { markerAt: alt })
+  grantPrivateTurn("frisch", "call-frisch")
 
   assert.strictEqual(toolCallAccessLevel("private", "call-alt"), "public")
   assert.strictEqual(toolCallAccessLevel("private", "call-frisch"), "private")
@@ -116,8 +147,8 @@ await t("c) abgelaufenes Merkmal kappt nur seine eigene Sitzung", () => {
 
 await t("d) ohne Sitzungsschluessel wird kein Merkmal gespeichert", () => {
   resetTurnContext()
-  setTurnContext(false, undefined, Date.now(), false, false, true)
-  setTurnContext(false, "   ", Date.now(), false, false, true)
+  setTurnContext({ isGroup: false, sessionKey: undefined })
+  setTurnContext({ isGroup: false, sessionKey: "   " })
   assert.strictEqual(getTurnContext(undefined), null)
   assert.strictEqual(getTurnContext(""), null)
   assert.strictEqual(toolAccessLevel("private"), "public", "ohne Sitzung public")
@@ -127,7 +158,7 @@ await t("d) ohne Sitzungsschluessel wird kein Merkmal gespeichert", () => {
 // ── e) Ende-zu-Ende mit dem echten Werkzeug ───────────────────────────────
 
 await t("e) nexus_search fragt je Aufruf die Stufe SEINER Sitzung ab", async () => {
-  resetTurnContext()
+  resetTurnAuth()
 
   const seen = []
   let tool = null
@@ -144,11 +175,9 @@ await t("e) nexus_search fragt je Aufruf die Stufe SEINER Sitzung ab", async () 
   )
   assert.ok(tool, "nexus_search muss registriert sein")
 
-  // Gruppe (nicht freigegeben) und Direktchat laufen parallel.
-  setTurnContext(true, "gruppe", Date.now(), null, false, true)
-  setTurnContext(false, "direkt", Date.now(), false, false, true)
-  bindToolSession("aufruf-gruppe", "gruppe")
-  bindToolSession("aufruf-direkt", "direkt")
+  // Gruppe (nicht freigegeben) und Direktchat mit Owner-Beobachtung parallel.
+  grantPrivateTurn("gruppe", "aufruf-gruppe", { isGroup: true, approved: false })
+  grantPrivateTurn("direkt", "aufruf-direkt")
 
   await tool.execute("aufruf-gruppe", { query: "irgendetwas" })
   await tool.execute("aufruf-direkt", { query: "irgendetwas" })
@@ -163,14 +192,16 @@ await t("e) nexus_search fragt je Aufruf die Stufe SEINER Sitzung ab", async () 
 
 // ── f) die Regel selbst ───────────────────────────────────────────────────
 
-await t("f) resolveReadLevel: unbekannter Eigentuemer kappt immer auf public", () => {
+await t("f) resolveReadLevel: ohne frische Owner-Beobachtung immer public", () => {
   assert.strictEqual(resolveReadLevel(true, null, "private", true, false), "public")
-  assert.strictEqual(resolveReadLevel(false, false, "private", false, false), "public")
+  assert.strictEqual(resolveReadLevel(false, null, "private", false, true), "public", "unbekannter Raum")
+  assert.strictEqual(resolveReadLevel(false, false, "private", false, false), "public", "keine Owner-Beobachtung")
   assert.strictEqual(resolveReadLevel(false, false, "private", false, true), "private")
-  assert.strictEqual(resolveReadLevel(true, false, "private", false, true), "public")
+  assert.strictEqual(resolveReadLevel(true, false, "private", false, true), "public", "Gruppe nicht freigegeben")
   assert.strictEqual(resolveReadLevel(true, false, "private", true, true), "private")
   assert.strictEqual(resolveReadLevel(true, true, "private", true, true), "public")
 })
 
+resetRoomState()
 rmSync(SANDBOX, { recursive: true, force: true })
 process.exitCode = failed ? 1 : 0

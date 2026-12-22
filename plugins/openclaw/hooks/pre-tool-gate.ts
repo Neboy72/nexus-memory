@@ -1,13 +1,16 @@
 /**
  * Pre-Tool Gate — Vorbereitung vor Aktionen (adaptiert von Hermess nexus-gate.py)
  *
- * Drei Ebenen, in dieser Reihenfolge:
+ * Zwei Ebenen, in dieser Reihenfolge:
  *
- * 1. GUARDRAILS — Config/Kill/Delete ohne GO = sofort BLOCK
- * 2. PRE-ACTION RECALL — Bei Keywords in Tool-Params → Nexus fragen.
- *    Der Kontext wird NUR in einen Block-Grund (blockReason) eingehängt;
- *    before_tool_call kann keinen Kontext injizieren (siehe H135 unten).
- * 3. PLAN-ZWANG — System-Kommandos ohne Plan-Lock = BLOCK (mit Recall-Kontext als Info)
+ * 1. GUARDRAILS — Config/Kill/Delete ohne GO = sofort BLOCK (plus Schutzregeln
+ *    an der Ausführungsgrenze).
+ * 2. PLAN-ZWANG — System-Kommandos ohne Plan-Lock = BLOCK.
+ *
+ * Sicherheits-Gate-Antworten sind DETERMINISTISCH (ClawHub 0.22.101, finding 3):
+ * blockReason enthält nur die Gate-Regel selbst — keine abgerufenen Memories,
+ * keine Anweisung, sie zu befolgen. Der normale Recall läuft weiterhin über
+ * `before_prompt_build` (hooks/recall.ts).
  *
  * Read-only Tools (read, web_search, web_fetch, image, pdf, etc.) brauchen keinen Plan.
  *
@@ -18,23 +21,24 @@
 import { lstatSync, readFileSync, realpathSync, unlinkSync } from "node:fs"
 import { join } from "node:path"
 import os from "node:os"
-import { Embedder } from "../lib/embedder.ts"
-import type { QdrantClient, SearchResult } from "../lib/qdrant-client.ts"
+import type { Embedder } from "../lib/embedder.ts"
+import type { QdrantClient } from "../lib/qdrant-client.ts"
 import type { NexusConfig } from "../lib/config.ts"
-import { bindToolSession, resolveReadLevel } from "../lib/turn-context.ts"
+import {
+  bindToolSession,
+  toolCallAccessLevel,
+  type TurnIdentity,
+} from "../lib/turn-context.ts"
 import {
   PATH_CARRYING_TOOLS,
-  classifyAction,
   evaluateGuardrail,
   guardrailResponse,
 } from "../tools/guardrail_check.ts"
-import { hasKnownOwner, resolveOwnerStateDir } from "../lib/owner.ts"
-import { isRoomApproved, isRoomShared, roomKeyOf } from "../lib/room-state.ts"
+import { normalizeId, normalizePlatform } from "../lib/room-state.ts"
 import { log } from "../logger.ts"
 
 // ── Configuration ────────────────────────────────────────────────
 
-const NEXUS_QUERY_LIMIT = 5
 /** Generic default lock location: portable, per-user, exists on every platform
  *  (a developer-home literal in a universal repo locked out every other user). */
 export const DEFAULT_PLAN_LOCK_PATH = join(os.tmpdir(), "nexus-plan-gate.lock")
@@ -50,17 +54,6 @@ export function resolvePlanMaxAgeMs(planGate?: { maxAgeSeconds?: number }): numb
     ? s * 1000
     : DEFAULT_PLAN_MAX_AGE_MS
 }
-
-// Keywords die Pre-Action Recall triggern (Tool-Parameter-Scan)
-const RECALL_KEYWORDS = new Set([
-  "browser", "chrome", "chromium", "brave", "safari", "firefox",
-  "config", "tailscale", "openclaw", "launchctl",
-  "kill", "pkill", "rm -rf", "shutdown", "reboot",
-  "ollama", "qdrant", "nexus",
-  "dashboard", "serve", "gateway", "cron",
-  "ssh", "scp", "rsync", "git push", "git checkout",
-  "pip", "npm", "yarn", "brew",
-])
 
 // Terminal-Kommandos die Plan-Zwang erfordern (destruktive Eingriffe only)
 // 27.08.2026: verengt nach a maintainer request — Routine-Installs (brew/pip/npm/npx)
@@ -134,7 +127,7 @@ function expandHomeLiterals(command: string): string {
  * W29-4: commands do not only arrive in `params.command`. Exec-style tools
  * also pass `input`/`script`/`patch`/`cmd`; concatenate every present string
  * field (fixed order, join " ") so needsPlan and checkGuardrails see the same
- * text. extractRecallQuery already scanned this broader field set.
+ * text.
  */
 function firstCommand(params: Record<string, unknown>): string {
   const parts: string[] = []
@@ -195,20 +188,6 @@ function hasValidPlan(lockPath: string, maxAgeMs: number): boolean {
   } catch {
     return false
   }
-}
-
-function extractRecallQuery(toolName: string, params: Record<string, unknown>): string {
-  const parts: string[] = []
-  for (const field of ["command", "path", "content", "url", "input", "script", "patch"]) {
-    const val = String(params[field] ?? "")
-    if (val) parts.push(val)
-  }
-  const combined = parts.join(" ").toLowerCase()
-  const hits = [...RECALL_KEYWORDS].filter(kw => combined.includes(kw))
-  if (hits.length > 0) {
-    return `${toolName} ${hits.slice(0, 5).join(" ")}`
-  }
-  return ""
 }
 
 function needsPlan(toolName: string, params: Record<string, unknown>): boolean {
@@ -315,40 +294,29 @@ function checkGuardrails(toolName: string, params: Record<string, unknown>): Gua
   return { block: false }
 }
 
-// ── Pre-Action Recall ────────────────────────────────────────────
+// ── Main Hook Handler ────────────────────────────────────────────
 
-async function preActionRecall(
-  embedder: Embedder,
-  qdrantClient: QdrantClient,
-  accessLevel: string,
-  query: string,
-): Promise<string | null> {
-  try {
-    const queryVector = await embedder.embed(query)
-    // `accessLevel` is the level resolved for THIS turn's room (see the
-    // handler) — never the configured one: the hits land in `blockReason`,
-    // i.e. in plain text the model repeats.
-    const results = await qdrantClient.search(queryVector, NEXUS_QUERY_LIMIT, accessLevel)
-
-    if (results.length === 0) return null
-
-    const lines = results.map(r => {
-      const pct = typeof r.score === "number" ? `[${Math.round(r.score * 100)}%]` : ""
-      const category = r.category ? `[${r.category}]` : ""
-      return `- ${category} ${(r.text ?? "").slice(0, 400)} ${pct}`.trim()
-    })
-
-    return `🧠 VORBEREITUNG-GATE (pre-action recall):\nDu planst: ${query}\nRelevante Memories:\n${lines.join("\n")}\nNUTZE diesen Kontext fuer deine Aktion.`
-  } catch (err) {
-    log.error("pre-action recall failed", err)
-    return null
+/**
+ * Requester identity from the verified OpenClaw PluginHookToolContext fields:
+ * `ctx.requester.channel/accountId/senderId`, platform fallback `ctx.channelId`.
+ * Anything missing stays empty and fails closed in `toolCallAccessLevel`.
+ */
+function toolIdentityOf(ctx: Record<string, unknown> | undefined): TurnIdentity {
+  const rawRequester = ctx?.requester
+  const requester =
+    rawRequester !== null && typeof rawRequester === "object" && !Array.isArray(rawRequester)
+      ? (rawRequester as Record<string, unknown>)
+      : {}
+  const channel = requester.channel || ctx?.channelId
+  return {
+    channelId: normalizePlatform(channel),
+    accountId: normalizeId(requester.accountId),
+    senderId: normalizeId(requester.senderId),
   }
 }
 
-// ── Main Hook Handler ────────────────────────────────────────────
-
 export function buildPreToolGateHandler(
-  embedder: Embedder,
+  _embedder: Embedder,
   qdrantClient: QdrantClient,
   cfg: NexusConfig,
 ) {
@@ -368,7 +336,7 @@ export function buildPreToolGateHandler(
     // its call id, `lib/turn-context.ts` returns that session's marker. Without
     // a call id or a session key nothing is recorded, and the tool reads
     // "public" — never the turn that happened to run last in another session.
-    bindToolSession(event.toolCallId, ctx?.sessionKey)
+    bindToolSession(event.toolCallId, ctx?.sessionKey, toolIdentityOf(ctx))
 
     // ── 1. GUARDRAILS (erst blocken, dann informieren) ──
     const guardrail = checkGuardrails(toolName, params)
@@ -380,28 +348,13 @@ export function buildPreToolGateHandler(
       }
     }
 
-    // ── Level of THIS turn: one derivation for the rule check and the recall ──
-    // Same helpers as hooks/recall.ts — a second derivation would be a second
-    // way to be wrong.
-    let cachedLevel: string | null = null
-    const turnLevel = (): string => {
-      if (cachedLevel !== null) return cachedLevel
-      const rawGroupId = ctx?.groupId
-      const isGroupTurn = rawGroupId !== null && rawGroupId !== undefined
-      const roomKey = roomKeyOf({
-        sessionKey: ctx?.sessionKey,
-        chatId: ctx?.chatId,
-        groupId: rawGroupId,
-      })
-      cachedLevel = resolveReadLevel(
-        isGroupTurn,
-        isRoomShared(roomKey),
-        cfg.accessLevel,
-        isRoomApproved(cfg.privateRooms, roomKey),
-        hasKnownOwner(cfg, resolveOwnerStateDir()),
-      )
-      return cachedLevel
-    }
+    // ── Level of THIS turn: the same session marker rule the tools use ──
+    // `before_tool_call` carries no group/chat room of its own; the marker
+    // recorded by `before_prompt_build` (via evaluateTurnContext) plus the
+    // bound requester identity is the one derivation. Unbound, mismatched,
+    // stale or unverified → "public".
+    const turnLevel = (): string =>
+      toolCallAccessLevel(cfg.accessLevel, event.toolCallId)
 
     // ── 1b. PROTECTION RULES AT THE EXECUTION BOUNDARY ──
     // ClawHub audit 14.11.2026 (finding 2 #7): `nexus_guardrail_check` is
@@ -437,20 +390,7 @@ export function buildPreToolGateHandler(
       }
     }
 
-    // ── 2. PRE-ACTION RECALL (Nexus mit Tool-Parametern fragen) ──
-    const recallQuery = extractRecallQuery(toolName, params)
-    let recallContext: string | null = null
-    if (recallQuery) {
-      // Room-capped read level, resolved exactly like hooks/recall.ts: a
-      // pre-action recall from a shared room must not pull private memories
-      // into `blockReason`. Same helpers, same rule — no second derivation.
-      const effectiveAccessLevel = turnLevel()
-
-      log.info(`nexus-gate: pre-action recall — query="${recallQuery}" accessLevel=${effectiveAccessLevel}`)
-      recallContext = await preActionRecall(embedder, qdrantClient, effectiveAccessLevel, recallQuery)
-    }
-
-    // ── 3. PLAN-ZWANG (Ebene 3 — schaltbar, Default aus) ──
+    // ── 2. PLAN-ZWANG (Ebene 3 — schaltbar, Default aus) ──
     // Ebene 1 (Guardrails, oben) ist von diesem Schalter NICHT betroffen.
     const lockPath = resolvePlanLockPath(cfg.planGate)
     const maxAgeMs = resolvePlanMaxAgeMs(cfg.planGate)
@@ -473,35 +413,17 @@ export function buildPreToolGateHandler(
         `DE: Plan nach ${lockPath} schreiben; Inhalt muss mit plan: beginnen (nicht # Plan:); gültig ${maxAgeSeconds} Sekunden.`,
       ].join("\n")
 
-      const fullReason = recallContext ? `${reason}\n\n${recallContext}` : reason
-
       log.warn(`nexus-gate: BLOCKED (no plan) — tool=${toolName}`)
       return {
         block: true,
-        blockReason: fullReason,
+        blockReason: reason,
       }
     }
 
-    // ── 4. RECALL-OUTPUT ──
+    // ── 3. ALLOW ──
     // H135: before_tool_call has exactly two valid return shapes — `{}` (allow)
-    // and `{ block, blockReason }` (deny). The previous branch returned
-    // `{ params, _nexusRecallContext }`: the framework does not inject either
-    // field, and echoing `params` back could corrupt the tool arguments.
-    //
-    // The recall context is still delivered where it can be: on the block
-    // paths above (embedded in blockReason) and, for the general case, by the
-    // before_prompt_build hook (buildRecallHandler). The context computed for
-    // THIS call — preActionRecall() has already paid the embed() round-trip —
-    // is therefore discarded on the allow path; we log it at warn level so the
-    // loss is visible instead of silent.
-    if (recallContext) {
-      log.warn(
-        `nexus-gate: recall context (${recallContext.length} chars) cannot be injected by ` +
-        `before_tool_call — delivered via before_prompt_build instead; dropping`,
-      )
-    }
-
-    // ── 5. ALLOW ──
+    // and `{ block, blockReason }` (deny). Gate responses are deterministic
+    // and never include recalled memories (ClawHub 0.22.101, finding 3).
     return {}
   }
 }

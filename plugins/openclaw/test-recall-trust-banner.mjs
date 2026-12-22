@@ -62,7 +62,7 @@ function handlerFuer(results) {
     recallBudgetChars: 12000,
     scope: "",
     privateRooms: [],
-    ownerUserIds: ["owner-1"],
+    ownerUserIds: { telegram: "owner-1" },
     autoRecall: true,
   };
   return buildRecallHandler(embedder, client, cfg);

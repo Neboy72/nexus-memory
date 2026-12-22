@@ -4,9 +4,7 @@ import { pointText, scopeBundle, scopeVisible } from "../lib/qdrant-client.ts"
 import type { NexusConfig } from "../lib/config.ts"
 import { ScopeCentroidCache, prefetchFilterScopes } from "../lib/scope-auto.ts"
 import { neutralizeContextClose, stripNexusContextBlock } from "../lib/prompt-safety.ts"
-import { resolveReadLevel, setTurnContext } from "../lib/turn-context.ts"
-import { hasKnownOwner, resolveOwnerStateDir } from "../lib/owner.ts"
-import { isRoomApproved, isRoomShared, roomKeyOf } from "../lib/room-state.ts"
+import { evaluateTurnContext, setTurnContext } from "../lib/turn-context.ts"
 import { log } from "../logger.ts"
 import { isInteractiveTrigger } from "./trigger.ts"
 
@@ -269,6 +267,7 @@ export function buildRecallHandler(
   qdrantClient: QdrantClient,
   cfg: NexusConfig,
   centroidCache?: ScopeCentroidCache,
+  now: () => number = Date.now,
 ) {
   return async (
     event: Record<string, unknown>,
@@ -276,51 +275,24 @@ export function buildRecallHandler(
   ) => {
     // Group-context privacy cap (Astra-R2 critical finding, 08.09.2026):
     // in group/channel turns the effective access level is capped to "public"
-    // regardless of cfg — the agent must never surface private memories into
-    // a shared context. Fail-closed: ANY present groupId — including "", a
-    // whitespace-only string or 0 — counts as a group turn, mirroring
-    // capture.ts. A truthiness check treated those as a DM and skipped the
-    // cap, leaking private memories into a shared context. Only a truly
-    // ABSENT group (null/undefined) keeps the configured level.
-    const rawGroupId = ctx?.groupId
-    const isGroupTurn = rawGroupId !== null && rawGroupId !== undefined
-
-    const groupCapActive = isGroupTurn
-
-    // Room observation (09.11.2026, mirrors the Hermes plugin's room rule):
-    // `message_received` (hooks/room-observer.ts) records who writes where. A
-    // room a stranger has written in stays capped. Since 14.11.2026 (ClawHub
-    // audit MCP07-2) that observation can no longer *loosen* anything: a group
-    // turn reaches above "public" only when its room is explicitly released in
-    // `privateRooms`. Silence in a channel never proves a private audience.
+    // unless the room is explicitly released. Fail-closed: ANY present groupId
+    // — including "" or 0 — counts as a group turn; only truly ABSENT
+    // group (null/undefined) is a direct chat.
     //
-    // The key is derived from the SAME fields on both sides (the
-    // conversation/chat id first, the session key only as a fallback) — see
-    // lib/room-state.ts: the session key is AGENT-wide in OpenClaw, so keying
-    // rooms by it would collapse every chat of one agent into one room.
-    const roomKey = roomKeyOf({
-      sessionKey: ctx?.sessionKey,
-      chatId: ctx?.chatId,
-      groupId: rawGroupId,
-    })
-    const roomShared = isRoomShared(roomKey)
-    const roomApproved = isRoomApproved(cfg.privateRooms, roomKey)
-    // Owner unknown (no `ownerUserIds`, no owner file) → nothing above "public"
-    // is delivered anywhere (ClawHub audit MCP07-1). This has to be a rule of
-    // its own: a room nobody has written in yet carries no observation to
-    // derive it from.
-    const ownerKnown = hasKnownOwner(cfg, resolveOwnerStateDir())
-
-    // One rule for recall and tools (lib/turn-context.ts): owner unknown →
-    // public, shared room → public, group turn whose room is not released →
-    // public, otherwise the cfg level.
-    const effectiveAccessLevel = resolveReadLevel(
-      groupCapActive,
-      roomShared,
-      cfg.accessLevel,
-      roomApproved,
-      ownerKnown,
-    )
+    // 0.22.101 (ClawHub "Unknown Direct-Chat Contexts Inherit Private-Memory
+    // Access"): a direct chat no longer gets the configured level just because
+    // some owner is configured somewhere. Reads above "public" require a
+    // FRESH, SENDER-BOUND owner observation of the SAME provider-qualified room
+    // on the SAME platform/account. Missing platform/room/sender ids, unknown
+    // or stale observations, a shared room, a stranger or a missing owner all
+    // yield "public". Group turns additionally need the privateRooms release.
+    //
+    // evaluateTurnContext is THE one derivation; the marker below carries its
+    // result to the tools and pre-tool-gate, which re-verify freshness/identity.
+    const at = now()
+    const evaluation = evaluateTurnContext(cfg, ctx, at)
+    const groupCapActive = evaluation.isGroup
+    const effectiveAccessLevel = evaluation.level
 
     // Turn marker for the TOOLS (ClawHub audit 1.22.0): a registered tool gets
     // no inbound context from the host, so the turn decision is recorded here
@@ -332,14 +304,18 @@ export function buildRecallHandler(
     // Since 1.22.4 the marker is stored PER SESSION (ClawHub audit MCP07-3): a
     // turn without a session key records nothing, and its tools then read
     // "public" instead of inheriting whatever turn happened to run last.
-    setTurnContext(
-      groupCapActive,
-      typeof ctx?.sessionKey === "string" ? ctx.sessionKey : undefined,
-      Date.now(),
-      roomShared,
-      roomApproved,
-      ownerKnown,
-    )
+    setTurnContext({
+      isGroup: evaluation.isGroup,
+      sessionKey: typeof ctx?.sessionKey === "string" ? ctx.sessionKey : undefined,
+      at,
+      shared: evaluation.roomShared,
+      approved: evaluation.roomApproved,
+      ownerVerified: evaluation.ownerVerified,
+      roomKey: evaluation.roomKey,
+      channelId: evaluation.channelId,
+      accountId: evaluation.accountId,
+      senderId: evaluation.senderId,
+    })
 
     const trigger = ctx?.trigger as string | undefined
     if (!isInteractiveTrigger(trigger)) {
@@ -352,7 +328,7 @@ export function buildRecallHandler(
     const query = stripNexusContextBlock(rawPrompt)
     if (query.length < 5) return
 
-    log.info(`nexus: before_prompt_build fired — recalling for query (${query.length} chars, accessLevel=${effectiveAccessLevel}${groupCapActive ? `, GROUP-CAP active${roomApproved ? " (room released)" : " (room not released)"}` : ""})`)
+    log.info(`nexus: before_prompt_build fired — recalling for query (${query.length} chars, accessLevel=${effectiveAccessLevel}${groupCapActive ? `, GROUP-CAP active${evaluation.roomApproved ? " (room released)" : " (room not released)"}` : ""})`)
 
     try {
       // Embed the query

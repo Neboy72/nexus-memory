@@ -12,7 +12,7 @@
 import assert from "node:assert"
 import { register } from "node:module"
 
-import { bindToolSession, resetTurnContext, setTurnContext } from "./lib/turn-context.ts"
+import { grantPrivateTurn, resetTurnAuth } from "./_test-turn-auth.mjs"
 
 register("./_typebox-test-loader.mjs", import.meta.url)
 const { registerGuardrailCheckTool } = await import("./tools/guardrail_check.ts")
@@ -42,10 +42,9 @@ const RULES = [
  * ist (Direktchat ohne Fremde → die konfigurierte Stufe gilt).
  */
 function makeTool({ accessLevel = "private", session = "disclosure", markerAt = Date.now(), rules = RULES, bind = true } = {}) {
-  resetTurnContext()
+  resetTurnAuth()
   if (bind) {
-    setTurnContext(false, session, markerAt, false, false, true)
-    bindToolSession("call-1", session)
+    grantPrivateTurn(session, "call-1", { markerAt })
   }
   let tool
   const api = { registerTool: (tt) => { tool = tt } }
@@ -154,5 +153,5 @@ await t("die generische Sperre nennt keinen Pfad und keine Kennung", async () =>
   assert.ok(!String(out.reason).includes(PRIVATE_ID))
 })
 
-resetTurnContext()
+resetTurnAuth()
 process.exitCode = failed ? 1 : 0

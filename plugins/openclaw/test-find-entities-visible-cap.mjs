@@ -23,7 +23,7 @@ const { registerFindEntitiesTool } = await import("./tools/graph_traverse.ts")
 // ClawHub-Audit 1.22.0: die Stufe kommt aus dem Turn-Kontext, nicht mehr
 // direkt aus cfg — ohne frisches Merkmal gilt fail-closed "public". Dieser
 // Test prüft den Sichtbarkeits-Deckel, also setzt er einen Direktchat-Turn.
-const { setTurnContext, resetTurnContext, bindToolSession } = await import("./lib/turn-context.ts")
+const { grantPrivateTurn } = await import("./_test-turn-auth.mjs")
 
 let failed = 0
 const t = (name, fn) =>
@@ -83,13 +83,10 @@ function makeClient(points = POINTS) {
 }
 
 function entityTool(cfg, client) {
-  resetTurnContext()
-  // ClawHub-Audit 1.22.4: das Merkmal ist sitzungsgebunden; die Aufruf-IDs
-  // dieses Tests gehoeren alle zu derselben Sitzung.
+  // ClawHub-Audit 1.22.4 + 0.22.101: sitzungsgebunden, frische Owner-Beobachtung.
   const SESSION = "entities-cap"
-  setTurnContext(false, SESSION) // Direktchat-Turn → cfg.accessLevel gilt
   for (const id of ["t", ...Array.from({ length: 6 }, (_, i) => `t${i + 1}`)]) {
-    bindToolSession(id, SESSION)
+    grantPrivateTurn(SESSION, id)
   }
   let tool = null
   registerFindEntitiesTool(

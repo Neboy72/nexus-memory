@@ -120,13 +120,13 @@
     },
     "ownerUserIds": {
       "label": "Owner User IDs",
-      "help": "Identities of the owner (the human), one entry per platform. Used by the room rule to tell the owner apart from a stranger. The plugin never claims an owner itself: this list, or an owner file that already exists (<stateDir>/nexus/owner.json, {\"version\":2,\"owners\":{\"telegram\":\"\u2026\",\"discord\":\"\u2026\"}}), is the only source. Empty and no file = owner unknown, every human message marks its room shared, reads stay public.",
+      "help": "Owner identities as an explicit provider map, e.g. {\"telegram\":\"123\",\"discord\":\"456\"}. Only the current platform's owner id is used; the legacy flat array is ignored with one warning. Used together with a fresh sender-bound room observation. Empty and no owner file = owner unknown, reads stay public.",
       "advanced": true
     },
     "privateRooms": {
       "label": "Released Rooms (private delivery)",
       "placeholder": "",
-      "help": "Rooms explicitly released for private memories, e.g. [\"-1001234567890\"]. Default empty: every group/channel turn reads public, because silence in a channel never proves a private audience. A bare chat id means chat:<id>; use session:<key> for a turn that carries no chat id.",
+      "help": "Provider-qualified rooms explicitly released for private delivery, e.g. [\"telegram:chat:-1001234567890\"] or [\"telegram:session:agent:main:main\"]. A release still requires a fresh owner observation in that room; unqualified legacy entries match nothing. Default empty: every group/channel turn reads public.",
       "advanced": true
     },
     "reportIncidents": {
@@ -286,14 +286,14 @@
         }
       },
       "ownerUserIds": {
-        "type": "array",
-        "items": {
+        "type": "object",
+        "additionalProperties": {
           "type": [
             "string",
             "number"
           ]
         },
-        "default": []
+        "default": {}
       },
       "privateRooms": {
         "type": "array",
@@ -303,7 +303,8 @@
             "number"
           ]
         },
-        "default": []
+        "default": [],
+        "description": "Provider-qualified room keys (e.g. telegram:chat:-100123 or telegram:session:agent:main:main). Legacy unqualified entries are ignored (fail-closed)."
       },
       "debug": {
         "type": "boolean",

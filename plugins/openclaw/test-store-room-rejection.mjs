@@ -32,6 +32,25 @@ const { registerStoreTool } = await import("./tools/store.ts")
 const { setTurnContext, bindToolSession, resetTurnContext, TURN_MARKER_TTL_MS } = await import(
   "./lib/turn-context.ts"
 )
+const { grantPrivateTurn, resetTurnAuth } = await import("./_test-turn-auth.mjs")
+
+const IDENTITY = { channelId: "telegram", accountId: "", senderId: "owner-1" }
+
+/** TurnMarker + Tool-Bindung mit gleicher Identität; Vorgabe: geteilter Raum. */
+function bindTurn(session, callId, { isGroup = false, shared = true, at = Date.now() } = {}) {
+  resetTurnAuth()
+  setTurnContext({
+    isGroup,
+    sessionKey: session,
+    at,
+    shared,
+    approved: false,
+    ownerVerified: false,
+    roomKey: null,
+    ...IDENTITY,
+  })
+  bindToolSession(callId, session, IDENTITY)
+}
 
 let failed = 0
 const t = (name, fn) =>
@@ -76,9 +95,7 @@ function answerText(res) {
 // ── a) private in geteiltem Raum ───────────────────────────────────────────
 
 await t("a) private im geteilten Raum: Absage, kein Schreibvorgang", async () => {
-  resetTurnContext()
-  setTurnContext(true, "gruppe", Date.now(), true, false, true)
-  bindToolSession("aufruf-a", "gruppe")
+  bindTurn("gruppe", "aufruf-a", { isGroup: true, shared: true })
 
   const { tool, touched } = makeStoreTool()
   const res = await tool.execute("aufruf-a", { text: TEXT, access_level: "private" })
@@ -97,9 +114,7 @@ await t("a) private im geteilten Raum: Absage, kein Schreibvorgang", async () =>
 // ── b) public in geteiltem Raum ────────────────────────────────────────────
 
 await t("b) public im geteilten Raum: geht durch", async () => {
-  resetTurnContext()
-  setTurnContext(true, "gruppe", Date.now(), true, false, true)
-  bindToolSession("aufruf-b", "gruppe")
+  bindTurn("gruppe", "aufruf-b", { isGroup: true, shared: true })
 
   const { tool, touched } = makeStoreTool()
   const res = await tool.execute("aufruf-b", { text: TEXT, access_level: "public" })
@@ -124,9 +139,7 @@ await t("c) private ohne gebundenen Raum: geht durch", async () => {
 // ── d) trusted in geteiltem Raum ───────────────────────────────────────────
 
 await t("d) trusted im geteilten Raum: Absage", async () => {
-  resetTurnContext()
-  setTurnContext(false, "gruppe", Date.now(), true, false, true)
-  bindToolSession("aufruf-d", "gruppe")
+  bindTurn("gruppe", "aufruf-d", { isGroup: false, shared: true })
 
   const { tool, touched } = makeStoreTool()
   const res = await tool.execute("aufruf-d", { text: TEXT, access_level: "trusted" })
@@ -139,10 +152,8 @@ await t("d) trusted im geteilten Raum: Absage", async () => {
 // ── e) veraltetes Merkmal ──────────────────────────────────────────────────
 
 await t("e) veraltetes Merkmal: Absage (Raum nicht belegbar)", async () => {
-  resetTurnContext()
   const alt = Date.now() - TURN_MARKER_TTL_MS - 1000
-  setTurnContext(true, "alt", alt, true, false, true)
-  bindToolSession("aufruf-e", "alt")
+  bindTurn("alt", "aufruf-e", { isGroup: true, shared: true, at: alt })
 
   const { tool, touched } = makeStoreTool()
   const res = await tool.execute("aufruf-e", { text: TEXT, access_level: "private" })
@@ -155,9 +166,7 @@ await t("e) veraltetes Merkmal: Absage (Raum nicht belegbar)", async () => {
 // ── f) unbekannter Raum ────────────────────────────────────────────────────
 
 await t("f) unbekannter Raum (shared === null): Absage", async () => {
-  resetTurnContext()
-  setTurnContext(false, "unbekannt", Date.now(), null, false, true)
-  bindToolSession("aufruf-f", "unbekannt")
+  bindTurn("unbekannt", "aufruf-f", { isGroup: false, shared: null })
 
   const { tool, touched } = makeStoreTool()
   const res = await tool.execute("aufruf-f", { text: TEXT, access_level: "private" })
@@ -170,9 +179,8 @@ await t("f) unbekannter Raum (shared === null): Absage", async () => {
 // ── g) beobachteter eigener Raum ───────────────────────────────────────────
 
 await t("g) beobachteter eigener Raum (shared === false): geht durch", async () => {
-  resetTurnContext()
-  setTurnContext(false, "eigen", Date.now(), false, false, true)
-  bindToolSession("aufruf-g", "eigen")
+  resetTurnAuth()
+  grantPrivateTurn("eigen", "aufruf-g")
 
   const { tool, touched } = makeStoreTool()
   const res = await tool.execute("aufruf-g", { text: TEXT, access_level: "private" })

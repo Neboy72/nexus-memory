@@ -6,17 +6,19 @@ import { resolveOwnerIds, resolveOwnerStateDir } from "../lib/owner.ts"
 /**
  * `message_received` — remember who writes in which room.
  *
- * Why this hook: `before_prompt_build` (where the recall decision is made)
- * carries NO author — PluginHookAgentContext has no sender of the inbound
- * message. `message_received` does (`event.senderId`, `ctx.senderId`), so the
- * observation is made here and the verdict is read back later by
- * `hooks/recall.ts` and by the tools via `lib/turn-context.ts`.
+ * Why this hook: `message_received` carries the sender and the inbound
+ * conversation (`event.senderId`, `event.from`, `ctx.senderId`,
+ * `ctx.conversationId`, `ctx.channelId`, `ctx.accountId`). The observation is
+ * made here and read back later by `hooks/recall.ts` and the tools via
+ * `lib/turn-context.ts`; since 0.22.101 it must be fresh (120 s),
+ * provider/account-qualified and sender-bound (sender id matches the last
+ * observed owner author) to allow anything above "public".
  *
  * Bot detection: the SDK's PluginHookMessageReceivedEvent has no bot flag
  * today (only `before_agent_run` exposes `senderIsOwner`). Every field that a
  * channel or a future SDK might use is read defensively — when none is
  * present the author counts as human, which is the fail-closed direction: an
- * unrecognised author can only make a room MORE private, never less.
+ * unrecognised author marks the room shared (public).
  *
  * Owner (lib/owner.ts): this hook no longer claims one. Until 1.22.4 the first
  * human who wrote was persisted as the owner of that platform — ClawHub's
@@ -66,45 +68,63 @@ function readBotFlag(event: Record<string, unknown>): boolean | undefined {
   return undefined
 }
 
-/** The author of an inbound message: event first, then the hook context. */
+/**
+ * The author of an inbound message from verified OpenClaw fields:
+ * `event.senderId` / `ctx.senderId` (both declared) and `event.from`
+ * (the required inbound origin field).
+ */
 function readAuthorId(
   event: Record<string, unknown>,
   ctx: Record<string, unknown> | undefined,
 ): string {
-  const sender = (event.sender ?? {}) as Record<string, unknown>
-  const metadata = (event.metadata ?? {}) as Record<string, unknown>
   return (
     readString(event, "senderId") ||
     readString(ctx, "senderId") ||
-    readString(sender, "id") ||
-    readString(metadata, "senderId")
+    readString(event, "from")
   )
 }
 
-export function buildMessageReceivedHandler(cfg: NexusConfig) {
+/**
+ * `message_received` handler (ClawHub 0.22.101).
+ *
+ * Verified fields: ctx.channelId (required platform slug), ctx.accountId
+ * (optional), ctx.conversationId / ctx.sessionKey / ctx.senderId;
+ * event.senderId / event.from / event.sessionKey. The room key is
+ * provider-qualified and requires a valid platform, room AND sender id —
+ * anything missing/invalid records NO observation, so reads stay "public".
+ */
+export function buildMessageReceivedHandler(
+  cfg: NexusConfig,
+  deps: { now?: () => number } = {},
+) {
+  const nowFn = deps.now ?? (() => Date.now())
   return (event: Record<string, unknown>, ctx?: Record<string, unknown>) => {
     try {
+      // The platform of this message: `channelId` is the provider slug
+      // ("telegram", "discord"), NOT a chat id (see lib/room-state.ts).
+      const channelId = readString(ctx, "channelId")
+      const accountId = readString(ctx, "accountId")
       const roomKey = roomKeyOf({
-        sessionKey: ctx?.sessionKey ?? event.sessionKey,
+        channelId,
+        accountId,
+        conversationId: ctx?.conversationId,
         chatId: ctx?.chatId,
         groupId: ctx?.groupId,
+        sessionKey: ctx?.sessionKey ?? event.sessionKey,
       })
       if (!roomKey) return
 
       const authorId = readAuthorId(event, ctx)
+      if (!authorId) return
       const isBot = readBotFlag(event)
-      // The platform of this message: `channelId` is the provider slug
-      // ("telegram", "discord"), NOT a chat id (see lib/room-state.ts).
-      const channelId = readString(ctx, "channelId") || readString(event, "channelId")
 
-      // The owner set the room rule compares against: config, else the ids of
-      // an owner file that already exists, else empty (owner unknown → any
-      // human marks the room shared). Nothing is written here any more — see
-      // the module header and the ClawHub audit MCP07-1.
+      // The owner id(s) of THIS platform only: provider map config, else the
+      // provider entry of an existing owner.json, else empty (owner unknown →
+      // any human marks the room shared). Nothing is ever written here.
       const ownerIds = resolveOwnerIds(cfg, channelId, resolveOwnerStateDir())
 
       const before = isRoomShared(roomKey)
-      const state = observeAuthor(roomKey, authorId, isBot, ownerIds)
+      const state = observeAuthor(roomKey, authorId, isBot, ownerIds, nowFn())
       if (state && before !== true && state.shared) {
         log.info(
           `room-state: ${roomKey} marked shared (${state.reason}) — reads there are capped to public`,

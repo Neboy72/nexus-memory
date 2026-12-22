@@ -48,6 +48,8 @@ const {
   toolAccessLevel,
   TURN_MARKER_TTL_MS,
 } = await import("./lib/turn-context.ts")
+const { grantPrivateTurn } = await import("./_test-turn-auth.mjs")
+const { buildMessageReceivedHandler } = await import("./hooks/room-observer.ts")
 const { registerSearchTool } = await import("./tools/search.ts")
 const { registerForgetTool } = await import("./tools/forget.ts")
 const { registerFindEntitiesTool, registerGraphTraverseTool } = await import(
@@ -77,9 +79,19 @@ globalThis.fetch = async (url, opts = {}) => {
     let levels = "no-filter"
     try {
       const body = JSON.parse(opts.body ?? "{}")
-      const any = body?.filter?.must?.[0]?.match?.any
+      // Der Verbund-Filter (scope) ist eine unabhaengige Achse: fuer die
+      // Zugriffsstufe zaehlt nur eine access_level-Klausel. Fehlt sie (z.B.
+      // private = kein Stufenfilter), ist das "no-filter" — auch wenn der
+      // Scope-Filter einen filter-Block mitschickt.
+      const clauses = [
+        ...(body?.filter?.must ?? []),
+        ...(body?.filter?.should ?? []),
+      ]
+      const access = clauses.find((c) => c?.key === "access_level")
+      const any = access?.match?.any
       if (any !== undefined) levels = Array.isArray(any) ? any.join("|") : String(any)
-      else if (body?.filter) levels = "filter-without-any"
+      else if (access !== undefined) levels = "filter-without-any"
+      else if (body?.filter) levels = "no-filter"
     } catch {
       levels = "parse-error"
     }
@@ -116,11 +128,29 @@ function searchTool(cfg = { accessLevel: "private" }) {
 const SESSION = "s1"
 const CALL = "t"
 
-/** Merkmal fuer SESSION setzen UND den Werkzeugaufruf daran binden. */
+/**
+ * Merkmal fuer SESSION setzen UND den Werkzeugaufruf mit Identitaet binden.
+ * Ein Direktchat braucht seit 0.22.101 eine frische Owner-Beobachtung; eine
+ * Gruppe bleibt ohne Freigabe/Beobachtung public.
+ */
+const IDENTITY = { channelId: "telegram", accountId: "", senderId: "owner-1" }
 function turn(isGroup, opts = {}) {
-  const { at, shared = null, approved = false, session = SESSION } = opts
-  setTurnContext(isGroup, session, at, shared, approved)
-  bindToolSession(CALL, session)
+  const { at, session = SESSION } = opts
+  if (isGroup) {
+    setTurnContext({
+      isGroup: true,
+      sessionKey: session,
+      at,
+      shared: null,
+      approved: false,
+      ownerVerified: false,
+      roomKey: null,
+      ...IDENTITY,
+    })
+    bindToolSession(CALL, session, IDENTITY)
+  } else {
+    grantPrivateTurn(session, CALL, { markerAt: at })
+  }
 }
 
 /** Eine Suche ausführen und den access_level-Filter zurückgeben. */
@@ -322,7 +352,8 @@ const recallCfg = {
   accessLevel: "private",
   maxRecallResults: 5,
   scope: "",
-  ownerUserIds: ["owner-1"],
+  privateRooms: [],
+  ownerUserIds: { telegram: "owner-1" },
 }
 
 await t("g) before_prompt_build (Gruppe) setzt isGroup=true", async () => {
@@ -359,16 +390,28 @@ await t("g2) before_prompt_build (DM, leerer groupId) → isGroup=true (fail-clo
   )
 })
 
-await t("g3) before_prompt_build (DM) → isGroup=false, cfg gilt", async () => {
+await t("g3) before_prompt_build (DM) mit frischer Owner-Beobachtung → isGroup=false, cfg gilt", async () => {
   resetTurnContext()
   const handler = buildRecallHandler(
     { embed: async () => [0.1] },
     { search: async () => [] },
     recallCfg,
   )
+  const observer = buildMessageReceivedHandler(recallCfg)
+  observer(
+    { senderId: "owner-1", from: "telegram:owner-1", content: "hallo" },
+    { channelId: "telegram", conversationId: "chat-dm-3", sessionKey: "dm-3", senderId: "owner-1" },
+  )
   await handler(
     { prompt: "was weiss ich ueber das projekt" },
-    { trigger: "user", groupId: null, sessionKey: "dm-3" },
+    {
+      trigger: "user",
+      groupId: null,
+      chatId: "chat-dm-3",
+      sessionKey: "dm-3",
+      channelId: "telegram",
+      senderId: "owner-1",
+    },
   )
   assert.strictEqual(getTurnContext("dm-3")?.isGroup, false)
   assert.strictEqual(toolAccessLevel("private", "dm-3"), "private")
@@ -396,7 +439,7 @@ await t("g4) nicht-interaktiver Turn frischt NUR seine eigene Sitzung auf", asyn
   // stehen, wären dessen Werkzeuge unnötig auf public gekappt — und umgekehrt
   // könnte ein altes DM-Merkmal in einen Gruppenturn hineinragen.
   resetTurnContext()
-  setTurnContext(true, "alte-gruppe", Date.now() - 1_000)
+  setTurnContext({ isGroup: true, sessionKey: "alte-gruppe", at: Date.now() - 1_000 })
   const handler = buildRecallHandler(
     { embed: async () => [0.1] },
     { search: async () => [] },

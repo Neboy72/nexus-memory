@@ -103,7 +103,7 @@ function freshState() {
   return dir
 }
 
-const handlerFor = (cfg = { ownerUserIds: [] }) => buildMessageReceivedHandler(cfg)
+const handlerFor = (cfg = { ownerUserIds: {} }) => buildMessageReceivedHandler(cfg)
 
 /**
  * Eine eingehende Nachricht, wie der Host sie liefert.
@@ -165,11 +165,11 @@ await t("b) erster Fremder in einem neuen Raum → kein Eigentuemer, Raum geteil
   handler(...message("6666", "discord:direct:999", "999"))
 
   assert.deepStrictEqual(
-    resolveOwnerIds({ ownerUserIds: [] }),
+    resolveOwnerIds({ ownerUserIds: {} }, "discord"),
     [],
     "eine eingehende Nachricht darf keinen Eigentuemer erzeugen",
   )
-  assert.strictEqual(resolveOwnerId({ ownerUserIds: [] }), null)
+  assert.strictEqual(resolveOwnerId({ ownerUserIds: {} }, "discord"), null)
   assert.strictEqual(
     existsSync(ownerFilePath()),
     false,
@@ -177,8 +177,8 @@ await t("b) erster Fremder in einem neuen Raum → kein Eigentuemer, Raum geteil
   )
 
   // Ohne Eigentuemer gilt der Schreiber als fremd → Raum geteilt → public.
-  const room = roomKeyOf({ conversationId: "999" })
-  assert.strictEqual(room, "chat:999")
+  const room = roomKeyOf({ channelId: "discord", conversationId: "999" })
+  assert.strictEqual(room, "discord:chat:999")
   assert.strictEqual(isRoomShared(room), true, "ohne Eigentuemer ist jeder Mensch fremd")
   assert.strictEqual(getRoomState(room)?.reason, "unknown-owner")
 })
@@ -191,9 +191,9 @@ await t("c) Bot zuerst, dann Mensch — niemand wird Eigentuemer", () => {
   handler(...message("9001", "discord:direct:1", "1", { event: { isBot: true } }))
   handler(...message("9002", "discord:direct:1", "1"))
 
-  assert.deepStrictEqual(resolveOwnerIds({ ownerUserIds: [] }), [])
+  assert.deepStrictEqual(resolveOwnerIds({ ownerUserIds: {} }, "discord"), [])
   assert.strictEqual(existsSync(ownerFilePath()), false)
-  assert.strictEqual(isRoomShared("chat:1"), true, "der Mensch bleibt fremd")
+  assert.strictEqual(isRoomShared("discord:chat:1"), true, "der Mensch bleibt fremd")
 })
 
 // ── d) NEUSTART mit vorhandener Datei ─────────────────────────────────────
@@ -211,20 +211,21 @@ await t("d) Neustart mit vorhandener owner.json → gelesen, aber nie erweitert"
   resetRoomState()
   resetOwnerWarnings()
 
-  assert.deepStrictEqual(resolveOwnerIds({ ownerUserIds: [] }), ["4711"], "Bestand bleibt lesbar")
-  assert.strictEqual(resolveOwnerId({ ownerUserIds: [] }, "discord"), "4711")
+  assert.deepStrictEqual(resolveOwnerIds({ ownerUserIds: {} }, "discord"), ["4711"], "Bestand bleibt lesbar")
+  assert.deepStrictEqual(resolveOwnerIds({ ownerUserIds: {} }, "telegram"), [], "keine Union fremder Plattformen")
+  assert.strictEqual(resolveOwnerId({ ownerUserIds: {} }, "discord"), "4711")
 
   const handler = handlerFor()
   // Der Eigentuemer schreibt: sein Raum bleibt nicht geteilt.
   handler(...message("4711", "discord:direct:123", "123"))
-  assert.strictEqual(isRoomShared("chat:123"), false)
-  assert.strictEqual(getRoomState("chat:123")?.reason, "owner")
+  assert.strictEqual(isRoomShared("discord:chat:123"), false)
+  assert.strictEqual(getRoomState("discord:chat:123")?.reason, "owner")
 
   // Ein Fremder auf einer NEUEN Plattform wird nicht eingetragen.
   handler(...message("8888", "telegram:group:-100", "-100", { platform: "telegram" }))
   const record = JSON.parse(readFileSync(ownerFilePath(), "utf8"))
   assert.deepStrictEqual(record.owners, { discord: "4711" }, "die Datei wird nicht erweitert")
-  assert.strictEqual(isRoomShared("chat:-100"), true, "der Fremde markiert seinen Raum geteilt")
+  assert.strictEqual(isRoomShared("telegram:chat:-100"), true, "der Fremde markiert seinen Raum geteilt")
 })
 
 // ── e) Konfiguration gewinnt ──────────────────────────────────────────────
@@ -233,17 +234,18 @@ await t("e) ownerUserIds gesetzt → Config gewinnt, Datei wird ignoriert", () =
   const dir = freshState()
   writeOwnerFile(dir, { version: 2, owners: { discord: "4711" }, learnedAt: 1, reason: "first-human" })
 
-  const cfg = { ownerUserIds: ["999"] }
-  assert.deepStrictEqual(resolveOwnerIds(cfg), ["999"])
+  const cfg = { ownerUserIds: { discord: "999" } }
+  assert.deepStrictEqual(resolveOwnerIds(cfg, "discord"), ["999"])
+  assert.deepStrictEqual(resolveOwnerIds(cfg, "telegram"), [], "Config fuer discord gilt nicht auf telegram")
   assert.strictEqual(resolveOwnerId(cfg, "discord"), "999")
 
   const handler = handlerFor(cfg)
   handler(...message("999", "discord:direct:5", "5"))
-  assert.strictEqual(isRoomShared("chat:5"), false, "die konfigurierte ID ist der Eigentuemer")
-  assert.strictEqual(getRoomState("chat:5")?.reason, "owner")
+  assert.strictEqual(isRoomShared("discord:chat:5"), false, "die konfigurierte ID ist der Eigentuemer")
+  assert.strictEqual(getRoomState("discord:chat:5")?.reason, "owner")
 
   handler(...message("4711", "discord:direct:6", "6"))
-  assert.strictEqual(isRoomShared("chat:6"), true, "die ID aus der Datei gilt nicht mehr")
+  assert.strictEqual(isRoomShared("discord:chat:6"), true, "die ID aus der Datei gilt nicht mehr")
 })
 
 // ── f) Reset ──────────────────────────────────────────────────────────────
@@ -256,12 +258,12 @@ await t("f) Reset: Datei geloescht → Eigentuemer wieder unbekannt", () => {
     learnedAt: 1,
     reason: "first-human",
   })
-  assert.deepStrictEqual(resolveOwnerIds({ ownerUserIds: [] }), ["1234567890"])
+  assert.deepStrictEqual(resolveOwnerIds({ ownerUserIds: {} }, "telegram"), ["1234567890"])
 
   rmSync(file)
 
   resetOwnerWarnings()
-  assert.deepStrictEqual(resolveOwnerIds({ ownerUserIds: [] }), [], "nach dem Reset ist niemand Eigentuemer")
+  assert.deepStrictEqual(resolveOwnerIds({ ownerUserIds: {} }, "telegram"), [], "nach dem Reset ist niemand Eigentuemer")
   assert.strictEqual(readLearnedOwner(), null)
   assert.strictEqual(existsSync(file), false)
 })
@@ -275,7 +277,7 @@ await t("g) kaputte Datei → genau eine Warnung, kein Absturz", () => {
 
   assert.strictEqual(readLearnedOwner(), null)
   assert.strictEqual(warns.length, 1, `genau eine Warnung erwartet, waren ${warns.length}`)
-  assert.deepStrictEqual(resolveOwnerIds({ ownerUserIds: [] }), [], "kein Eigentuemer bekannt")
+  assert.deepStrictEqual(resolveOwnerIds({ ownerUserIds: {} }, "discord"), [], "kein Eigentuemer bekannt")
 
   // Ein zweiter Aufruf warnt nicht erneut (einmal pro Prozess und Datei).
   readLearnedOwner()
@@ -289,8 +291,8 @@ await t("h) version:1-Datei (keine Plattform) → verworfen, einmal vermerkt", (
   writeOwnerFile(dir, { version: 1, ownerUserId: "4711" })
 
   assert.strictEqual(readLearnedOwner(), null, "ohne Plattform nicht zuordenbar")
-  assert.deepStrictEqual(resolveOwnerIds({ ownerUserIds: [] }), [], "v1 darf nicht global gelten")
-  assert.deepStrictEqual(resolveOwnerIds({ ownerUserIds: [] }, "telegram"), [])
+  assert.deepStrictEqual(resolveOwnerIds({ ownerUserIds: {} }, "discord"), [], "v1 darf nicht global gelten")
+  assert.deepStrictEqual(resolveOwnerIds({ ownerUserIds: {} }, "telegram"), [])
   assert.strictEqual(warns.length, 1, "einmal vermerkt")
 
   // Der Hinweis nennt den Ausweg, nicht die ID.
@@ -302,10 +304,22 @@ await t("h) version:1-Datei (keine Plattform) → verworfen, einmal vermerkt", (
 
 // ── i) Raum-Schluessel ────────────────────────────────────────────────────
 
-await t("i) Raum-Schluessel: chat:<conversationId> hat Vorrang vor session:…", () => {
+await t("i) Raum-Schluessel: provider-qualifiziert, chat:<id> hat Vorrang vor session:…", () => {
   freshState()
-  assert.strictEqual(roomKeyOf({ conversationId: "123", sessionKey: "agent:main:main" }), "chat:123")
-  assert.strictEqual(roomKeyOf({ sessionKey: "agent:main:main" }), "session:agent:main:main")
+  assert.strictEqual(
+    roomKeyOf({ channelId: "discord", conversationId: "123", sessionKey: "agent:main:main" }),
+    "discord:chat:123",
+  )
+  assert.strictEqual(
+    roomKeyOf({ channelId: "telegram", sessionKey: "agent:main:main" }),
+    "telegram:session:agent:main:main",
+  )
+  assert.strictEqual(
+    roomKeyOf({ channelId: "telegram", accountId: "acct", chatId: "123" }),
+    "telegram@acct:chat:123",
+  )
+  assert.strictEqual(roomKeyOf({ conversationId: "123" }), null, "ohne Plattform kein Raum")
+  assert.strictEqual(roomKeyOf({ channelId: "kein gueltiges", chatId: "1" }), null)
   assert.strictEqual(roomKeyOf({}), null)
 })
 
@@ -331,8 +345,9 @@ await t("k) Nachricht ohne Plattform → keine Wirkung auf die Eigentuemer-Frage
   handler({ senderId: "4711" }, { sessionKey: "agent:main:main", chatId: "555" })
 
   assert.strictEqual(existsSync(ownerFilePath()), false)
-  assert.deepStrictEqual(resolveOwnerIds({ ownerUserIds: [] }), [], "kein Eigentuemer bekannt")
-  assert.strictEqual(isRoomShared("chat:555"), true, "ohne Besitzer gilt jeder Mensch als fremd")
+  assert.deepStrictEqual(resolveOwnerIds({ ownerUserIds: {} }, "discord"), [], "kein Eigentuemer bekannt")
+  assert.strictEqual(roomKeyOf({ chatId: "555" }), null, "ohne Plattform kein Raum")
+  assert.strictEqual(isRoomShared("discord:chat:555"), null, "ohne Plattform keine Beobachtung")
 })
 
 process.env.HOME = REAL_HOME

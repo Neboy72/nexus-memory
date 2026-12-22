@@ -15,7 +15,7 @@ import assert from "node:assert"
 import { register } from "node:module"
 
 import { QdrantClient } from "./lib/qdrant-client.ts"
-import { bindToolSession, setTurnContext } from "./lib/turn-context.ts"
+import { grantPrivateTurn } from "./_test-turn-auth.mjs"
 
 register("./_typebox-test-loader.mjs", import.meta.url)
 const { registerGuardrailCheckTool } = await import("./tools/guardrail_check.ts")
@@ -37,8 +37,7 @@ process.on("beforeExit", () => { globalThis.fetch = realFetch })
 // sichtbar sein (die Sichtbarkeitsfilterung selbst deckt
 // test-guardrail-disclosure.mjs ab).
 const SESSION = "protection-rule-load"
-setTurnContext(false, SESSION, Date.now(), false, false, true)
-bindToolSession("call-rule-load", SESSION)
+grantPrivateTurn(SESSION, "call-rule-load")
 
 /** Regel-Memory, wie sie in Qdrant liegt. */
 const rulePoint = (id, path) => ({

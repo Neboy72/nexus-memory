@@ -20,11 +20,10 @@ process.env.HOME = "/home/tester"  // # guard-ok: Testdaten, HOME-Stub fuer dete
 
 register("./_typebox-test-loader.mjs", import.meta.url)
 const { registerGuardrailCheckTool } = await import("./tools/guardrail_check.ts")
-const { setTurnContext, bindToolSession } = await import("./lib/turn-context.ts")
+const { grantPrivateTurn } = await import("./_test-turn-auth.mjs")
 
 const SESSION = "guardrail-direct-path"
-setTurnContext(false, SESSION, Date.now(), false, false, true)
-bindToolSession("check-1", SESSION)
+grantPrivateTurn(SESSION, "check-1")
 
 let failed = 0
 const t = async (name, fn) => {

@@ -12,13 +12,12 @@ import { register } from "node:module"
 
 register("./_typebox-test-loader.mjs", import.meta.url)
 const { registerGuardrailCheckTool, classifyAction } = await import("./tools/guardrail_check.ts")
-const { setTurnContext, bindToolSession } = await import("./lib/turn-context.ts")
+const { grantPrivateTurn } = await import("./_test-turn-auth.mjs")
 
 const SESSION = "guardrail-delete-forms"
 const CWD = "/tmp/nexus-guardrail-delete-forms"
 process.env.HOME = "/home/tester"
-setTurnContext(false, SESSION, Date.now(), false, false, true)
-bindToolSession("id", SESSION)
+grantPrivateTurn(SESSION, "id")
 
 let failed = 0
 const t = async (name, fn) => {

@@ -55,7 +55,7 @@ initLogger(
 const { registerForgetTool } = await import("./tools/forget.ts")
 // ClawHub-Audit 1.22.0: forget liest seine Stufe aus dem Turn-Kontext —
 // ohne Merkmal gilt fail-closed "public" (dann schlüge die Löschung fehl).
-const { setTurnContext, resetTurnContext, bindToolSession } = await import("./lib/turn-context.ts")
+const { resetTurnAuth, grantPrivateTurn } = await import("./_test-turn-auth.mjs")
 
 let failed = 0
 const t = (name, fn) =>
@@ -111,12 +111,10 @@ function forgetTool({ level = "private" } = {}) {
 }
 
 const dmTurn = () => {
-  resetTurnContext()
-  // ClawHub-Audit 1.22.4: das Merkmal ist sitzungsgebunden; die Aufruf-ID
-  // dieses Tests gehoert zu genau dieser Sitzung.
+  resetTurnAuth()
+  // ClawHub-Audit 1.22.4 + 0.22.101: sitzungsgebunden, frische Owner-Beobachtung.
   const SESSION = "forget-queue"
-  setTurnContext(false, SESSION) // Direktchat: cfg.accessLevel = private ist wirksam
-  bindToolSession("t", SESSION)
+  grantPrivateTurn(SESSION, "t")
 }
 
 const textOf = (res) => (res.content ?? []).map((c) => c.text).join("\n")

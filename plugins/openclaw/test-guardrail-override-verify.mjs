@@ -18,13 +18,12 @@ process.env.HOME = "/home/tester"
 
 register("./_typebox-test-loader.mjs", import.meta.url)
 const { registerGuardrailOverrideTool } = await import("./tools/guardrail_check.ts")
-const { setTurnContext, bindToolSession } = await import("./lib/turn-context.ts")
+const { grantPrivateTurn } = await import("./_test-turn-auth.mjs")
 
 // The owner's own session: only a caller that may SEE the rule may override it
 // (ClawHub audit 14.11.2026, MCP07). Tool call id "id" is bound to it.
 const OWNER_SESSION = "guardrail-override-owner"
-setTurnContext(false, OWNER_SESSION, Date.now(), false, false, true)
-bindToolSession("id", OWNER_SESSION)
+grantPrivateTurn(OWNER_SESSION, "id")
 
 let failed = 0
 const t = (name, fn) =>

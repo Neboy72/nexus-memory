@@ -17,8 +17,15 @@
  * evidence of a private audience: silent readers, members who joined later,
  * foreign bots and threads are all invisible to it. A group turn therefore
  * reads "public" unless its room is explicitly released in `privateRooms`
- * (`isRoomApproved` below); the state recorded here still supplies the
- * stranger verdict (a shared room is public regardless) and the diagnostics.
+ * (`isRoomApproved` below).
+ *
+ * Since 0.22.101 (ClawHub finding 1) even a direct chat reads "public" without
+ * a FRESH, SENDER-BOUND owner observation of the SAME provider-qualified room:
+ * `getFreshOwnerObservation` requires shared=false, lastAuthorIsOwner=true,
+ * the same sender hash and an observation younger than
+ * ROOM_OBSERVATION_TTL_MS. The observation now also gates reads above
+ * "public" (a shared or stale room never does), and room keys are
+ * provider/account-qualified (`roomKeyOf`).
  *
  * Where the observations come from (OpenClaw SDK, dist/plugin-sdk/hook-types):
  *   - `message_received` carries the sender — `event.senderId`, plus a bot
@@ -62,10 +69,21 @@ export type RoomState = {
   firstSeen: number
   /** Hash of the last observed author — diagnostic only, never the id. */
   lastAuthorHash: string
+  /** Epoch ms of the most recent observation (freshness gate, never raw time of day). */
+  lastSeen: number
+  /** True only when the last observed author was recognized as this platform's owner. */
+  lastAuthorIsOwner: boolean
 }
 
 /** Upper bound on remembered rooms so a long-lived gateway cannot grow forever. */
 export const MAX_ROOM_ENTRIES = 1000
+
+/**
+ * How long a room observation may authorize reads above "public"
+ * (ClawHub 0.22.101). Same 120 s horizon as the turn marker; a stale
+ * observation, a restart or an evicted entry means "public".
+ */
+export const ROOM_OBSERVATION_TTL_MS = 120_000
 
 const rooms = new Map<string, RoomState>()
 
@@ -87,11 +105,23 @@ export function authorHash(authorId: string): string {
 }
 
 /**
- * Owner ids (config list or a resolved set) → the set compared against.
+ * A platform key: lowercase slug as the host reports it in `channelId`
+ * ("telegram", "discord", "slack"). Anything else — a path, a chat id, an
+ * object — is not a platform and never keys an owner or a room (fail-closed).
+ */
+const PLATFORM_PATTERN = /^[a-z0-9][a-z0-9._-]*$/
+
+export function normalizePlatform(raw: unknown): string {
+  const value = normalizeId(raw).toLowerCase()
+  return PLATFORM_PATTERN.test(value) ? value : ""
+}
+
+/**
+ * Owner ids (the resolved set for THIS platform) → the set compared against.
  *
- * The caller resolves WHAT counts as the owner — since 12.11.2026 that is
- * `lib/owner.ts`: the configured `ownerUserIds` if present, otherwise the id
- * learned from the first direct chat. This module never reads config or disk
+ * The caller resolves WHAT counts as the owner — `lib/owner.ts` returns only
+ * the current platform's owner id (provider map config, else owner.json v2),
+ * never a union across platforms. This module never reads config or disk
  * itself; it just compares the ids it is handed.
  */
 export function normalizeOwnerIds(raw: unknown): Set<string> {
@@ -105,6 +135,10 @@ export function normalizeOwnerIds(raw: unknown): Set<string> {
 }
 
 export type RoomKeyFields = {
+  /** Provider/platform slug (OpenClaw ctx `channelId`; agent ctx also `channel`). */
+  channelId?: unknown
+  /** Optional channel account/tenant (OpenClaw ctx `accountId`). */
+  accountId?: unknown
   /** `message_received` ctx: the conversation the message arrived in. */
   conversationId?: unknown
   /** Agent hook ctx: resolved conversation target (mirrors conversationId). */
@@ -126,38 +160,53 @@ export type RoomKeyFields = {
  * one platform and a session key on another, and treating those as the same room
  * would let a stranger in one chat mark an unrelated one (or fail to mark it).
  *
- * `channelId` is deliberately NOT used: on the message hook it is the
- * platform/provider (`telegram`, `discord`), so using it would collapse every
- * chat of a platform into one "room".
+ * Since 0.22.101 the key is PROVIDER-QUALIFIED: `telegram:chat:<id>`,
+ * `telegram:session:<sessionKey>`, and with a channel account
+ * `telegram@<account>:chat:<id>`. The same chat/session id on two platforms
+ * (or two accounts of one platform) is never the same room. Without a valid
+ * platform there is no room key at all (fail-closed → public).
  */
 export function roomKeyOf(fields: RoomKeyFields): string | null {
+  const platform = normalizePlatform(fields.channelId)
+  if (!platform) return null
+  const account = normalizeId(fields.accountId)
+  const prefix = account ? `${platform}@${encodeURIComponent(account)}` : platform
+
   const conversation =
     normalizeId(fields.conversationId) ||
     normalizeId(fields.chatId) ||
     normalizeId(fields.groupId)
-  if (conversation) return `chat:${conversation}`
+  if (conversation) return `${prefix}:chat:${conversation}`
 
   const sessionKey = normalizeId(fields.sessionKey)
-  if (sessionKey) return `session:${sessionKey}`
+  if (sessionKey) return `${prefix}:session:${sessionKey}`
 
   return null
 }
 
+const ROOM_KEY_PATTERN = /^([a-z0-9][a-z0-9._-]*)(?:@([A-Za-z0-9._~%!*'()-]+))?:(chat|session):(.+)$/
+
 /**
  * A configured room entry, normalized to the key `roomKeyOf` produces.
  *
- * `roomKeyOf` prefers the chat/conversation id, so a bare id (`"-100123"`, the
- * form an operator copies out of Telegram/Discord) means `chat:<id>`. An entry
- * that already names its identifier space (`chat:…`, `session:…`) is kept — the
- * session form exists because `roomKeyOf` falls back to it when a turn carries
- * no chat id at all. Blank and container entries yield "" (dropped by the
- * caller), never a wildcard.
+ * Only provider-qualified keys are accepted: `<platform>:chat:<id>`,
+ * `<platform>:session:<key>` or `<platform>@<account>:…`. Legacy unqualified
+ * entries (`"-100123"`, `chat:<id>`) no longer match anything — fail-closed;
+ * the README shows the migration. Blank, container and malformed entries yield
+ * "" (dropped by the caller), never a wildcard.
  */
 export function normalizeRoomKey(raw: unknown): string {
   const value = normalizeId(raw).trim()
   if (!value) return ""
-  if (value.startsWith("chat:") || value.startsWith("session:")) return value
-  return `chat:${value}`
+  const match = ROOM_KEY_PATTERN.exec(value)
+  if (!match) return ""
+  const platform = normalizePlatform(match[1])
+  if (!platform) return ""
+  const account = match[2] ?? ""
+  const kind = match[3]
+  const rest = match[4].trim()
+  if (!rest) return ""
+  return `${platform}${account ? `@${account}` : ""}:${kind}:${rest}`
 }
 
 /**
@@ -183,17 +232,22 @@ function remember(
   shared: boolean,
   reason: string,
   authorId: string,
+  isOwner: boolean,
   now: number,
 ): RoomState {
   const existing = rooms.get(roomKey)
   // A shared room stays shared: the owner writing there later (or a bot) is
   // not evidence that the strangers went away.
   if (existing) {
-    if (shared && !existing.shared) {
-      existing.shared = true
+    // Once shared, always shared; otherwise the latest observation is the
+    // current verdict (reason follows the last author).
+    if (!existing.shared) {
+      existing.shared = shared
       existing.reason = reason
     }
     existing.lastAuthorHash = authorHash(authorId)
+    existing.lastSeen = now
+    existing.lastAuthorIsOwner = isOwner
     return existing
   }
   const state: RoomState = {
@@ -201,11 +255,13 @@ function remember(
     reason,
     firstSeen: now,
     lastAuthorHash: authorHash(authorId),
+    lastSeen: now,
+    lastAuthorIsOwner: isOwner,
   }
   if (rooms.size >= MAX_ROOM_ENTRIES) {
     // Drop the oldest entry: bounded memory beats unbounded bookkeeping. A
-    // forgotten shared room falls back to "unknown" = public on the next turn,
-    // which is the fail-closed direction.
+    // forgotten room falls back to "unknown" = public on the next turn, which
+    // is the fail-closed direction.
     const oldest = rooms.keys().next()
     if (!oldest.done) rooms.delete(oldest.value)
   }
@@ -239,16 +295,17 @@ export function observeAuthor(
   const author = normalizeId(authorId)
   if (!author) return null
 
-  if (isBot === true) return remember(key, false, "bot", author, now)
+  if (isBot === true) return remember(key, false, "bot", author, false, now)
 
   const owners = normalizeOwnerIds(ownerUserIds)
-  if (owners.has(author)) return remember(key, false, "owner", author, now)
+  if (owners.has(author)) return remember(key, false, "owner", author, true, now)
 
   return remember(
     key,
     true,
     owners.size > 0 ? "foreign-author" : "unknown-owner",
     author,
+    false,
     now,
   )
 }
@@ -262,6 +319,43 @@ export function isRoomShared(roomKey: string | null | undefined): boolean | null
   if (!key) return null
   const state = rooms.get(key)
   return state ? state.shared : null
+}
+
+/**
+ * The room's fresh, sender-bound owner observation, or null (ClawHub 0.22.101).
+ *
+ * Reads above "public" require ALL of: the room was observed (not shared) on
+ * THIS platform/account, the last observed author was recognized as that
+ * platform's owner, the caller presents the same sender id, and the
+ * observation is younger than ROOM_OBSERVATION_TTL_MS. Anything else — never
+ * observed, shared, bot/stranger last, stale, evicted, restart — is null, and
+ * the caller must fall back to "public".
+ */
+export function getFreshOwnerObservation(
+  roomKey: string | null | undefined,
+  now: number = Date.now(),
+  senderId?: unknown,
+  maxAgeMs: number = ROOM_OBSERVATION_TTL_MS,
+): RoomState | null {
+  const key = normalizeId(roomKey)
+  if (!key) return null
+  const state = rooms.get(key)
+  if (!state) return null
+  if (state.shared !== false || state.lastAuthorIsOwner !== true) return null
+  const sender = normalizeId(senderId)
+  if (!sender || state.lastAuthorHash !== authorHash(sender)) return null
+  const age = now - state.lastSeen
+  if (!Number.isFinite(age) || age < 0 || age >= maxAgeMs) return null
+  return state
+}
+
+export function isRoomFreshlyOwned(
+  roomKey: string | null | undefined,
+  now: number = Date.now(),
+  senderId?: unknown,
+  maxAgeMs: number = ROOM_OBSERVATION_TTL_MS,
+): boolean {
+  return getFreshOwnerObservation(roomKey, now, senderId, maxAgeMs) !== null
 }
 
 /** Diagnostic view of one room. */

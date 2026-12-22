@@ -54,7 +54,7 @@ const mockApi = {
     accessLevel: "private",
     // Seit 1.22.4 (ClawHub-Audit MCP07-1) liefert das Plugin ohne bekannten
     // Eigentuemer nur noch "public"; dieser Test prueft den DM-Pfad mit cfg-Stufe.
-    ownerUserIds: ["test-owner"],
+    ownerUserIds: { telegram: "test-owner" },
     // Writes go through the Nexus write gate since 10.11.2026.
     writeGate: { url: "http://127.0.0.1:9122", key: "test-key" },
     embedding: { provider: "openai", apiKey: "test" },
@@ -257,9 +257,28 @@ try {
   // weggelassen" (private sieht alles) bleibt der einzige Weg zu no-filter.
   await t("recall DM → private", async () => {
     searches.length = 0;
+    // 0.22.101: frische, sendergebundene Owner-Beobachtung im selben Raum.
+    await handlers["message_received"](
+      { senderId: "test-owner", from: "telegram:test-owner", content: "DM" },
+      {
+        channelId: "telegram",
+        accountId: "",
+        conversationId: "dm-chat-1",
+        sessionKey: "dm-session-1",
+        senderId: "test-owner",
+      },
+    );
     await handlers["before_prompt_build"](
       { prompt: "was weißt du über mein privates gedächtnis?" },
-      { trigger: "user", groupId: null },
+      {
+        trigger: "user",
+        groupId: null,
+        chatId: "dm-chat-1",
+        channelId: "telegram",
+        accountId: "",
+        senderId: "test-owner",
+        sessionKey: "dm-session-1",
+      },
     );
     assert.ok(searches.length > 0, "Suche muss stattfinden");
     for (const s of searches) {

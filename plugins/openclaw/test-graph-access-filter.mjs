@@ -34,7 +34,7 @@ const {
 // (lib/turn-context.ts), nicht mehr direkt aus cfg. Ohne frisches Merkmal
 // gilt fail-closed "public". Dieser Test prüft die Stufen-FILTER, nicht das
 // Gruppengate — er setzt deshalb pro Werkzeug einen Direktchat-Turn.
-const { setTurnContext, resetTurnContext, bindToolSession } = await import("./lib/turn-context.ts")
+const { grantPrivateTurn } = await import("./_test-turn-auth.mjs")
 
 let failed = 0
 const t = (name, fn) =>
@@ -164,15 +164,10 @@ function makeClient(points = ALL_POINTS, incoming = INCOMING) {
 function graphTool(registerFn, cfg, client = makeClient()) {
   // Direktchat-Turn: cfg.accessLevel ist damit die wirksame Stufe (ohne
   // Merkmal wären alle vier Werkzeuge fail-closed auf "public").
-  resetTurnContext()
-  // ClawHub-Audit 1.22.4: das Turn-Merkmal ist sitzungsgebunden, ein Werkzeug
-  // findet seine Sitzung nur ueber die von `before_tool_call` gebundene
-  // Aufruf-ID. Dieser Test prueft die Zugriffsstufe, nicht die Bindung — alle
-  // hier verwendeten Aufruf-IDs gehoeren zu derselben Sitzung.
+  // ClawHub-Audit 1.22.4 + 0.22.101: sitzungsgebunden, frische Owner-Beobachtung.
   const SESSION = "graph-filter"
-  setTurnContext(false, SESSION)
   for (const id of ["t", ...Array.from({ length: 20 }, (_, i) => `t${i + 1}`)]) {
-    bindToolSession(id, SESSION)
+    grantPrivateTurn(SESSION, id)
   }
   let tool = null
   registerFn(

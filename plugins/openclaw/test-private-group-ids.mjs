@@ -37,8 +37,17 @@ const { resetTurnContext, getTurnContext, toolAccessLevel } = await import(
   "./lib/turn-context.ts"
 )
 const { buildRecallHandler } = await import("./hooks/recall.ts")
+const { buildMessageReceivedHandler } = await import("./hooks/room-observer.ts")
 const { buildCaptureHandler } = await import("./hooks/capture.ts")
 const { registerSearchTool } = await import("./tools/search.ts")
+const { initLogger } = await import("./logger.ts")
+const { resetOwnerWarnings } = await import("./lib/owner.ts")
+
+const warns = []
+initLogger(
+  { info() {}, warn: (msg) => warns.push(String(msg)), error() {}, debug() {} },
+  false,
+)
 
 let failed = 0
 const t = (name, fn) =>
@@ -80,32 +89,52 @@ async function recallLevels(cfg, ctx, prompt = "was weiss ich ueber das projekt"
 
 // ── f) Normalisierung ──────────────────────────────────────────────────────
 
-await t("f) ownerUserIds: Nummern/Strings getrimmt, Blanks + Duplikate raus", () => {
+await t("f) ownerUserIds: Provider-Map, Nummern/Strings getrimmt, Ungueltiges raus", () => {
   const ids = parseConfig({
-    ownerUserIds: [777001, " 777002 ", "  ", "", null, "777002", true, {}],
+    ownerUserIds: {
+      telegram: 777001,
+      " Discord ": " 777002 ",
+      "bad key": "777003",
+      slack: "  ",
+      matrix: null,
+      signal: true,
+      irc: {},
+    },
   }).ownerUserIds
-  assert.deepStrictEqual(ids, ["777001", "777002"])
+  assert.deepStrictEqual(ids, { telegram: "777001", discord: "777002" })
 })
 
-await t("f2) ownerUserIds: Default leer, Nicht-Array → leer (Eigentuemer unbekannt)", () => {
-  assert.deepStrictEqual(parseConfig({}).ownerUserIds, [])
-  assert.deepStrictEqual(parseConfig({ ownerUserIds: "777001" }).ownerUserIds, [])
-  assert.deepStrictEqual(parseConfig({ ownerUserIds: 777001 }).ownerUserIds, [])
+await t("f2) ownerUserIds: Default {}, Nicht-Objekt → {} (Eigentuemer unbekannt)", () => {
+  assert.deepStrictEqual(parseConfig({}).ownerUserIds, {})
+  assert.deepStrictEqual(parseConfig({ ownerUserIds: "777001" }).ownerUserIds, {})
+  assert.deepStrictEqual(parseConfig({ ownerUserIds: 777001 }).ownerUserIds, {})
+})
+
+await t("f3) Legacy-Array ownerUserIds → ignoriert, einmalige Warnung, fail-closed", () => {
+  resetOwnerWarnings()
+  warns.length = 0
+  const cfg = parseConfig({ ownerUserIds: ["777001", "777002"] })
+  assert.deepStrictEqual(cfg.ownerUserIds, {}, "flache Liste darf nicht global gelten")
+  assert.strictEqual(warns.length, 1, "genau eine Migrationswarnung")
+  assert.match(warns[0], /provider map/i)
+  parseConfig({ ownerUserIds: ["777003"] })
+  assert.strictEqual(warns.length, 1, "Warnung nur einmal pro Prozess")
 })
 
 // ── f4) Schema ─────────────────────────────────────────────────────────────
 
-await t("f4) Schema deklariert ownerUserIds als Array (Code UND Manifest)", () => {
+await t("f4) Schema deklariert ownerUserIds als Provider-Objekt (Code UND Manifest)", () => {
   const props = nexusConfigSchema?.jsonSchema?.properties
   assert.ok(props?.ownerUserIds, "properties.ownerUserIds fehlt")
-  assert.strictEqual(props.ownerUserIds.type, "array")
+  assert.strictEqual(props.ownerUserIds.type, "object")
+  assert.ok(props.ownerUserIds.additionalProperties, "additionalProperties (IDs) fehlt")
 
   const manifest = JSON.parse(
     readFileSync(new URL("./openclaw.plugin.json", import.meta.url), "utf8"),
   )
   const declared = manifest?.configSchema?.properties?.ownerUserIds
   assert.ok(declared, "configSchema.properties.ownerUserIds fehlt")
-  assert.strictEqual(declared.type, "array")
+  assert.strictEqual(declared.type, "object")
 })
 
 // ── a) Gruppen-Turn ohne Beobachtung → public ──────────────────────────────
@@ -181,25 +210,49 @@ await t("c) kein Merkmal → 'public'", async () => {
 
 // ── d) Einzelchat ──────────────────────────────────────────────────────────
 
-await t("d4) Einzelchat MIT bekanntem Eigentuemer → cfg-Stufe", async () => {
+await t("d4) Einzelchat mit frischer Owner-Beobachtung → cfg-Stufe", async () => {
   resetTurnContext()
-  const levels = await recallLevels(cfgFor({ ownerUserIds: [GROUP] }), {
+  const cfg = cfgFor({ ownerUserIds: { telegram: GROUP } })
+  buildMessageReceivedHandler(cfg)(
+    { senderId: GROUP, from: `telegram:${GROUP}`, content: "hallo" },
+    { channelId: "telegram", conversationId: "dm-chat-4", sessionKey: "dm-4", senderId: GROUP },
+  )
+  const levels = await recallLevels(cfg, {
     trigger: "user",
     groupId: null,
+    chatId: "dm-chat-4",
+    channelId: "telegram",
+    senderId: GROUP,
     sessionKey: "dm-4",
   })
   assert.deepStrictEqual(levels, ["private"])
   assert.strictEqual(getTurnContext("dm-4")?.isGroup, false)
 })
 
-await t("d4b) Einzelchat OHNE bekannten Eigentuemer → 'public' (Audit MCP07-1)", async () => {
+await t("d4b) Einzelchat ohne Beobachtung → 'public' (0.22.101, auch mit Owner)", async () => {
+  resetTurnContext()
+  const levels = await recallLevels(cfgFor({ ownerUserIds: { telegram: GROUP } }), {
+    trigger: "user",
+    groupId: null,
+    sessionKey: "dm-4b",
+    channelId: "telegram",
+    senderId: GROUP,
+    chatId: "dm-chat-4b",
+  })
+  assert.deepStrictEqual(levels, ["public"], "ohne frische Beobachtung bleibt ein DM public")
+})
+
+await t("d4c) Einzelchat ohne bekannten Eigentuemer → 'public' (Audit MCP07-1)", async () => {
   // Ohne ownerUserIds und ohne owner.json kann das Plugin seinen Besitzer nicht
   // von einem Fremden unterscheiden — dann wird nirgends etwas Privates geliefert.
   resetTurnContext()
   const levels = await recallLevels(cfgFor(), {
     trigger: "user",
     groupId: null,
-    sessionKey: "dm-4b",
+    sessionKey: "dm-4c",
+    channelId: "telegram",
+    senderId: GROUP,
+    chatId: "dm-chat-4c",
   })
   assert.deepStrictEqual(levels, ["public"], "ohne Eigentuemer bleibt alles public")
 })
@@ -237,7 +290,7 @@ const captureEvent = (text) => ({
 })
 
 await t("e) Gruppen-Turn → Capture bleibt gesperrt (Regression)", async () => {
-  const { handler, upserts } = captureHandler(cfgFor({ ownerUserIds: [GROUP] }))
+  const { handler, upserts } = captureHandler(cfgFor({ ownerUserIds: { telegram: GROUP } }))
   await handler(captureEvent("Kanalinhalt mit Agenten-Geruell, gehoert nicht ins Gedaechtnis"), {
     trigger: "user",
     messageProvider: "telegram",
