@@ -392,9 +392,19 @@ class TestNr376ProtectedPath:
 
 class TestNr377NullSafe:
     def test_optional_chaining(self):
-        src = _read("plugins/openclaw/hooks/pre-tool-gate.ts")
-        assert '(r.text ?? "")' in src
-        assert "typeof r.score === \"number\"" in src
+        # 0.22.101 (ClawHub finding 3): der Pre-Action-Recall ist aus
+        # hooks/pre-tool-gate.ts entfernt; das Gate verarbeitet keine
+        # Suchtreffer mehr. Die null-sichere Auswertung liegt jetzt dort, wo
+        # Treffer wirklich gelesen werden: recall.ts (Text) und search.ts
+        # (Score). Das Gate muss frei von Suchtreffer-Zugriffen bleiben.
+        gate = _read("plugins/openclaw/hooks/pre-tool-gate.ts")
+        assert "r.text" not in gate
+        assert "r.score" not in gate
+
+        recall = _read("plugins/openclaw/hooks/recall.ts")
+        assert '(r.text ?? "")' in recall
+        search = _read("plugins/openclaw/tools/search.ts")
+        assert "typeof r.score === \"number\"" in search
 
 
 # ── Nr 378: group privacy gate fail-closed ──────────────────────────────────
