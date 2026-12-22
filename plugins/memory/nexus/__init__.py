@@ -5657,7 +5657,7 @@ def _repair_command(cause: str = "") -> str:
     # same revision ``[tool.uv.sources]`` names, not the tag `v0.22.28` that
     # will point at it: a tag can be moved, a sha cannot.
     _SRC = ("nexus-memory @ git+https://github.com/Neboy72/nexus-memory.git"
-            "@f3c1389436163d592c0a76d3de854d6b240481b8")
+            "@d954c6a9eae788898e15378551c3d586c13d91eb")
     # A checkout of THIS repository may be reinstalled in editable mode — handy
     # while developing. It has to prove it is that repository, though: for a
     # catalog-installed plugin `__file__` lives under the Hermes plugin dir and
