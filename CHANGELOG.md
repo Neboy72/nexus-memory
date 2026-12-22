@@ -1,3 +1,11 @@
+## [0.22.102] - 2026-12-22
+
+**OpenClaw forget requires a verified owner, independent of read visibility.**
+
+One medium finding from the ClawHub scan of 1.22.101: `nexus_forget` used the read visibility level (`toolCallAccessLevel`) as its deletion permission, so in a multi-user gateway a non-owner with access to the tool could delete public memories. Deletion now has its own owner gate, checked before any lookup, search or delete: the tool call must be bound to a fresh turn whose requester identity matches, the turn must be owner-verified, and the provider/account-qualified room must still have a fresh (120 s), sender-bound owner observation and not be shared. Unbound or pure MCP calls, missing or expired bindings/markers, identity mismatches, non-owners, shared rooms and stale observations are refused with `isError` without touching Qdrant or the capture retry queue; the existing visibility, scope and protection-rule checks remain as additional gates for owner calls. OpenClaw plugin version bumped to 1.22.102.
+
+Tests: `plugins/openclaw/test-forget-owner-auth.mjs` (17 cases) plus updated forget/group tool tests.
+
 ## [0.22.101] - 2026-12-22
 
 **OpenClaw privacy gates: fresh sender-bound room observation, provider-scoped owners, deterministic security-gate responses.**
