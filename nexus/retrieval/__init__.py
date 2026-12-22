@@ -345,6 +345,45 @@ def _memory_filter() -> dict:
     return condition
 
 
+_IS_WINDOWS = os.name == "nt"
+
+
+def _swap_current_link(tmp_link: Path, current: Path) -> None:
+    """Setzt den Generation-Zeiger ``current`` auf den vorbereiteten Temp-Link.
+
+    Unter POSIX ist das ein atomarer ``os.replace``. Windows kann einen
+    existierenden Symlink auf ein Verzeichnis so nicht ersetzen (WinError 5,
+    Access denied): Dort wird der alte Link zuerst entfernt und der neue
+    danach umbenannt. In der kurzen Luecke findet der Loader die neueste
+    vollstaendige Generation ueber die ``gen-*``-Ordner. Schlaegt das
+    Umbenennen nach dem Entfernen fehl, wird der alte Link wiederhergestellt.
+    Andere Fehler werden unveraendert weitergereicht.
+    """
+    try:
+        os.replace(tmp_link, current)
+        return
+    except PermissionError:
+        if not (_IS_WINDOWS and current.is_symlink()):
+            raise
+    old_target = os.readlink(current)
+    try:
+        os.unlink(current)
+    except OSError:
+        # Je nach Python-/Windows-Version laesst sich ein Verzeichnis-Symlink
+        # nur per rmdir entfernen. Niemals einen echten Ordner anfassen.
+        if not (_IS_WINDOWS and current.is_symlink()):
+            raise
+        os.rmdir(current)
+    try:
+        os.replace(tmp_link, current)
+    except OSError:
+        try:
+            os.symlink(old_target, current)
+        except OSError:
+            pass
+        raise
+
+
 class HybridRetriever:
     """Hybrid BM25 + Vector search with RRF and source-tier boosting."""
 
@@ -2299,7 +2338,7 @@ class HybridRetriever:
 
                 tmp_link = self._index_dir / f".current.tmp-{uniq}"
                 os.symlink(gen_name, tmp_link)
-                os.replace(tmp_link, self._index_dir / "current")
+                _swap_current_link(tmp_link, self._index_dir / "current")
                 tmp_link = None
                 self._fsync_dir(self._index_dir)
 

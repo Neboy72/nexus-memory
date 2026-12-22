@@ -489,6 +489,71 @@ def test_cache_generations_manifest_hash_mismatch_fallback(tmp_path, caplog):
     )
 
 
+def test_windows_current_swap_fallback_replaces_existing_symlink(tmp_path, monkeypatch):
+    """Windows: os.replace scheitert am existierenden Verzeichnis-Symlink.
+
+    Dann muss der alte Link entfernt und der neue umbenannt werden, damit die
+    zweite Generation wirklich als ``current`` aktiv wird (WinError 5).
+    """
+    r = _retriever(tmp_path, "cache")
+    ids, texts = _corpus(20)
+    r.index_from_texts(texts, ids)
+    assert r._save_bm25_cache() is True
+
+    base = tmp_path / "cache"
+    gen1 = os.readlink(base / "current")
+    monkeypatch.setattr(retrieval, "_IS_WINDOWS", True)
+    orig_replace = os.replace
+
+    def windows_replace(src, dst, *args, **kwargs):
+        if Path(dst).name == "current" and Path(dst).is_symlink():
+            raise PermissionError(13, "Access is denied", str(dst))
+        return orig_replace(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(os, "replace", windows_replace)
+    r.update_index([("wneu-1", "warmwasser speicher neu")])
+    assert r._flush_bm25(timeout=5.0) is True
+    monkeypatch.setattr(os, "replace", orig_replace)
+
+    gen2 = os.readlink(base / "current")
+    assert gen2 != gen1
+    assert (base / "current").is_symlink()
+    r2 = _retriever(tmp_path, "cache")
+    assert r2._load_bm25_cache() is True
+    assert "wneu-1" in r2._ids
+    hits = r2.search_bm25("warmwasser speicher", top_k=3)
+    assert hits and hits[0]["id"] == "wneu-1"
+
+
+def test_windows_current_swap_failure_restores_previous_symlink(tmp_path, monkeypatch):
+    """Scheitert auch das Umbenennen nach dem Entfernen, bleibt der alte Link."""
+    r = _retriever(tmp_path, "cache")
+    r.index_from_texts(["a kessel buderus"], ["a"])
+    assert r._save_bm25_cache() is True
+    base = tmp_path / "cache"
+    gen1 = os.readlink(base / "current")
+    monkeypatch.setattr(retrieval, "_IS_WINDOWS", True)
+    orig_replace = os.replace
+
+    def windows_replace_then_fail(src, dst, *args, **kwargs):
+        if Path(dst).name == "current":
+            if Path(dst).is_symlink():
+                raise PermissionError(13, "Access is denied", str(dst))
+            raise OSError("simulierter Abbruch nach dem Entfernen")
+        return orig_replace(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(os, "replace", windows_replace_then_fail)
+    r.update_index([("b", "b waermepumpe nordlicht")])
+    assert r._save_bm25_cache() is False
+    monkeypatch.setattr(os, "replace", orig_replace)
+
+    assert (base / "current").is_symlink()
+    assert os.readlink(base / "current") == gen1
+    r2 = _retriever(tmp_path, "cache")
+    assert r2._load_bm25_cache() is True
+    assert r2._ids == ["a"]
+
+
 def test_interrupted_current_swap_keeps_previous_generation(tmp_path, monkeypatch):
     r = _retriever(tmp_path, "cache")
     r.index_from_texts(["a kessel buderus"], ["a"])
