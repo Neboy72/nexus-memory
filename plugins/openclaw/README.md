@@ -478,6 +478,42 @@ Once installed and configured, the plugin works automatically:
 
 - **Auto-Capture** (`agent_end` event) — After every successful AI turn, the last conversation turn (user + assistant messages) is embedded and stored in Qdrant. Automated triggers (exec-event, cron-event, heartbeat) are skipped. Previously injected context tags are cleaned from the capture.
 
+### Capture retry queue limits (0.22.103)
+
+Failed Auto-Captures wait in `~/.openclaw/workspace/data/capture-retry-queue.jsonl`
+and are drained on the next successful capture. The queue is hard-bounded
+(ClawHub 0.22.102, CWE-400):
+
+- **Count and bytes:** at most `200` entries and `2 MiB` total (`MAX_QUEUE`,
+  `MAX_QUEUE_BYTES`), enforced before every append and on every rewrite. On
+  overflow the **oldest** entries are dropped (ring policy); the newest capture
+  is kept.
+- **Single capture:** a serialized entry larger than `64 KiB` (`MAX_ENTRY_BYTES`)
+  is rejected (never truncated) with a warning; no conversation content is logged.
+- **Retention:** entries older than **7 days** (`QUEUE_TTL_MS`, stored as
+  `queuedAt`) are expired and removed; they are never restored.
+- **Streaming and serialization:** reads are asynchronous and streamed with a
+  bounded line size and a newest-wins ring (never a synchronous read of the whole
+  backlog). All mutations (`enqueue`, `drain`, `trim`, `removeQueuedCaptures`,
+  `writeQueue`) are serialized by an in-process mutex plus a cross-process lock
+  file (`capture-retry-queue.jsonl.lock`) and atomic temp-file + rename writes.
+  Concurrent enqueues during a drain survive; the drain re-reads under the lock
+  and removes only restored/rejected ids.
+- **Drain budget:** one drain call restores at most `20` entries / `256 KiB` per
+  call and stops starting new entries after a `1.5 s` time budget. Permanent
+  write-gate rejections (4xx) leave the queue; transient failures keep the entry
+  and trigger exponential backoff (`1 s`, doubling, capped at `5 min`) until a
+  successful drain resets it.
+- **Per-channel rate limit:** during an outage a channel may enqueue at most `30`
+  failed captures per `60 s`; further failures are dropped with a warning (no
+  content in logs). Health warnings report queue count, bytes, oldest-entry age
+  and repeated drain failures.
+
+Tests: `test-capture-queue-limits.mjs` (limits, oversized captures, retention,
+exact trim, drain budget/backoff, concurrency, rate limit, disk errors, logs),
+`test-capture-retry-queue.mjs` (end-to-end capture/drain), and
+`test-forget-queue-cleanup.mjs` (deleted memories do not reappear).
+
 ## AI Tools
 
 The AI uses these tools autonomously:

@@ -10,17 +10,13 @@ import assert from "node:assert"
 import { readFileSync, writeFileSync, unlinkSync, existsSync, mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { fileURLToPath } from "node:url"
+import { register } from "node:module"
+// 0.22.103: source test (typebox loader) instead of requiring a prebuilt
+// dist/index.js — the K16 source checkout has no node_modules/dist build.
+register("./_typebox-test-loader.mjs", import.meta.url)
 // H3/H4: Direkt-Import der lokalen Quelle (Node type-stripping, kein Build nötig).
 import { enqueueCapture, readQueue, writeQueue, drainQueue, queueSize } from "./hooks/capture-retry-queue.ts"
 import { buildCaptureHandler } from "./hooks/capture.ts"
-
-// T1: Pfad relativ zum Test-File (nicht machine-specific hardcoded) → portabel.
-const DIST_ENTRY = fileURLToPath(new URL("./dist/index.js", import.meta.url))
-if (!existsSync(DIST_ENTRY)) {
-  console.error("dist/index.js fehlt — erst `npm run build` im plugins/openclaw-Verzeichnis ausführen.")
-  process.exit(1)
-}
 
 // T4/W27: Sandbox-Queue — der Test setzt NEXUS_CAPTURE_QUEUE_FILE, bevor
 // irgendeine Queue-Funktion läuft (queueFile() löst zur Call-Zeit auf).
@@ -96,7 +92,7 @@ let failed = 0
 const t = (name, fn) => Promise.resolve().then(fn).then(() => console.log("PASS ", name)).catch((e) => { failed++; console.log("FAIL ", name, "—", e?.stack ?? String(e)) })
 
 try {
-mod = await import(DIST_ENTRY)
+mod = await import("./index.ts")
 await mod.default.register(mockApi)
 captureHandler = handlers["agent_end"]?.[0]
 assert.ok(captureHandler, "agent_end (capture) muss registriert sein")
@@ -164,24 +160,24 @@ try {
       JSON.stringify(goodA) + "\n" + '{"id":"corrupt' + "\n" + JSON.stringify(goodB) + "\n",
       "utf8",
     )
-    const entries = readQueue()
+    const entries = await readQueue()
     assert.strictEqual(entries.length, 2, `2 gute Einträge erwartet, bekam ${entries.length}`)
     assert.deepStrictEqual(entries.map((e) => e.id), ["a", "b"])
   })
 
   await t("H4: korrupte Zeile fällt beim nächsten writeQueue raus", async () => {
-    writeQueue(readQueue())
+    await writeQueue(await readQueue())
     assert.ok(!readFileSync(QUEUE, "utf8").includes("corrupt"), "korrupte Zeile muss weg sein")
-    assert.strictEqual(readQueue().length, 2, "gute Einträge bleiben erhalten")
+    assert.strictEqual((await readQueue()).length, 2, "gute Einträge bleiben erhalten")
   })
 
   // ── H3: enqueue ist append-only (single-writer), drain holt beide ──
   await t("H3: zwei enqueue → drain stellt beide wieder her, Queue danach leer", async () => {
-    writeQueue([]) // saubere Queue
-    enqueueCapture({ id: "id-1", text: "eins", payload: { scope: "default" } })
-    enqueueCapture({ id: "id-2", text: "zwei", payload: { scope: "default" } })
-    // Append-only: KEIN Rewrite in enqueue → beide Einträge müssen erhalten sein.
-    assert.deepStrictEqual(readQueue().map((e) => e.id), ["id-1", "id-2"])
+    await writeQueue([]) // saubere Queue
+    await enqueueCapture({ id: "id-1", text: "eins", payload: { scope: "default" } })
+    await enqueueCapture({ id: "id-2", text: "zwei", payload: { scope: "default" } })
+    // Beide Einträge unter den Grenzen müssen erhalten sein.
+    assert.deepStrictEqual((await readQueue()).map((e) => e.id), ["id-1", "id-2"])
 
     const restored = []
     const n = await drainQueue(
@@ -190,29 +186,37 @@ try {
     )
     assert.strictEqual(n, 2, `drain muss 2 wiederherstellen, war ${n}`)
     assert.deepStrictEqual(restored.sort(), ["id-1", "id-2"])
-    assert.strictEqual(queueSize(), 0, "Queue muss nach drain leer sein (single-writer)")
+    assert.strictEqual(await queueSize(), 0, "Queue muss nach drain leer sein (single-writer)")
   })
 
-  // ── H5: Requeue darf ID + inferred Scope nicht verlieren ──
-  await t("H5: Requeue nutzt dieselbe ID UND den inferierten Scope", async () => {
-    writeQueue([])
+  // ── H5: Requeue darf ID + eigenen Scope nicht verlieren ──
+  // 15.11.2026 (dokumentiert in capture.ts / test_wave26 TestNr500): der Scope
+  // wird NICHT mehr aus Centroiden geraten, sondern ist der eigene Bundle
+  // (`scopeBundle(cfg)`, Default "openclaw"). H5 prüft deshalb denselben
+  // Erhaltungsvertrag mit dem bewusst geänderten Scope-Wert.
+  await t("H5: Requeue nutzt dieselbe ID UND denselben eigenen Scope (kein Centroid-Raten)", async () => {
+    await writeQueue([])
     const seenIds = []
     const embedder = { embed: async () => [1, 0, 0] }
     const qdrant = { upsert: async (id) => { seenIds.push(id); throw new Error("storage down") } }
-    const centroidCache = { get: async () => ({ work: [1, 0, 0] }) } // klarer Match → scope "work"
-    const handler = buildCaptureHandler(embedder, qdrant, { accessLevel: "private" }, centroidCache)
+    const centroidCache = { get: async () => ({ work: [1, 0, 0] }) } // darf NICHT zu scope "work" führen
+    const cfg = { accessLevel: "private" }
+    const { scopeBundle } = await import("./lib/qdrant-client.ts")
+    const expectedScope = scopeBundle(cfg)
+    const handler = buildCaptureHandler(embedder, qdrant, cfg, centroidCache)
     await handler(
       { success: true, messages: [{ role: "user", content: "Wichtige Erinnerung: Requeue-ID-und-Scope-Test" }] },
       { trigger: "user", messageProvider: "telegram", groupId: null },
     )
-    const q = readQueue()
+    const q = await readQueue()
     assert.strictEqual(q.length, 1, "genau ein Queue-Eintrag erwartet")
     assert.strictEqual(q[0].id, seenIds[0], "Requeue muss dieselbe ID nutzen (kein Doppel-Speicher)")
-    assert.strictEqual(q[0].payload.scope, "work", `inferierter Scope erwartet, bekam ${q[0].payload.scope}`)
+    assert.strictEqual(q[0].payload.scope, expectedScope, `eigener Scope ${expectedScope} erwartet, bekam ${q[0].payload.scope}`)
+    assert.notStrictEqual(q[0].payload.scope, "work", "Centroid-Scope darf nicht geraten werden")
   })
   // ── Abweisung ist ein Urteil, kein Ausfall (10.11.2026) ──
   await t("422-Abweisung landet NICHT in der Warteschlange", async () => {
-    writeQueue([])
+    await writeQueue([])
     const { WriteGateRejected } = await import("./lib/write-gate.ts")
     const embedder = { embed: async () => [1, 0, 0] }
     const writer = {
@@ -227,20 +231,20 @@ try {
       { success: true, messages: [{ role: "user", content: "Ein Text den das Tor abweisen wird" }] },
       { trigger: "user", messageProvider: "telegram", groupId: null },
     )
-    assert.strictEqual(queueSize(), 0, "eine Abweisung darf nie erneut versucht werden")
+    assert.strictEqual(await queueSize(), 0, "eine Abweisung darf nie erneut versucht werden")
   })
 
   await t("drainQueue wirft abgewiesene Eintraege raus statt sie ewig zu wiederholen", async () => {
-    writeQueue([])
+    await writeQueue([])
     const { WriteGateRejected } = await import("./lib/write-gate.ts")
-    enqueueCapture({ id: "abgewiesen", text: "abgewiesen", payload: { scope: "default" } })
+    await enqueueCapture({ id: "abgewiesen", text: "abgewiesen", payload: { scope: "default" } })
     const restored = await drainQueue(
       async () => { throw new WriteGateRejected("rejected", 422) },
       async () => [0.1],
       (err) => err instanceof WriteGateRejected,
     )
     assert.strictEqual(restored, 0)
-    assert.strictEqual(queueSize(), 0, "der abgewiesene Eintrag muss aus der Queue fallen")
+    assert.strictEqual(await queueSize(), 0, "der abgewiesene Eintrag muss aus der Queue fallen")
   })
 } finally {
   // T3: Mock IMMER restaurieren (läuft vor dem finalen process.exit).

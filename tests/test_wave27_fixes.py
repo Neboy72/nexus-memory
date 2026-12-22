@@ -473,7 +473,8 @@ class TestW27InstallAccessLevel:
 class TestW27QueueStaleSnapshot:
     def test_source_rereads_before_rewrite(self):
         src = _read("plugins/openclaw/hooks/capture-retry-queue.ts")
-        assert "const fresh = readQueue()" in src
+        # 0.22.103: drain liest unter dem Queue-Lock frisch nach (streamend).
+        assert "const fresh = await snapshotQueue(now)" in src
         assert "restoredIds.size" in src
         # the stale-snapshot rewrite is gone
         assert "entries.length - kept.length" not in src
@@ -483,7 +484,7 @@ class TestW27QueueStaleSnapshot:
         assert "NEXUS_CAPTURE_QUEUE_FILE" in src
         assert "export function queueFile()" in src
         # no direct QUEUE_FILE usage left in the io functions
-        body = src[src.index("export function enqueueCapture"):]
+        body = src[src.index("export async function enqueueCapture"):]
         assert re.search(r"QUEUE_FILE\b", body) is None
 
 

@@ -94,7 +94,9 @@ class TestNr501UnreachableCatch:
 
     def test_behavior_enqueue_self_guarded(self):
         src = _read("plugins/openclaw/hooks/capture-retry-queue.ts")
-        idx = src.index("export function enqueueCapture")
+        # 0.22.103: enqueueCapture ist async (Datei-I/O über fs/promises),
+        # fängt Fehler aber weiterhin selbst ab.
+        idx = src.index("export async function enqueueCapture")
         seg = src[idx:src.index("\n}", idx)]
         assert "try {" in seg
         assert "log.error" in seg

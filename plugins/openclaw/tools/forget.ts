@@ -248,7 +248,7 @@ export function registerForgetTool(
             // back on the next drain. Drop it here; never fails the delete.
             const queuedText =
               (existing.payload as Record<string, unknown> | undefined)?.text
-            const dropped = removeQueuedCaptures(
+            const dropped = await removeQueuedCaptures(
               normMemoryId,
               typeof queuedText === "string" ? queuedText : undefined,
             )
@@ -364,7 +364,7 @@ export function registerForgetTool(
 
             // Same queue cleanup as the by-id path — this is the path an agent
             // is most likely to take, so it must not leave a retryable copy.
-            const dropped = removeQueuedCaptures(target.id, target.text)
+            const dropped = await removeQueuedCaptures(target.id, target.text)
             if (dropped > 0) {
               log.info(`forget tool: ${dropped} queued capture(s) removed (id=${target.id})`)
             }

@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto"
+import { createHash, randomUUID } from "node:crypto"
 import { Embedder } from "../lib/embedder.ts"
 import { WriteGateRejected, type MemoryWriter } from "../lib/write-gate.ts"
 import type { NexusConfig } from "../lib/config.ts"
@@ -11,6 +11,47 @@ import { isInteractiveTrigger } from "./trigger.ts"
 import { enqueueCapture, drainQueue } from "./capture-retry-queue.ts"
 
 const SKIPPED_PROVIDERS = ["exec-event", "cron-event", "heartbeat"]
+
+/**
+ * Per-channel retry-enqueue rate limit (ClawHub 0.22.102, CWE-400):
+ * during a dependency outage one channel must not flood the retry queue.
+ * At most CHANNEL_RETRY_LIMIT failed captures per channel are queued per
+ * CHANNEL_RETRY_WINDOW_MS; further failures are dropped with a warning.
+ * In-memory only (bounded to MAX_TRACKED_CHANNELS entries), no content logged.
+ */
+export const CHANNEL_RETRY_LIMIT = 30
+export const CHANNEL_RETRY_WINDOW_MS = 60_000
+const MAX_TRACKED_CHANNELS = 500
+
+function channelKeyOf(ctx: Record<string, unknown>): string {
+  const raw = ctx.channelId ?? ctx.channel ?? "unknown"
+  const key = String(raw).trim().toLowerCase()
+  return key || "unknown"
+}
+
+function channelTag(key: string): string {
+  return createHash("sha256").update(key).digest("hex").slice(0, 8)
+}
+
+function makeChannelRetryLimiter() {
+  const seen = new Map<string, number[]>()
+  return (channel: string, now: number = Date.now()): boolean => {
+    let hits = seen.get(channel)
+    if (!hits) {
+      if (seen.size >= MAX_TRACKED_CHANNELS) {
+        const oldest = seen.keys().next()
+        if (!oldest.done) seen.delete(oldest.value)
+      }
+      hits = []
+      seen.set(channel, hits)
+    }
+    const cutoff = now - CHANNEL_RETRY_WINDOW_MS
+    while (hits.length > 0 && hits[0] <= cutoff) hits.shift()
+    if (hits.length >= CHANNEL_RETRY_LIMIT) return false
+    hits.push(now)
+    return true
+  }
+}
 
 function getLastTurn(messages: unknown[]): unknown[] {
   let lastUserIdx = -1
@@ -34,6 +75,7 @@ export function buildCaptureHandler(
   cfg: NexusConfig,
   centroidCache?: ScopeCentroidCache,
 ) {
+  const allowRetryEnqueue = makeChannelRetryLimiter()
   return async (
     event: Record<string, unknown>,
     ctx: Record<string, unknown>,
@@ -214,7 +256,18 @@ export function buildCaptureHandler(
       log.error("capture failed", err)
       // Retry-Queue (Astra-R6 P1): nichts geht verloren — dieselbe ID + Payload
       // (mit demselben Scope) in die Warteschlange, Drain beim nächsten Versuch.
-      enqueueCapture({ id, text: content, payload })
+      // 0.22.103: per-channel rate limit + bounded async enqueue (CWE-400).
+      const channelKey = channelKeyOf(ctx)
+      if (!allowRetryEnqueue(channelKey)) {
+        log.warn(
+          `capture-retry: per-channel retry rate limit reached — capture not queued (channel=${channelTag(channelKey)}, limit=${CHANNEL_RETRY_LIMIT}/${CHANNEL_RETRY_WINDOW_MS}ms)`,
+        )
+        return
+      }
+      const queued = await enqueueCapture({ id, text: content, payload })
+      if (!queued) {
+        log.warn(`capture-retry: capture not queued (id=${id})`)
+      }
     }
   }
 }

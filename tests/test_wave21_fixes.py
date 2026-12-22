@@ -352,10 +352,17 @@ class TestNr371UnusedType:
 class TestNr373WriteQueueGuarded:
     def test_mkdir_and_finally(self):
         src = _read("plugins/openclaw/hooks/capture-retry-queue.ts")
-        assert "mkdirSync" in src
+        # 0.22.103 (CWE-400): die Queue arbeitet asynchron/streamend statt mit
+        # synchronen Datei-Aufrufen; Rechte und finally-Aufräumen bleiben.
+        assert "mkdir(" in src
         assert "0o700" in src
-        assert "unlinkSync" in src
+        assert "unlink(" in src
         assert "finally" in src
+        for sync_call in ("readFileSync(", "writeFileSync(", "appendFileSync(",
+                          "mkdirSync(", "unlinkSync(", "renameSync("):
+            assert sync_call not in src, (
+                f"0.22.103: Queue darf nicht mehr synchron arbeiten: {sync_call}"
+            )
 
 
 class TestNr374DrainCountBeforePersist:
