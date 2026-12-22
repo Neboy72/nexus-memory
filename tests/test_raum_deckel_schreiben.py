@@ -14,18 +14,25 @@ las das als Absenkung der Vertraulichkeit. Ein Schreibvorgang, der offener
 landet als verlangt, ist eine Offenlegung, die niemand freigegeben hat; deshalb
 jetzt Absage mit ``isError: true`` statt stiller Aenderung.
 
-Der Unterschied zwischen Lesen und Schreiben: die Leseregel ist fail-closed
-(kein frischer Marker -> ``public``), weil Gezeigtes nicht zurueckholbar ist.
-Ein Schreibvorgang lehnt nur bei ``shared === true`` ab — ein unbekannter Raum
-darf weder einen privaten Eintrag oeffentlich machen noch ihn grundlos
-zurueckweisen.
+Der Unterschied zwischen Lesen und Schreiben (0.22.101, ClawHub-Findings):
+- Lesen ist fail-closed: ohne frische, sendergebundene Owner-Beobachtung des
+  provider-/account-qualifizierten Raums gibt es nur ``public``. Die eine
+  Ableitung ist ``evaluateTurnContext`` in ``lib/turn-context.ts``; das Gate
+  liest die Stufe ueber ``toolCallAccessLevel`` aus dem an die Aufruf-ID
+  gebundenen Sitzungs-Marker.
+- Sicherheits-Gate-Antworten sind deterministisch: kein Pre-Action-Recall mehr,
+  ``blockReason`` traegt nur die Gate-Regel, der Allow-Pfad ist ``{}``.
+- Schreiben: ``writeRoomVerdict`` liefert ``none`` (keine Sitzung), ``unknown``
+  (fehlender/alter Marker oder keine frische Owner-Beobachtung), ``shared``
+  (geteilter Raum) oder ``private`` nur bei frischer, sendergebundener
+  Owner-Beobachtung — nie ``public``.
 
 Geprueft wird (statische Quellpruefung, wie in ``test_wave26_fixes.py``; kein
 Qdrant, kein Netz, kein Embedder):
 
-1. ``plugins/openclaw/hooks/pre-tool-gate.ts`` — die Vorab-Erinnerung sucht mit
-   der fuer den RAUM aufgeloesten Stufe, nicht mehr mit ``cfg.accessLevel``.
-   Ihre Treffer landen in ``blockReason``, also im Klartext.
+1. ``plugins/openclaw/hooks/pre-tool-gate.ts`` — kein Pre-Action-Recall, keine
+   eigene Stufen-Ableitung; die Stufe kommt aus ``toolCallAccessLevel`` und
+   ``blockReason`` enthaelt nur die Gate-Regel.
 2. ``plugins/openclaw/tools/store.ts`` lehnt ab, statt zu senken;
    ``hooks/capture.ts`` deckelt weiter die KONFIGURIERTE Stufe (dort gibt es
    keine angeforderte Stufe, also auch nichts abzulehnen).
@@ -72,95 +79,163 @@ def _slice(src: str, start: str, end: str, *, rel: str = "") -> str:
 
 
 class TestReadPathUsesTheRoomLevel:
-    """1. pre-tool-gate.ts: die Vorab-Erinnerung liest mit der Raumstufe."""
+    """1. pre-tool-gate.ts: keine Vorab-Erinnerung, Stufe aus der einen Ableitung."""
 
     def test_the_search_call_has_no_configured_level_any_more(self):
         src = _read(PRE_TOOL_GATE)
-        body = _slice(src, "async function preActionRecall", "// ── Main Hook Handler",
-                      rel=PRE_TOOL_GATE)
 
-        assert "qdrantClient.search(queryVector, NEXUS_QUERY_LIMIT, accessLevel)" in body, (
-            "preActionRecall muss die uebergebene (raum-aufgeloeste) Stufe an "
-            "qdrantClient.search geben — Treffer landen in blockReason, also in "
-            "Text, den das Modell wiedergibt."
+        # ClawHub 0.22.101, finding 3: der Pre-Action-Recall ist entfernt.
+        # Sicherheits-Gate-Antworten sind deterministisch und tragen keine
+        # abgerufenen Memories und keine Folge-Anweisung.
+        for forbidden in ("preActionRecall",
+                          "recallContext",
+                          "extractRecallQuery",
+                          "RECALL_KEYWORDS",
+                          "NEXUS_QUERY_LIMIT",
+                          "NUTZE diesen Kontext",
+                          "VORBEREITUNG-GATE"):
+            assert forbidden not in src, (
+                f"pre-tool-gate.ts darf {forbidden!r} nicht mehr enthalten: "
+                "kein Pre-Action-Recall mehr in Sicherheits-Gate-Antworten."
+            )
+        assert "qdrantClient.search(" not in src and "embedder.embed(" not in src, (
+            "das Gate darf weder suchen noch einbetten — keine Memory-Treffer in "
+            "blockReason."
         )
-        assert "cfg.accessLevel" not in body, (
-            "preActionRecall darf cfg.accessLevel nicht mehr lesen: in einem "
-            "geteilten Raum wuerden so private Auszuege in blockReason landen."
+
+        # Plan-Block: blockReason traegt ausschliesslich die Plan-Regel.
+        plan = _slice(src, "// ── 2. PLAN-ZWANG", "// ── 3. ALLOW",
+                      rel=PRE_TOOL_GATE)
+        assert "block: true" in plan and "blockReason: reason" in plan, (
+            "der Plan-Block muss deterministisch mit block/blockReason antworten."
+        )
+        assert "PLAN GATE: this non-trivial action needs a plan lock." in plan, (
+            "blockReason muss die Plan-Regel selbst tragen."
+        )
+        assert "NUTZE" not in plan and "VORBEREITUNG" not in plan, (
+            "der Plan-Block darf keine Anweisung aus abgerufenen Memories tragen."
+        )
+
+        # Allow-Pfad bleibt exakt {}
+        allow = src[src.index("// ── 3. ALLOW"):]
+        assert "return {}" in allow, "der Allow-Pfad muss {} zurueckgeben."
+        assert "blockReason:" not in allow and "block: true" not in allow, (
+            "der Allow-Pfad darf weder block noch blockReason tragen."
         )
 
     def test_the_level_is_resolved_with_the_same_rule_as_recall(self):
         src = _read(PRE_TOOL_GATE)
-        block = _slice(src, "// ── Level of THIS turn", "// ── 3. PLAN-ZWANG",
+        block = _slice(src, "// ── Level of THIS turn", "// ── 1b. PROTECTION RULES",
                        rel=PRE_TOOL_GATE)
 
-        # Dieselben Helfer und dieselbe Regel wie hooks/recall.ts — kein
-        # zweiter Rechenweg, keine neue Funktion mit gleicher Aufgabe.
-        assert "roomKeyOf({" in block, (
-            "der Raumname muss ueber roomKeyOf(...) aus lib/room-state.ts kommen "
-            "(gleiche Schluessel wie in hooks/recall.ts)."
+        # Die Bindung an die Aufruf-ID traegt Session und Requester-Identitaet.
+        assert "bindToolSession(event.toolCallId, ctx?.sessionKey, toolIdentityOf(ctx))" in src, (
+            "das Gate muss die Aufruf-ID an Session und Requester-Identitaet "
+            "binden, bevor es die Stufe liest."
         )
-        assert "isRoomShared(" in block, (
-            "das Raumurteil muss isRoomShared(...) aus lib/room-state.ts sein."
+        # Die Stufe kommt aus dem an die Aufruf-ID gebundenen Marker; keine
+        # eigene resolveReadLevel-Ableitung mehr im Gate.
+        assert "toolCallAccessLevel(cfg.accessLevel, event.toolCallId)" in block, (
+            "turnLevel muss toolCallAccessLevel(cfg.accessLevel, event.toolCallId) "
+            "nutzen — dieselbe Regel wie die Tools, gebunden an diese Aufruf-ID."
         )
-        # Die eine Leseregel aus lib/turn-context.ts mit ALLEN fuenf Argumenten:
-        # Gruppen-Turn, Raumurteil, Konfiguration, Raum-Freigabe, Besitzer.
-        # Faellt eines davon weg, faellt still eine Schutzbedingung aus.
-        level_call = _slice(block, "cachedLevel = resolveReadLevel(", "return cachedLevel",
-                            rel=PRE_TOOL_GATE)
-        for arg in ("isGroupTurn,",
-                    "isRoomShared(roomKey),",
-                    "cfg.accessLevel,",
-                    "isRoomApproved(cfg.privateRooms, roomKey),",
-                    "hasKnownOwner(cfg, resolveOwnerStateDir()),"):
-            assert arg in level_call, (
-                f"die Stufe muss ueber resolveReadLevel(...) aus "
-                f"lib/turn-context.ts aufgeloest werden — Argument fehlt: {arg!r}"
+        for own_derivation in ("resolveReadLevel(",
+                               "roomKeyOf(",
+                               "isRoomShared(",
+                               "isRoomApproved(",
+                               "hasKnownOwner(",
+                               "evaluateTurnContext("):
+            assert own_derivation not in src, (
+                f"pre-tool-gate.ts darf keine eigene Stufen-Ableitung mehr "
+                f"haben — gefunden: {own_derivation!r}. Die eine Ableitung ist "
+                "evaluateTurnContext in lib/turn-context.ts."
             )
-        assert "preActionRecall(embedder, qdrantClient, effectiveAccessLevel, recallQuery)" in block, (
-            "die aufgeloeste Stufe muss an preActionRecall durchgereicht werden."
+        assert "from \"../lib/turn-context.ts\"" in src, (
+            "das Gate muss die Regel aus lib/turn-context.ts importieren."
         )
+        for imported in ("bindToolSession", "toolCallAccessLevel"):
+            assert imported in src, f"Import fehlt: {imported}"
 
     def test_recall_resolves_the_level_with_all_five_arguments(self):
-        """Das Gegenstueck in ``hooks/recall.ts``.
+        """Das Gegenstueck in ``hooks/recall.ts`` und die Regel selbst.
 
-        ``pre-tool-gate.ts`` beruft sich ausdruecklich auf dieselbe Regel wie
-        ``recall.ts`` — dann muss auch ``recall.ts`` sie mit allen fuenf
-        Argumenten aufrufen. Fehlt ``roomApproved`` oder ``ownerKnown``,
-        greifen die Defaults der Regel (``false`` bzw. ``true``) und damit
-        still eine Schutzbedingung weniger: ein Gruppenraum ohne Freigabe und
-        ein unbekannter Besitzer deckeln dann nicht mehr zuverlaessig auf
-        ``public``.
+        ``evaluateTurnContext`` ist die eine Ableitung; ``recall.ts`` ruft sie
+        auf und schreibt das Ergebnis in den Marker. Die Regel verlangt eine
+        frische Owner-Beobachtung und einen nicht geteilten Raum, Gruppen
+        zusaetzlich die Freigabe. Fehlt eine Bedingung, wird ``public``
+        zurueckgegeben; die Owner-Pruefung darf nicht umgangen werden.
         """
         src = _read(RECALL)
-        block = _slice(src, "const effectiveAccessLevel = resolveReadLevel(",
-                       "// Turn marker for the TOOLS", rel=RECALL)
+        block = _slice(src, "const at = now()", "// Turn marker for the TOOLS",
+                       rel=RECALL)
 
-        # Die eine Leseregel aus lib/turn-context.ts mit ALLEN fuenf Argumenten:
-        # Gruppen-Turn, Raumurteil, Konfiguration, Raum-Freigabe, Besitzer.
-        # Die Argumentliste wird an den Kommas gelesen — ein fehlendes oder
-        # verrutschtes Argument faellt damit auf, und die Meldung nennt das
-        # wirklich fehlende, nicht das letzte ohne Komma.
-        call = _slice(block, "resolveReadLevel(", ")", rel=RECALL)
-        args = [a.strip() for a in call[len("resolveReadLevel("):].split(",") if a.strip()]
-        expected = ["groupCapActive",
-                    "roomShared",
-                    "cfg.accessLevel",
-                    "roomApproved",
-                    "ownerKnown"]
-        missing = [name for name in expected if name not in args]
-        assert args == expected, (
-            f"recall.ts muss die Stufe ueber resolveReadLevel(...) aus "
-            f"lib/turn-context.ts mit allen fuenf Argumenten in dieser "
-            f"Reihenfolge aufloesen — gefunden: {args}. "
-            + (f"Es fehlt: {', '.join(missing)}. " if missing else "")
-            + "Beide letzten Argumente sind Schutzbedingungen: ohne "
-              "'roomApproved' greift die Freigabe eines Gruppenraums nicht "
-              "(Default false), ohne 'ownerKnown' gilt ein unbekannter "
-              "Besitzer als bekannt (Default true). Dann gelten ein "
-              "Gruppenraum ohne Freigabe und ein unbekannter Besitzer nicht "
-              "mehr als 'public', und private Auszuege werden in einem "
-              "geteilten Raum lesbar."
+        assert "const evaluation = evaluateTurnContext(cfg, ctx, at)" in block, (
+            "recall.ts muss die Stufe ueber evaluateTurnContext(cfg, ctx, at) "
+            "aus lib/turn-context.ts ableiten — die eine Regel, kein zweiter "
+            "Rechenweg."
+        )
+        assert "const effectiveAccessLevel = evaluation.level" in block, (
+            "die wirksame Stufe muss aus evaluation.level kommen."
+        )
+        assert "resolveReadLevel(" not in src, (
+            "recall.ts darf resolveReadLevel nicht selbst aufrufen; die "
+            "Ableitung gehoert in evaluateTurnContext."
+        )
+        # cfg.accessLevel darf nicht direkt an die Suche gehen.
+        assert "cfg.accessLevel" not in src, (
+            "recall.ts darf cfg.accessLevel nicht direkt lesen oder an search "
+            "geben: das wuerde die Raum-/Owner-Pruefung umgehen."
+        )
+        search = _slice(src, "const results = await qdrantClient.search(", "\n      )",
+                        rel=RECALL)
+        assert "effectiveAccessLevel" in search, (
+            "die Suche muss die gepruefte effectiveAccessLevel bekommen."
+        )
+        # Der Marker traegt die Beobachtung, damit Tools/Gate sie erneut pruefen.
+        marker = _slice(src, "setTurnContext({", "})", rel=RECALL)
+        for field in ("ownerVerified: evaluation.ownerVerified",
+                      "roomKey: evaluation.roomKey",
+                      "channelId: evaluation.channelId",
+                      "accountId: evaluation.accountId",
+                      "senderId: evaluation.senderId"):
+            assert field in marker, (
+                f"setTurnContext muss {field!r} tragen — sonst fehlt den Tools "
+                "die Identitaets-/Beobachtungsbindung."
+            )
+
+        # Die Regel selbst: frische Owner-Beobachtung + nicht geteilter Raum;
+        # Gruppen zusaetzlich mit Freigabe.
+        turn = _read("plugins/openclaw/lib/turn-context.ts")
+        rule = _slice(turn, "export function resolveReadLevel(", "/** The configuration fields",
+                      rel="lib/turn-context.ts")
+        checks = [
+            'if (ownerVerifiedFresh !== true) return "public"',
+            'if (roomShared !== false) return "public"',
+            'if (isGroupTurn && roomApproved !== true) return "public"',
+            "return cfgAccessLevel",
+        ]
+        positions = []
+        for check in checks:
+            assert check in rule, f"resolveReadLevel-Regel fehlt: {check!r}"
+            positions.append(rule.index(check))
+        assert positions == sorted(positions), (
+            "die Fail-closed-Pruefungen muessen vor der Rueckgabe von "
+            "cfgAccessLevel stehen."
+        )
+        # evaluateTurnContext darf die Owner-Pruefung nicht umgehen.
+        evaluate = _slice(turn, "export function evaluateTurnContext(",
+                          "/**\n * The room's access level for READING via the session marker",
+                          rel="lib/turn-context.ts")
+        assert "getFreshOwnerObservation(roomKey, now, senderId) !== null" in evaluate, (
+            "ownerVerified muss aus einer frischen, sendergebundenen "
+            "Beobachtung kommen."
+        )
+        assert "resolveOwnerIds(cfg, channelId, resolveOwnerStateDir(stateDir))" in evaluate, (
+            "die Owner-IDs muessen plattformbezogen aufgeloest werden."
+        )
+        assert "resolveReadLevel(\n    isGroup," in evaluate and "ownerVerified," in evaluate, (
+            "evaluateTurnContext muss die frische Owner-Beobachtung an "
+            "resolveReadLevel uebergeben."
         )
 
 
@@ -258,15 +333,14 @@ class TestWritePathRejectsInASharedRoom:
         assert 'if (!binding) return "none"' in turn
 
     def test_a_write_without_a_fresh_marker_is_rejected_unless_there_is_no_room(self):
-        """Ohne Raum gilt ``private``; mit Raum und ohne frisches Urteil nicht.
+        """Schreiben ist fail-closed: ``private`` nur mit frischer Owner-Beobachtung.
 
-        Die Gegenprobe zur Leseregel: ``toolAccessLevel`` ist bei fehlendem
-        Marker absichtlich fail-closed ("public"). Fuer einen SCHREIBVORGANG
-        waere das eine Verschlechterung — der Eintrag des Nutzers wuerde
-        oeffentlich, sobald der Turn die TTL ueberschreitet. Ausserdem darf
-        Unbekanntes keinen Schreibvorgang zurueckweisen. ``writeRoomShared``
-        meldet deshalb nur bei ``shared === true`` einen geteilten Raum und
-        veraendert sonst nichts.
+        ``writeRoomVerdict`` liefert vier Antworten, nie ``public``:
+        - ohne Sitzungsschluessel: ``none`` (reiner MCP-Aufrufer, bleibt erlaubt);
+        - mit Sitzung, aber fehlendem/altem Marker: ``unknown`` (Absage);
+        - geteilter Raum: ``shared``;
+        - ``private`` nur bei ``ownerVerified === true``, vorhandenem ``roomKey``
+          und ``isRoomFreshlyOwned(turn.roomKey, now, turn.senderId)``.
         """
         turn = _read("plugins/openclaw/lib/turn-context.ts")
         body = _slice(turn, "export function writeRoomVerdict(", "/** Test seam", rel="lib/turn-context.ts")
@@ -297,11 +371,33 @@ class TestWritePathRejectsInASharedRoom:
         assert "markers.delete(key)" in getter and "return null" in getter, (
             "der abgelaufene Marker muss verworfen werden und als fehlend gelten."
         )
-        # (c) unbekanntes Raumurteil (null) meldet ebenfalls keinen geteilten
-        #     Raum (shared === true ist die einzige wahre Bedingung).
-        assert 'if (turn.shared === true) return "shared"' in body
-        assert 'if (turn.shared === false) return "private"' in body, (
-            "nur ein als eigen beobachteter Raum laesst die Stufe stehen."
+        # (c) das Raumurteil selbst
+        verdict = _slice(turn, "function markerWriteVerdict(", "export function writeRoomVerdict(",
+                         rel="lib/turn-context.ts")
+        assert 'if (turn.shared === true) return "shared"' in verdict, (
+            "der beobachtete geteilte Raum muss shared bleiben."
+        )
+        assert 'if (turn.roomKey && isRoomShared(turn.roomKey) === true) return "shared"' in verdict, (
+            "auch der aktuelle Raumzustand muss geteilte Raeume als shared melden."
+        )
+        assert "turn.ownerVerified === true" in verdict, (
+            "private verlangt ownerVerified === true."
+        )
+        assert "turn.roomKey !== null" in verdict, (
+            "private verlangt einen vorhandenen qualifizierten roomKey."
+        )
+        assert "isRoomFreshlyOwned(turn.roomKey, now, turn.senderId)" in verdict, (
+            "private verlangt eine frische, sendergebundene Owner-Beobachtung."
+        )
+        assert 'return fresh ? "private" : "unknown"' in verdict, (
+            "ohne frische Beobachtung bleibt es unknown, nie private."
+        )
+        assert '"public"' not in verdict, (
+            "writeRoomVerdict darf nie public zurueckgeben."
+        )
+        assert 'if (turn.shared === false) return "private"' not in turn, (
+            "die alte Marker-only-Pruefung (shared === false => private) muss "
+            "weg sein: sie umging die frische Owner-Beobachtung."
         )
 
 
@@ -415,9 +511,12 @@ class TestReadCapsAndCaptureDoNotReject:
 
     def test_the_read_cap_has_no_block_or_throw(self):
         src = _read(PRE_TOOL_GATE)
-        cap = _slice(src, "// Room-capped read level", "recallContext = await preActionRecall",
+        cap = _slice(src, "// ── Level of THIS turn", "// ── 1b. PROTECTION RULES",
                      rel=PRE_TOOL_GATE)
 
+        assert "toolCallAccessLevel(cfg.accessLevel, event.toolCallId)" in cap, (
+            "der Lesepfad liest die Stufe nur ueber toolCallAccessLevel."
+        )
         assert "throw" not in cap
         assert "block: true" not in cap
         assert "isError" not in cap
