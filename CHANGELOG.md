@@ -1,3 +1,11 @@
+## [0.22.100] - 2026-12-22
+
+**OpenClaw guardrail: deletion is recognized by the verb, and protection rules can no longer be forgotten.**
+
+Two medium findings from the ClawHub security scan (AIG scanner 0.2.0) in the OpenClaw plugin. `guardrail_check.ts` recognized `rm` only with `-r` or `-f`; a plain `rm file`, `Remove-Item file`, `del file` and similar commands classified as "Non-destructive action" and skipped the protection rules. Deletion is now recognized by the command verb alone, independent of flags: `rm`, `rmdir`, `rd`, `del`, `erase`, `deltree`, `unlink`, `shred`, `Remove-Item`, `ri`, plus `xargs` with those verbs, `find ... -exec rm`, `git rm`, `git clean` as a git subcommand, and common wrappers (`sudo`, `env`, `command`, `exec`, `nohup`, `time`, `nice`, `timeout`, `bash|sh|zsh|dash -c`, `eval`, leading `FOO=1` assignments, `cmd /c`, `powershell -Command`). Words like `form`, `confirm`, `grep rm` and `git log --grep clean` stay non-destructive. `forget.ts` now refuses to delete memories whose `payload.category` is `"rule"` in both the by-id and the search-then-delete path, re-checking the loaded payload immediately before the delete, and leaves the capture retry queue untouched on refusal. Legacy memories without a category remain ordinary memories. The plan-required gate (`PLAN_REQUIRED_COMMANDS`) is unchanged and still only looks at `rm -r`/`rm -rf`. OpenClaw plugin version bumped to 1.22.100.
+
+Tests: `plugins/openclaw/test-guardrail-delete-forms.mjs` (66 cases) and `plugins/openclaw/test-forget-protection-rules.mjs` (9 cases).
+
 ## [0.22.99] - 2026-12-22
 
 **BM25 cache generations switch cleanly on Windows too.**
