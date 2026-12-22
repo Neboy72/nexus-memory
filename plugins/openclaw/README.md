@@ -447,6 +447,29 @@ than 120 s), or never went through `before_tool_call` reads `public`. It never
 inherits "the level that was seen last", which is what made two parallel
 conversations able to mix up their permissions (ClawHub audit MCP07-3).
 
+### Forgetting requires a verified owner (0.22.102)
+
+`nexus_forget` is restricted to the owner, independent of the read level. A
+memory being visible (`public`, `trusted`, `private`) never authorizes deleting
+it: before any Qdrant lookup, search or delete and before any capture-queue
+cleanup, the tool requires a fresh (max. 120 s), sender-bound, verified owner
+observation of the same provider-/account-qualified, non-shared room. The
+request must be bound to a fresh session marker via `before_tool_call` and the
+requester identity (platform, account, sender) must match that marker.
+
+Fail-closed refusals (`isError: true`, nothing read or deleted) include:
+
+- non-owners and hosts without `senderId` or without a configured owner;
+- group turns with strangers, shared rooms, or a missing room key;
+- unbound, missing, expired or identity-mismatched tool calls;
+- missing or stale owner observations (> 120 s).
+
+Visibility (`access_level`), scope, protection rules (`category: "rule"`) and
+queue cleanup remain additional gates after the owner check. To enable
+deletion, configure `ownerUserIds` as a provider map (e.g.
+`{"telegram": "123456789"}`) and make sure the host supplies `senderId` on the
+message and tool-call hooks (`ctx.senderId` / `ctx.requester.senderId`).
+
 ## How it works
 
 Once installed and configured, the plugin works automatically:

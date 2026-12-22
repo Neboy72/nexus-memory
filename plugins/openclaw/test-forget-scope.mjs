@@ -37,7 +37,7 @@ const t = async (name, fn) => {
 }
 
 /** Tool mit einem Punkt im Speicher; protokolliert, ob gelöscht wurde. */
-function makeTool(payload) {
+function makeTool(payload, { accessLevel = "private" } = {}) {
   let tool
   const deleted = []
   const api = {
@@ -58,7 +58,7 @@ function makeTool(payload) {
     api,
     { embed: async () => [0.1, 0.2] },
     qdrantClient,
-    { collection: "nexus", accessLevel: "private", scope: BUNDLE },
+    { collection: "nexus", accessLevel, scope: BUNDLE },
     "nexus_forget",
   )
   if (!tool) throw new Error("registerForgetTool hat KEIN Tool registriert")
@@ -115,9 +115,16 @@ await t("Bereich in Grossschreibung/Leerzeichen wird normalisiert", async () => 
 })
 
 await t("Stufenpruefung bleibt davor bestehen (public darf private nicht loeschen)", async () => {
-  const { tool, deleted } = makeTool({ text: "privat", access_level: "private", scope: "default" })
-  // Ein Aufruf ohne Session-Bindung liest "public".
-  const res = await tool.execute("ungebunden", { memoryId: "id-privat" })
+  // 0.22.102: Der Owner ist frisch verifiziert und der Aufruf gebunden, aber
+  // die Lesestufe des Aufrufs ist "public": die Sichtbarkeitspruefung bleibt
+  // als zusaetzliches Gate erhalten. (Ein ungebundener Aufruf scheitert schon
+  // am Owner-Gate, nicht mehr an der Stufe.)
+  grantPrivateTurn(SESSION, "call-public")
+  const { tool, deleted } = makeTool(
+    { text: "privat", access_level: "private", scope: "default" },
+    { accessLevel: "public" },
+  )
+  const res = await tool.execute("call-public", { memoryId: "id-privat" })
   assert.strictEqual(res?.isError, true, JSON.stringify(res).slice(0, 200))
   assert.match(text(res), /outside your access level/)
   assert.deepStrictEqual(deleted, [])

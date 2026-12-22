@@ -16,6 +16,7 @@ import { QdrantClient } from "./lib/qdrant-client.ts"
 
 register("./_typebox-test-loader.mjs", import.meta.url)
 const { registerForgetTool } = await import("./tools/forget.ts")
+const { grantPrivateTurn } = await import("./_test-turn-auth.mjs")
 
 let failed = 0
 const t = (name, fn) =>
@@ -75,6 +76,9 @@ globalThis.fetch = realFetch
 // ── forget-Tool reicht den accessLevel aus der Config durch ─────────────────
 
 await t("forget-by-query reicht _cfg.accessLevel an searchByVector", async () => {
+  // 0.22.102: forget verlangt einen frisch verifizierten, gebundenen Owner;
+  // hier zaehlt weiterhin, dass die Konfig-Stufe "public" durchgereicht wird.
+  grantPrivateTurn("searchbyvector-session", "id")
   let tool
   const seen = {}
   const api = { registerTool: (tt) => { tool = tt } }

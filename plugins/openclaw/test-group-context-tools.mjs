@@ -20,7 +20,8 @@
  *  b) kein Merkmal     → `public` (fail-closed)
  *  c) Merkmal > 120 s  → `public` (fail-closed, auch für einen DM-Turn)
  *  d) Direktchat       → `cfg.accessLevel` wie bisher
- *  e) nexus_forget     → Gruppen-Merkmal kappt Suche UND Direkt-Löschung
+ *  e) nexus_forget     → Gruppen-Merkmal wird VOR Suche/Direkt-Löschung abgewiesen
+ *                         (Owner-Gate 0.22.102)
  *  f) Graph-Werkzeuge  → Gruppen-Merkmal kappt find_entities und graph_traverse
  *  g) der Recall-Hook  → setzt das Merkmal (auch in nicht-interaktiven Turns)
  *
@@ -229,12 +230,17 @@ const forgettingClient = () => {
   }
 }
 
-await t("e) Gruppen-Merkmal → forget-by-query sucht nur 'public'", async () => {
+await t("e) Gruppen-Merkmal → forget-by-query wird VOR der Suche abgewiesen", async () => {
   resetTurnContext()
   turn(true)
   const client = forgettingClient()
-  await forgetTool({ client }).execute(CALL, { query: "privater Inhalt" })
-  assert.deepStrictEqual(client.seen.searchByVector, ["public"], "Gruppen-Suche muss public sein")
+  const res = await forgetTool({ client }).execute(CALL, { query: "privater Inhalt" })
+  // 0.22.102: ein Gruppen-Turn ohne verifizierten Owner darf nicht einmal
+  // suchen (die Sichtbarkeitsstufe "public" ist keine Löschberechtigung).
+  assert.strictEqual(res.isError, true, "Gruppen-forget muss isError tragen")
+  assert.match(textOf(res), /only the verified owner/i)
+  assert.deepStrictEqual(client.seen.searchByVector, [], "keine Suche fuer Nicht-Owner")
+  assert.deepStrictEqual(client.seen.deleted, [], "kein delete fuer Nicht-Owner")
 })
 
 await t("e2) Gruppen-Merkmal → Direkt-Löschung einer privaten Erinnerung wird verweigert", async () => {

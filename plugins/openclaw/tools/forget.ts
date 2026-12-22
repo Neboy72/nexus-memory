@@ -5,7 +5,7 @@ import type { QdrantClient } from "../lib/qdrant-client.ts"
 import { scopeBundle, scopeVisible, visibleAccessLevels } from "../lib/qdrant-client.ts"
 import type { NexusConfig } from "../lib/config.ts"
 import { limitText, PREVIEW_MAX } from "../lib/text-preview.ts"
-import { toolCallAccessLevel } from "../lib/turn-context.ts"
+import { toolCallAccessLevel, toolCallOwnerVerified } from "../lib/turn-context.ts"
 import { removeQueuedCaptures } from "../hooks/capture-retry-queue.ts"
 import { log } from "../logger.ts"
 
@@ -51,6 +51,26 @@ function protectionRuleRefusedEnvelope() {
       {
         type: "text" as const,
         text: "Delete refused: protection rules cannot be forgotten.",
+      },
+    ],
+  }
+}
+
+/**
+ * Deletion is an owner action (ClawHub 0.22.102, CWE-862): visibility must
+ * never double as a delete permission. Only a fresh, sender-bound, verified
+ * owner of a non-shared provider-/account-qualified room may forget a memory.
+ * Everything else — no/bad binding, stale marker/observation, identity
+ * mismatch, unverified owner, missing ownerUserIds/senderId — is refused
+ * before any Qdrant lookup, search, delete or queue cleanup.
+ */
+function ownerRequiredRefusedEnvelope() {
+  return {
+    isError: true as const,
+    content: [
+      {
+        type: "text" as const,
+        text: "Delete refused: only the verified owner can forget memories.",
       },
     ],
   }
@@ -102,6 +122,15 @@ export function registerForgetTool(
         const normQuery = typeof query === "string" ? query.trim() : undefined
         const hasMemoryId = typeof normMemoryId === "string" && normMemoryId.length > 0
         const hasQuery = typeof normQuery === "string" && normQuery.length > 0
+
+        // Owner gate FIRST (ClawHub 0.22.102, CWE-862): deletion requires a
+        // fresh, sender-bound, verified owner of a non-shared room, checked
+        // before any Qdrant lookup/search/delete or queue access. The read
+        // level below governs visibility only, never deletion permission.
+        if (!toolCallOwnerVerified(toolCallId)) {
+          log.warn("forget tool: delete refused — requester is not the verified owner")
+          return ownerRequiredRefusedEnvelope()
+        }
 
         // Read level from THIS call's session, not from the config (ClawHub
         // audit 1.22.0, session-bound since 1.22.4): a group turn — and every

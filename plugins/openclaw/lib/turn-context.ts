@@ -429,6 +429,46 @@ export function toolCallAccessLevel(
 }
 
 /**
+ * Owner verification for a destructive TOOL call, independent of the read
+ * level (ClawHub 0.22.102, CWE-862: public visibility must never authorize
+ * deletion). True only when ALL of these hold at call time:
+ *
+ *   - the call id is bound to a session and the binding is fresh
+ *     (< TURN_MARKER_TTL_MS; an expired binding is deleted);
+ *   - the session marker is fresh and its platform/account/sender match the
+ *     bound requester identity (`identityMatches`);
+ *   - the marker was owner-verified, has a provider-qualified room key, and
+ *     that room still has a FRESH, SENDER-BOUND owner observation of the same
+ *     sender (`isRoomFreshlyOwned` re-checks shared === false, the author hash
+ *     and the 120 s observation TTL at call time).
+ *
+ * There is no fallback to cfg.accessLevel and no "public" pass-through: an
+ * unbound/pure MCP call, a stale binding/marker/observation, a mismatched
+ * identity or an unverified owner all return false (fail-closed).
+ */
+export function toolCallOwnerVerified(
+  toolCallId: unknown,
+  now: number = Date.now(),
+): boolean {
+  const callId = normalizeKey(toolCallId)
+  if (!callId) return false
+  const binding = toolSessions.get(callId)
+  if (!binding) return false
+  if (!(now - binding.at < TURN_MARKER_TTL_MS)) {
+    toolSessions.delete(callId)
+    return false
+  }
+  const turn = getTurnContext(binding.sessionKey, now)
+  if (turn === null) return false
+  if (!identityMatches(binding, turn)) return false
+  return (
+    turn.ownerVerified === true &&
+    turn.roomKey !== null &&
+    isRoomFreshlyOwned(turn.roomKey, now, turn.senderId) === true
+  )
+}
+
+/**
  * The write-side room verdict for THIS session — three answers, not two.
  *
  * A write above "public" needs a fresh, sender-bound owner observation of the
