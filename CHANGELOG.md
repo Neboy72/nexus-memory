@@ -1,3 +1,11 @@
+## [0.22.99] - 2026-12-22
+
+**BM25 cache generations switch cleanly on Windows too.**
+
+On Windows, `os.replace` cannot replace an existing `current` symlink to a directory with the next generation's symlink; it fails with `Access is denied` (`WinError 5`). The first generation was written and activated, but later generations were saved without ever becoming current. The cache writer now detects that Windows-specific failure, removes the old link and renames the temporary link into place, restoring the previous link if the rename fails; POSIX keeps the single atomic `os.replace`. The loader already falls back to the newest complete generation when `current` is missing, so the short gap between unlink and rename stays safe. No cache format, search result or memory content changes.
+
+Tests: `tests/test_bm25_async_rebuild.py` (two new tests simulating the Windows behavior).
+
 ## [0.22.98] - 2026-12-22
 
 **BM25 rebuilds reuse per-document tokens (Stufe 2a).**
