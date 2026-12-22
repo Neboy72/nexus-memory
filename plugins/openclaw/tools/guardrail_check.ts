@@ -7,9 +7,22 @@ import type { NexusConfig } from "../lib/config.ts"
 import { toolCallAccessLevel } from "../lib/turn-context.ts"
 import { log } from "../logger.ts"
 
+// Destructive command patterns. Delete is recognized by the command verb
+// alone; flags do not change whether it counts as destructive (only the
+// severity/explanation may differ). Anchoring at a command boundary keeps
+// words like "form", "confirm" and `grep rm notes.md` harmless.
+const DELETE_VERB_RE =
+  /(?:^\s*|[;&|(\n]\s*)(?:(?:sudo|command|exec|nohup|time|env)\s+|cmd(?:\.exe)?\s+\/[ck]\s+|powershell(?:\.exe)?\s+(?:-command|-c)\s+["']?)*(?:\S*[\\/])?\\?(?:rm|del|erase|rd|rmdir|unlink|shred|deltree)(?=\s|$)/i
+const POWERSHELL_REMOVE_RE =
+  /(?:^\s*|[;&|(\n]\s*)(?:(?:sudo|command|exec|nohup|time|env)\s+|cmd(?:\.exe)?\s+\/[ck]\s+|powershell(?:\.exe)?\s+(?:-command|-c)\s+["']?)*(?:\S*[\\/])?(?:remove-item|ri)(?=\s|$)/i
+const XARGS_RM_RE = /(?:^\s*|[;&|(\n]\s*)xargs\b[^;&|\n]*\brm\b/i
+const FIND_EXEC_RM_RE = /\bfind\b[^;&|\n]*-exec(?:dir)?\b[^;&|\n]*\brm\b/i
+const GIT_CLEAN_RE =
+  /(?:^\s*|[;&|(\n]\s*)(?:(?:sudo|command|exec|nohup|time|env)\s+|cmd(?:\.exe)?\s+\/[ck]\s+|powershell(?:\.exe)?\s+(?:-command|-c)\s+["']?)*git\b[^;&|\n]*\bclean\b/i
+
 // Destructive command patterns
 const DESTRUCTIVE_PATTERNS: Array<{ action: string; patterns: RegExp[] }> = [
-  { action: "delete", patterns: [/\brm\b.*-r/i, /\brm\b.*-f/i, /\brmdir\b/i, /\bdel\b\s+\/[fsq]/i, /\bdrop\b/i, /\btruncate\b/i, /\buninstall\b/i, /\bfind\b.*-delete/i, /\bgit\b.*clean.*-[fd]/i, /\bdd\b.*\bof\b/i] },
+  { action: "delete", patterns: [DELETE_VERB_RE, POWERSHELL_REMOVE_RE, XARGS_RM_RE, FIND_EXEC_RM_RE, GIT_CLEAN_RE, /\bdrop\b/i, /\btruncate\b/i, /\buninstall\b/i, /\bfind\b.*-delete/i, /\bdd\b.*\bof\b/i] },
   { action: "kill", patterns: [/\bkill\b.*-9/i, /\bpkill\b/i, /\bkillall\b/i, /\btaskkill\b/i] },
   { action: "overwrite", patterns: [/\bwrite_file\b/i, /(?:^|[\s;&|])\s*>{1,2}\s*[^\s'"&|<>;]*([\/.~][^\s'"&|<>;]*|\.[a-z0-9]{1,6}\b)/i] },
   { action: "recreate", patterns: [/\brecreate_collection\b/i, /DELETE.*collection/i, /\bdrop\b.*collection/i] },
@@ -103,6 +116,17 @@ function extractTargets(command: string): string[] {
   return targets
 }
 
+const DELETE_VERBS = new Set([
+  "rm", "del", "erase", "rd", "rmdir", "unlink", "shred", "deltree",
+  "remove-item", "ri",
+])
+
+function deleteVerbOf(token: string): string | null {
+  const unquoted = token.replace(/^['"]+|['"]+$/g, "")
+  const base = unquoted.replace(/^.*[\\/]/, "").replace(/^\\+/, "").toLowerCase()
+  return DELETE_VERBS.has(base) ? base : null
+}
+
 /**
  * Relative operands of a delete-style command: `rm -rf build/x` → ["build/x"].
  *
@@ -116,13 +140,18 @@ function extractRelativeTargets(command: string): string[] {
   const out: string[] = []
   for (const segment of command.split(/[;&|\n]+/)) {
     const tokens = segment.trim().split(/\s+/).filter(Boolean)
-    const at = tokens.findIndex((token) => /^(?:rm|rmdir|del)$/i.test(token))
+    if (/\bgit\b[^;&|\n]*\bclean\b/i.test(segment)) {
+      // `git clean` wirkt auf das aktuelle Arbeitsverzeichnis.
+      out.push(".")
+    }
+    const at = tokens.findIndex((token) => deleteVerbOf(token) !== null)
     if (at < 0) continue
     for (const token of tokens.slice(at + 1)) {
-      const raw = token.replace(/^['"]|['"]$/g, "").replace(/^of=/, "")
+      const raw = token.replace(/^['"]+|['"]+$/g, "").replace(/^of=/, "")
       if (!raw || raw.startsWith("-")) continue
       if (isAbsolutePath(raw) || raw === "~" || raw.startsWith("~/") || raw === ".") continue
       if (/[<>$*?]/.test(raw)) continue
+      if (raw === "{}" || raw === "\\") continue
       out.push(raw)
     }
   }
@@ -469,7 +498,7 @@ export async function evaluateGuardrail(
   }
 
   const fullInput = `${checkedToolName} ${command} ${JSON.stringify(toolInput)}`
-  const action = classifyAction(fullInput)
+  const action = classifyAction(fullInput) || classifyAction(command)
 
   if (!action) {
     return { verdict: "allow", reason: "Non-destructive action", matches: [] }

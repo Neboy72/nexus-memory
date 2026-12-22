@@ -36,6 +36,32 @@ function lookupFailedEnvelope(logPrefix: string, err: unknown) {
   }
 }
 
+/**
+ * Protection rules are ordinary memories with payload.category === "rule".
+ * They must never be removable through the agent's forget tool (ClawHub
+ * finding 0.22.100): otherwise an agent deletes the rule that protects a file
+ * and then deletes the file. Protection status is determined ONLY by the
+ * category, never by the rule's keywords (a rule without a keyword is still
+ * a rule). Legacy points without a category field remain ordinary memories.
+ */
+function protectionRuleRefusedEnvelope() {
+  return {
+    isError: true as const,
+    content: [
+      {
+        type: "text" as const,
+        text: "Delete refused: protection rules cannot be forgotten.",
+      },
+    ],
+  }
+}
+
+function isProtectionRulePayload(
+  payload: Record<string, unknown> | undefined | null,
+): boolean {
+  return payload?.category === "rule"
+}
+
 export function registerForgetTool(
   api: OpenClawPluginApi,
   embedder: Embedder,
@@ -179,6 +205,13 @@ export function registerForgetTool(
               }
             }
 
+            if (isProtectionRulePayload(existingPayload)) {
+              log.warn(
+                `forget tool: delete refused — protection rule (category=rule) id="${normMemoryId}"`,
+              )
+              return protectionRuleRefusedEnvelope()
+            }
+
             await qdrantClient.delete(normMemoryId)
 
             // The queue (ClawHub audit 1.22.0): a capture that failed to store
@@ -250,6 +283,16 @@ export function registerForgetTool(
               }
             }
 
+            // Schutzregeln sind normale Eintraege mit category "rule"; der
+            // Suchtreffer traegt die Kategorie aus mapHit. Fail-closed: ein
+            // Regel-Treffer wird nicht geloescht (auch keine Queue bereinigt).
+            if (target.category === "rule") {
+              log.warn(
+                `forget tool: delete refused — protection rule (category=rule) id="${target.id}"`,
+              )
+              return protectionRuleRefusedEnvelope()
+            }
+
             // OCR-5 (bug low): the query path deleted optimistically —
             // Qdrant's delete is a NO-OP for an unknown id, so a target found
             // by the earlier recall could vanish (or never exist under this
@@ -272,6 +315,18 @@ export function registerForgetTool(
                     },
                   ],
                 }
+              }
+              // Schutz gegen Tausch zwischen Suche und Loeschen: die
+              // Kategorie unmittelbar vor dem finalen Delete erneut am
+              // tatsaechlich geladenen Payload pruefen (sofern vorhanden).
+              if (
+                stillThere.payload &&
+                isProtectionRulePayload(stillThere.payload)
+              ) {
+                log.warn(
+                  `forget tool: delete refused — protection rule (category=rule) id="${target.id}" (re-check)`,
+                )
+                return protectionRuleRefusedEnvelope()
               }
             } catch (verifyErr) {
               return lookupFailedEnvelope("forget tool (by query)", verifyErr)
