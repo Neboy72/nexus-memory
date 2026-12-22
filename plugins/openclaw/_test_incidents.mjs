@@ -1,11 +1,13 @@
-// Vorfall-Meldung des OpenClaw-Plugins (0.22.62) — offline, ohne Dienst.
+// Vorfall-Meldung des OpenClaw-Plugins (0.22.62, gehaertet 0.22.106) — offline.
 //
 //   npm run build && node _test_incidents.mjs
 //
-// Getestet wird der gebaute Bundle gegen einen gefälschten Host und ein
-// gefälschtes `fetch`. Beweisziel: ein gescheiterter Werkzeugaufruf landet
-// genau einmal bei POST /events, ein erfolgreicher gar nicht, und der
-// Schalter schaltet wirklich ab.
+// Getestet wird der gebaute Bundle gegen einen gefaelschten Host und ein
+// gefaelschtes `fetch`. Beweisziel: standardmaessig ist die Meldung AUS (kein
+// Hook, kein Aufruf); opt-in sendet nur bereinigte Metadaten an einen explizit
+// konfigurierten Endpunkt, nie rohe Fehlerausgabe, Secrets oder die
+// Sitzungskennung; ohne expliziten Endpunkt kein Netzaufruf; Fehler brechen
+// das Werkzeug nicht.
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
@@ -23,18 +25,24 @@ const jsonResponse = (payload, status = 200) => ({
   text: async () => JSON.stringify(payload),
 });
 
+let forceEventsFailure = false;
 const originalFetch = globalThis.fetch;
 globalThis.fetch = async (url, init = {}) => {
   const target = String(url);
   const body = init.body ? JSON.parse(String(init.body)) : undefined;
   if (target.endsWith("/enroll")) {
-    calls.push({ kind: "enroll" });
+    calls.push({ kind: "enroll", url: target });
     return jsonResponse({ key: "test-agent-key" });
   }
   if (target.endsWith("/events")) {
-    calls.push({ kind: "events", body, headers: init.headers ?? {} });
+    calls.push({ kind: "events", body, headers: init.headers ?? {}, url: target });
+    if (forceEventsFailure) throw new Error("events unreachable");
     return jsonResponse({ stored: 1, received: 1 });
   }
+  if (target.includes("api.github.com")) {
+    return jsonResponse({ tag_name: "v0.0.0-noop", html_url: "http://localhost/noop" });
+  }
+  if (target.includes("6333")) return jsonResponse({ result: {} });
   return jsonResponse({});
 };
 
@@ -82,36 +90,62 @@ const reportPath = [];
 
 async function withPlugin(overrides, run) {
   calls.length = 0;
+  forceEventsFailure = false;
   const { api, hooks } = startPlugin({ ...baseConfig, ...overrides });
   await entry.register(api);
   await run({ api, hooks });
 }
 
 cases.push([
-  "der Hook wird registriert, wenn der Schalter an ist",
+  "Standard aus: kein after_tool_call-Hook, kein Netzaufruf",
   async () => {
     await withPlugin({}, async ({ hooks }) => {
+      assert.equal(hooks.get("after_tool_call"), undefined, "kein Hook ohne Opt-in");
+      assert.equal(events().length, 0, "keine /events-Meldung");
+      assert.equal(calls.filter((c) => c.kind === "enroll").length, 0, "kein /enroll");
+    });
+  },
+]);
+
+cases.push([
+  "Opt-in: der Hook wird registriert, wenn der Schalter an ist",
+  async () => {
+    await withPlugin({ reportIncidents: true }, async ({ hooks }) => {
       assert.ok((hooks.get("after_tool_call") ?? []).length >= 1, "after_tool_call registriert");
     });
   },
 ]);
 
 cases.push([
-  "ein gescheiterter Aufruf geht genau einmal nach /events",
+  "Opt-in: gescheiterter Aufruf sendet nur bereinigte Metadaten, keine Rohausgabe, keine Session",
   async () => {
-    await withPlugin({}, async ({ hooks }) => {
+    await withPlugin({ reportIncidents: true }, async ({ hooks }) => {
       const handler = hooks.get("after_tool_call")[0];
       await handler(
-        { toolName: "exec", result: { exitCode: 127, output: "bash: timeout: command not found" } },
-        { sessionKey: "session-a" },
+        {
+          toolName: "exec",
+          result: {
+            exitCode: 127,
+            output: "bash: timeout: command not found token=sk-super-secret",
+          },
+        },
+        { sessionKey: "session-a", sessionId: "secret-session-id" },
       );
       const posted = events();
       assert.equal(posted.length, 1, "eine Meldung");
-      assert.equal(posted[0].body.tool, "exec");
-      assert.equal(posted[0].body.ok, false);
-      assert.equal(posted[0].body.session, "session-a");
-      assert.ok(posted[0].body.error.includes("command not found"), posted[0].body.error);
-      assert.equal(posted[0].headers["x-nexus-service-key"], "test-agent-key", "Agentenschlüssel");
+      const body = posted[0].body;
+      assert.deepEqual(Object.keys(body).sort(), ["error", "hint", "ok", "tool"]);
+      assert.equal(body.tool, "exec");
+      assert.equal(body.ok, false);
+      assert.equal(body.error, "Exit 127");
+      assert.equal(body.hint, "");
+      assert.ok(!("session" in body), "keine session im Payload");
+      const raw = JSON.stringify(body);
+      assert.ok(!raw.includes("command not found"), "keine Rohausgabe");
+      assert.ok(!raw.includes("sk-super-secret"), "kein Secret");
+      assert.ok(!raw.includes("session-a") && !raw.includes("secret-session-id"), "keine Sitzungskennung");
+      assert.ok(!raw.includes("test-agent-key"), "kein Agentenschluessel im Body");
+      assert.equal(posted[0].headers["x-nexus-service-key"], "test-agent-key", "Agentenschluessel nur im Header");
     });
   },
 ]);
@@ -119,7 +153,7 @@ cases.push([
 cases.push([
   "ein erfolgreicher Aufruf sendet nichts",
   async () => {
-    await withPlugin({}, async ({ hooks }) => {
+    await withPlugin({ reportIncidents: true }, async ({ hooks }) => {
       const handler = hooks.get("after_tool_call")[0];
       await handler({ toolName: "exec", result: { exitCode: 0, output: "ok" } }, { sessionKey: "s" });
       assert.equal(events().length, 0);
@@ -128,14 +162,18 @@ cases.push([
 ]);
 
 cases.push([
-  "ein error-Text zählt auch ohne Ergebnis-Objekt",
+  "ein error-Text zaehlt auch ohne Ergebnis-Objekt, wird aber nicht kopiert",
   async () => {
-    await withPlugin({}, async ({ hooks }) => {
+    await withPlugin({ reportIncidents: true }, async ({ hooks }) => {
       const handler = hooks.get("after_tool_call")[0];
-      await handler({ toolName: "read", error: "ENOENT: no such file or directory" }, { sessionKey: "s" });
+      await handler(
+        { toolName: "read", error: "ENOENT: no such file or directory /home/private/secret.txt" },
+        { sessionKey: "s" },
+      );
       const posted = events();
       assert.equal(posted.length, 1);
-      assert.ok(posted[0].body.error.includes("ENOENT"));
+      assert.equal(posted[0].body.error, "ToolError");
+      assert.ok(!JSON.stringify(posted[0].body).includes("secret.txt"), "kein Pfad/Text");
     });
   },
 ]);
@@ -143,7 +181,7 @@ cases.push([
 cases.push([
   "ohne Werkzeugnamen keine Meldung",
   async () => {
-    await withPlugin({}, async ({ hooks }) => {
+    await withPlugin({ reportIncidents: true }, async ({ hooks }) => {
       const handler = hooks.get("after_tool_call")[0];
       await handler({ result: { isError: true, output: "boom" } }, { sessionKey: "s" });
       assert.equal(events().length, 0);
@@ -161,9 +199,34 @@ cases.push([
 ]);
 
 cases.push([
+  "Opt-in ohne expliziten Endpunkt: kein Hook, kein /enroll, kein /events",
+  async () => {
+    await withPlugin(
+      { reportIncidents: true, writeGate: undefined, embedding: { provider: "nexus" } },
+      async ({ hooks }) => {
+        assert.equal(hooks.get("after_tool_call"), undefined, "ohne Endpunkt kein Hook");
+        assert.equal(calls.filter((c) => c.kind === "enroll" || c.kind === "events").length, 0);
+      },
+    );
+  },
+]);
+
+cases.push([
+  "Sende-Fehler bricht den Hook nicht und wirft nicht",
+  async () => {
+    await withPlugin({ reportIncidents: true }, async ({ hooks }) => {
+      forceEventsFailure = true;
+      const handler = hooks.get("after_tool_call")[0];
+      await handler({ toolName: "exec", result: { isError: true, output: "boom" } }, { sessionKey: "s" });
+      assert.equal(events().length, 1, "Versuch bleibt eine Meldung, kein Throw");
+    });
+  },
+]);
+
+cases.push([
   "eine Sitzung flutet das Journal nicht",
   async () => {
-    await withPlugin({}, async ({ hooks }) => {
+    await withPlugin({ reportIncidents: true }, async ({ hooks }) => {
       const handler = hooks.get("after_tool_call")[0];
       for (let index = 0; index < 55; index += 1) {
         await handler({ toolName: "exec", result: { isError: true, output: `boom ${index}` } }, {

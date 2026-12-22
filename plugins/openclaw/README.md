@@ -182,7 +182,7 @@ Add to `~/.openclaw/openclaw.json`:
 | `embedding.dimensions` | `number` | provider default | Vector dimensions |
 | `autoRecall` | `boolean` | `true` | Inject relevant memories before every AI turn |
 | `autoCapture` | `boolean` | `true` | Store conversation turns to Qdrant after each AI turn |
-| `reportIncidents` | `boolean` | `true` | Report failed tool calls to the Nexus service (`POST /events`) so the nightly learner sees them; the error text is sent, no prompt content |
+| `reportIncidents` | `boolean` | `false` | Opt-in: report sanitized failed-tool metadata (`POST /events`) to an explicitly configured Nexus endpoint. Off by default; no raw error text, secrets or session id are ever sent (see "Incident reporting") |
 | `maxRecallResults` | `number` | `10` | Max memories injected per turn (1–20) |
 | `accessLevel` | `string` | `private` | Agent access level: `public`, `trusted`, or `private` |
 | `ownerUserIds` | `object` (provider→id) | `{}` | Owner identities as an explicit provider map, e.g. `{"telegram":"123","discord":"456"}`. Only the current platform's id is used; the legacy flat array is ignored with one warning. The only owner source besides an already existing `owner.json`; empty and no file = owner unknown, reads stay `public` (see "Owner") |
@@ -581,6 +581,42 @@ Tests: `test-capture-queue-limits.mjs` (limits, oversized captures, retention,
 exact trim, drain budget/backoff, concurrency, rate limit, disk errors, logs),
 `test-capture-retry-queue.mjs` (end-to-end capture/drain), and
 `test-forget-queue-cleanup.mjs` (deleted memories do not reappear).
+
+### Incident reporting (`reportIncidents`, opt-in, 0.22.106)
+
+**Default: off.** With `reportIncidents` unset (or `false`) the plugin registers
+no `after_tool_call` hook and makes no incident network call, not even
+`POST /enroll`. A gateway that never opts in sends nothing.
+
+To opt in, set `reportIncidents: true` **and** configure an explicit Nexus
+endpoint: either `writeGate.url` or `embedding.baseUrl` together with
+`embedding.provider: "nexus"`. There is no fallback to `http://127.0.0.1:9122`
+and no implicit provider default URL: if neither endpoint is configured, the
+hook is not registered and nothing is sent.
+
+When enabled and sent, the payload is limited to these fields:
+
+- `tool` — sanitized tool name (`A-Za-z0-9_.:-`, max 64 chars);
+- `ok` — always `false`;
+- `error` — a bounded metadata label only: `Exit <code>`, `HTTP Error <code>`,
+  `ErrorClass <code>` (structured error name/code), or the neutral `ToolError`;
+  max 80 chars;
+- `hint` — always empty (`""`).
+
+The serialized JSON body is capped at 512 bytes and rebuilt from allowlisted
+metadata even if a caller passes a larger object. **Never sent:** raw
+`output`/`content`/`message`/error text, environment hints, prompts or memory
+content, session or session ID, agent identity, or the agent key in the JSON
+body (the key is used only in the required `x-nexus-service-key` header for
+`POST /events`). Because no free text is transmitted, there is no regex
+redaction to bypass: tokens, passwords, API keys, URL credentials, emails,
+paths and private excerpts cannot appear in the payload.
+
+A failed enrolment or HTTP request, a timeout, or a malformed event never
+throws into the tool call; it is logged at debug level and dropped. The
+per-session cap of 50 reports still applies (the session key is used only as
+an in-memory bucket key, never sent). Tests: `_test_incidents.mjs` and
+`test-incidents-privacy.mjs`.
 
 ## AI Tools
 

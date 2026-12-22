@@ -130,8 +130,8 @@
       "advanced": true
     },
     "reportIncidents": {
-      "label": "Report failed tool calls",
-      "help": "Sends failed tool calls (with the error text, no prompt content) to the local Nexus service so its nightly learner can find recurring problems. Turn off to keep this harness out of that journal."
+      "label": "Report failed tool calls (opt-in)",
+      "help": "Off by default. When enabled, sends only sanitized failed-tool metadata (tool name, exit code, HTTP status or structured error class; no raw error text, no secrets, no session id) to an explicitly configured Nexus endpoint (writeGate.url or embedding.baseUrl with provider nexus; no localhost fallback)."
     },
     "recallMinScore": {
       "label": "Minimum Recall Score",
@@ -317,8 +317,8 @@
       },
       "reportIncidents": {
         "type": "boolean",
-        "default": true,
-        "description": "Report failed tool calls to the Nexus service (POST /events) so the nightly learner sees them. Default true; off means the store learns nothing from this harness."
+        "default": false,
+        "description": "Opt-in (default false). When true, send sanitized failed-tool metadata (tool name plus exit code / HTTP status / error class only; no raw output, secrets or session id) to an explicitly configured Nexus endpoint (writeGate.url or embedding.baseUrl with provider nexus; no localhost fallback)."
       },
       "recallMinScore": {
         "type": "number",

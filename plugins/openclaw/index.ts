@@ -8,7 +8,7 @@ import { buildCaptureHandler } from "./hooks/capture.ts"
 import { buildMessageReceivedHandler } from "./hooks/room-observer.ts"
 import { buildRecallHandler } from "./hooks/recall.ts"
 import { buildPreToolGateHandler, resolvePlanLockPath } from "./hooks/pre-tool-gate.ts"
-import { buildIncidentHandler } from "./lib/incidents.ts"
+import { buildIncidentHandler, resolveIncidentEndpoint } from "./lib/incidents.ts"
 import { buildThoughtFilterHandler } from "./hooks/thought-filter.ts"
 import { buildCronFormGateHandler } from "./hooks/cron-form-gate.ts"
 import { buildSelfCheckWarningHandler } from "./hooks/self-check-warning.ts"
@@ -280,15 +280,22 @@ export default {
       })`,
     )
 
-    // Vorfall-Meldung (20.11.2026): das naechtliche Lernen haengt an keinem
-    // Harness mehr. Dieser Agent meldet seine gescheiterten Werkzeugaufrufe an
-    // POST /events; Nexus klassifiziert selbst, welcher Fehler wiederkehrt.
-    // Standard an — wer nichts meldet, von dem lernt der Speicher nichts.
+    // Vorfall-Meldung (20.11.2026, gehaertet 0.22.106): das naechtliche
+    // Lernen haengt an keinem Harness mehr. Dieser Agent meldet nur, wenn der
+    // Betreiber es ausdruecklich einschaltet (reportIncidents: true, Default
+    // aus) UND ein Dienst-Endpunkt explizit konfiguriert ist (writeGate.url
+    // oder embedding.baseUrl mit provider "nexus"; kein localhost-Fallback).
+    // Gesendet werden ausschliesslich bereinigte Metadaten (Werkzeugname,
+    // Exit-/HTTP-/Fehlerklasse), nie rohe Fehlerausgabe oder Sitzungskennung.
     if (cfg.reportIncidents) {
-      api.on("after_tool_call", buildIncidentHandler(cfg))
-      log.info("nexus-incidents: after_tool_call hook aktiv (/events)")
+      if (resolveIncidentEndpoint(cfg)) {
+        api.on("after_tool_call", buildIncidentHandler(cfg))
+        log.info("nexus-incidents: after_tool_call hook aktiv (/events, nur bereinigte Metadaten)")
+      } else {
+        log.info("nexus-incidents: an, aber kein expliziter Dienst-Endpunkt konfiguriert — keine Meldungen")
+      }
     } else {
-      log.info("nexus-incidents: aus (reportIncidents=false)")
+      log.info("nexus-incidents: aus (reportIncidents=false, Default)")
     }
 
     // Thought-Filter (29.08.2026): GLM-5.x emittiert CoT als plain text

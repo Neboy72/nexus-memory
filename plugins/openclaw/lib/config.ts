@@ -53,9 +53,10 @@ export type NexusConfig = {
   embedding: EmbeddingConfig
   autoRecall: boolean
   autoCapture: boolean
-  /** Report failed tool calls to the Nexus service (/events) so the nightly
-   *  learner sees them. Default true; off means the store learns nothing
-   *  from this harness. */
+  /** Report sanitized failed-tool metadata to an explicitly configured
+   *  Nexus service (/events) so the nightly learner sees recurring error
+   *  classes. Default false (opt-in, 0.22.106); raw error output, secrets
+   *  and session identifiers are never sent. */
   reportIncidents: boolean
   thoughtFilter: boolean
   maxRecallResults: number
@@ -500,7 +501,7 @@ export function parseConfig(raw: unknown): NexusConfig {
     embedding,
     autoRecall: toBool(cfg.autoRecall, true),
     autoCapture: toBool(cfg.autoCapture, true),
-    reportIncidents: toBool(cfg.reportIncidents, true),
+    reportIncidents: toBool(cfg.reportIncidents, false),
     thoughtFilter: toBool(cfg.thoughtFilter, true),
     maxRecallResults: toClampedInt(cfg.maxRecallResults, 3, 1, 20),
     // Auswahlregel (20.11.2026): Vorgabe wie im Dienst — drei Eintraege aus
