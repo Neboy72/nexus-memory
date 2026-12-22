@@ -11,18 +11,37 @@ import { log } from "../logger.ts"
 // alone; flags do not change whether it counts as destructive (only the
 // severity/explanation may differ). Anchoring at a command boundary keeps
 // words like "form", "confirm" and `grep rm notes.md` harmless.
-const DELETE_VERB_RE =
-  /(?:^\s*|[;&|(\n]\s*)(?:(?:sudo|command|exec|nohup|time|env)\s+|cmd(?:\.exe)?\s+\/[ck]\s+|powershell(?:\.exe)?\s+(?:-command|-c)\s+["']?)*(?:\S*[\\/])?\\?(?:rm|del|erase|rd|rmdir|unlink|shred|deltree)(?=\s|$)/i
-const POWERSHELL_REMOVE_RE =
-  /(?:^\s*|[;&|(\n]\s*)(?:(?:sudo|command|exec|nohup|time|env)\s+|cmd(?:\.exe)?\s+\/[ck]\s+|powershell(?:\.exe)?\s+(?:-command|-c)\s+["']?)*(?:\S*[\\/])?(?:remove-item|ri)(?=\s|$)/i
-const XARGS_RM_RE = /(?:^\s*|[;&|(\n]\s*)xargs\b[^;&|\n]*\brm\b/i
+const CMD_BOUNDARY = String.raw`(?:^\s*|[;&|(\n]\s*)`
+const ENV_ASSIGN_RE = String.raw`[A-Za-z_][A-Za-z0-9_]*=(?:'[^']*'|"[^"]*"|\S*)\s+`
+const SHELL_C_WRAPPER_RE = String.raw`(?:bash|sh|zsh|dash)(?:\.exe)?\s+(?:-[a-zA-Z]+\s+)*-[a-zA-Z]*c\s+["']?`
+const EVAL_WRAPPER_RE = String.raw`eval\s+["']?`
+const CMD_WRAPPER_RE = String.raw`cmd(?:\.exe)?\s+\/[ck]\s+["']?`
+const POWERSHELL_WRAPPER_RE = String.raw`powershell(?:\.exe)?\s+(?:-command|-c)\s+["']?`
+const SUDO_WRAPPER_RE = String.raw`sudo(?:\s+-[a-zA-Z-]+(?:=\S+)?(?:\s+\S+)?)*\s+`
+const ENV_WRAPPER_RE = String.raw`env(?:\s+-[a-zA-Z-]+(?:=\S+)?)*\s+`
+const SIMPLE_WRAPPER_RE = String.raw`(?:command|exec|nohup|time)\s+(?:-\S+\s+)*`
+const NICE_WRAPPER_RE = String.raw`nice(?:\s+-n\s*\d+|\s+-\d+)?\s+`
+const TIMEOUT_WRAPPER_RE = String.raw`timeout\s+(?:(?:-[a-zA-Z-]+(?:=\S+)?|-[a-zA-Z]+\s+\S+)\s+)*\S+\s+`
+const COMMAND_PREFIX =
+  `(?:${[
+    ENV_ASSIGN_RE, SHELL_C_WRAPPER_RE, EVAL_WRAPPER_RE, CMD_WRAPPER_RE,
+    POWERSHELL_WRAPPER_RE, SUDO_WRAPPER_RE, ENV_WRAPPER_RE, SIMPLE_WRAPPER_RE,
+    NICE_WRAPPER_RE, TIMEOUT_WRAPPER_RE,
+  ].join("|")})*`
+const DELETE_VERB_TOKEN = String.raw`(?:\S*[\\/])?\\?(?:rm|del|erase|rd|rmdir|unlink|shred|deltree)(?=\s|$)`
+const POWERSHELL_REMOVE_TOKEN = String.raw`(?:\S*[\\/])?\\?(?:remove-item|ri)(?=\s|$)`
+const ANY_DELETE_VERB_TOKEN = String.raw`(?:\S*[\\/])?\\?(?:rm|del|erase|rd|rmdir|unlink|shred|deltree|remove-item|ri)(?=\s|$)`
+const DELETE_VERB_RE = new RegExp(`${CMD_BOUNDARY}${COMMAND_PREFIX}${DELETE_VERB_TOKEN}`, "i")
+const POWERSHELL_REMOVE_RE = new RegExp(`${CMD_BOUNDARY}${COMMAND_PREFIX}${POWERSHELL_REMOVE_TOKEN}`, "i")
+const XARGS_RM_RE = new RegExp(`${CMD_BOUNDARY}${COMMAND_PREFIX}xargs\\b[^;&|\\n]*?${ANY_DELETE_VERB_TOKEN}`, "i")
 const FIND_EXEC_RM_RE = /\bfind\b[^;&|\n]*-exec(?:dir)?\b[^;&|\n]*\brm\b/i
-const GIT_CLEAN_RE =
-  /(?:^\s*|[;&|(\n]\s*)(?:(?:sudo|command|exec|nohup|time|env)\s+|cmd(?:\.exe)?\s+\/[ck]\s+|powershell(?:\.exe)?\s+(?:-command|-c)\s+["']?)*git\b[^;&|\n]*\bclean\b/i
+const GIT_OPTION_RE = String.raw`(?:-C\s+\S+|-c\s+\S+|--(?:git-dir|work-tree|namespace|exec-path|config-env)(?:=|\s+)\S+|--?[a-zA-Z-]+(?:=\S+)?)`
+const GIT_CLEAN_RE = new RegExp(`${CMD_BOUNDARY}${COMMAND_PREFIX}git(?:\\s+${GIT_OPTION_RE})*\\s+clean\\b`, "i")
+const GIT_RM_RE = new RegExp(`${CMD_BOUNDARY}${COMMAND_PREFIX}git(?:\\s+${GIT_OPTION_RE})*\\s+rm\\b`, "i")
 
 // Destructive command patterns
 const DESTRUCTIVE_PATTERNS: Array<{ action: string; patterns: RegExp[] }> = [
-  { action: "delete", patterns: [DELETE_VERB_RE, POWERSHELL_REMOVE_RE, XARGS_RM_RE, FIND_EXEC_RM_RE, GIT_CLEAN_RE, /\bdrop\b/i, /\btruncate\b/i, /\buninstall\b/i, /\bfind\b.*-delete/i, /\bdd\b.*\bof\b/i] },
+  { action: "delete", patterns: [DELETE_VERB_RE, POWERSHELL_REMOVE_RE, XARGS_RM_RE, FIND_EXEC_RM_RE, GIT_CLEAN_RE, GIT_RM_RE, /\bdrop\b/i, /\btruncate\b/i, /\buninstall\b/i, /\bfind\b.*-delete/i, /\bdd\b.*\bof\b/i] },
   { action: "kill", patterns: [/\bkill\b.*-9/i, /\bpkill\b/i, /\bkillall\b/i, /\btaskkill\b/i] },
   { action: "overwrite", patterns: [/\bwrite_file\b/i, /(?:^|[\s;&|])\s*>{1,2}\s*[^\s'"&|<>;]*([\/.~][^\s'"&|<>;]*|\.[a-z0-9]{1,6}\b)/i] },
   { action: "recreate", patterns: [/\brecreate_collection\b/i, /DELETE.*collection/i, /\bdrop\b.*collection/i] },
@@ -140,7 +159,7 @@ function extractRelativeTargets(command: string): string[] {
   const out: string[] = []
   for (const segment of command.split(/[;&|\n]+/)) {
     const tokens = segment.trim().split(/\s+/).filter(Boolean)
-    if (/\bgit\b[^;&|\n]*\bclean\b/i.test(segment)) {
+    if (GIT_CLEAN_RE.test(segment)) {
       // `git clean` wirkt auf das aktuelle Arbeitsverzeichnis.
       out.push(".")
     }
