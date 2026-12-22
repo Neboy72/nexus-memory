@@ -31,8 +31,13 @@ import {
 } from "../lib/turn-context.ts"
 import {
   PATH_CARRYING_TOOLS,
+  analyzeShellCommand,
+  classifyAction,
   evaluateGuardrail,
   guardrailResponse,
+  matchesFixedProtectedTarget,
+  pathMatches,
+  trustedCwd,
 } from "../tools/guardrail_check.ts"
 import { normalizeId, normalizePlatform } from "../lib/room-state.ts"
 import { log } from "../logger.ts"
@@ -227,6 +232,19 @@ function isProtectedPath(path: string): boolean {
   return PROTECTED_PATHS.some(pp => p.includes(pp.toLowerCase()))
 }
 
+/**
+ * 0.22.104: resolved shell targets are compared with the same parent/child/
+ * wildcard semantics as the rule check (and case-insensitively like the
+ * fixed legacy PROTECTED_PATHS check).
+ */
+function targetHitsFixedProtected(target: string): boolean {
+  if (isProtectedPath(target) || matchesFixedProtectedTarget(target)) return true
+  const lowerTarget = target.toLowerCase()
+  return PROTECTED_PATHS.some((pp) =>
+    pathMatches(lowerTarget, expandHomeLiterals(pp).toLowerCase()),
+  )
+}
+
 // ── Guardrail Checks ─────────────────────────────────────────────
 
 interface GuardrailResult {
@@ -241,7 +259,8 @@ function checkGuardrails(toolName: string, params: Record<string, unknown>): Gua
     // or `KILL ollama` must be lowercased here too — otherwise uppercase
     // commands bypass the guardrail entirely.
     // W29-4: read all command-carrying fields, not only params.command.
-    const command = firstCommand(params).toLowerCase()
+    const rawCommand = firstCommand(params)
+    const command = rawCommand.toLowerCase()
     if (looksLikeRecursiveRm(command)) {
       // W29-3: expand $HOME/${HOME}/~/ literals for the path COMPARISON so
       // `rm -rf $HOME/.openclaw` resolves to the real protected path. The raw
@@ -264,6 +283,32 @@ function checkGuardrails(toolName: string, params: Record<string, unknown>): Gua
       return {
         block: true,
         reason: "BLOCKED: Ollama killen = alle Agenten tot. Erst Nexus Memory lesen, Config-Chain prüfen, the maintainer's GO holen.",
+      }
+    }
+
+    // 0.22.104 (ClawHub: "Shell Expansion Bypasses Protected-Path Deletion
+    // Guardrails"): a literal text comparison misses variables, assignments,
+    // `cd`, substitutions, quoting concatenation, globs and wrappers. Use the
+    // same shell target analysis as evaluateGuardrail and fail closed on
+    // unresolved/missing targets or a resolved fixed protected path.
+    const action = classifyAction(rawCommand)
+    if (action) {
+      const base = trustedCwd(params.cwd)
+      const analysis = analyzeShellCommand(rawCommand, base)
+      if (analysis.targets.some(targetHitsFixedProtected)) {
+        return {
+          block: true,
+          reason: looksLikeRecursiveRm(command)
+            ? "BLOCKED: rm -rf auf einen geschützten Pfad ist verboten. Nie kritische Pfade löschen."
+            : "BLOCKED: destruktive Aktion auf einen geschützten Pfad ist verboten. Nie kritische Pfade löschen.",
+        }
+      }
+      if (analysis.unresolved || analysis.targets.length === 0) {
+        return {
+          block: true,
+          reason:
+            "BLOCKED: destruktive Aktion mit unaufgelöstem oder fehlendem Shell-Ziel ist verboten (fail-closed).",
+        }
       }
     }
   }

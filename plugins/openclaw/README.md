@@ -257,6 +257,38 @@ with a message naming the path, the contract and the validity.
 > suddenly blocked. The lock path moved from a hard-coded developer path to
 > the portable OS temp dir; a previous `lockPath` override is honoured as-is.
 
+### Guardrail shell target resolution (0.22.104)
+
+Destructive shell commands no longer allow just because the raw command text
+contains no recognizable protected path (ClawHub finding "Shell Expansion
+Bypasses Protected-Path Deletion Guardrails"). Both `nexus_guardrail_check`
+and the `before_tool_call` gate now analyze the effective shell target
+fail-closed:
+
+- **Unresolved means not allow:** variables (`$x`, `${x}`), command
+  substitution (`$(...)`, backticks), `cd`/`pushd`/`popd`, shell assignments,
+  quoting concatenation (`.open'claw'`), globs, `xargs`, `eval`, `bash -c`
+  / `sh -c`, `find -delete` / `-exec` and similar wrappers mark the target
+  unresolved (`indeterminate` or `block`, never `allow`).
+- **No target is not allow:** a destructive command without a recognizable
+  target (bare `rm -rf`, bare `unlink`, `kill` without a filesystem target)
+  fails closed, even when the protection rule list is empty.
+- **Fixed protected paths still apply:** `~/.openclaw`, `~/.hermes` and
+  `~/nexus-memory` are enforced for recursive/destructive commands and
+  resolved targets, including `cd` into a protected directory and `rm -rf *`.
+  Rule-store errors or incomplete rule loads continue to block destructive
+  actions.
+- **Literal targets stay usable:** simple relative/absolute paths, `~` and
+  `$HOME`/`${HOME}` still resolve, so `rm -rf /tmp/xyz` or `rm -rf node_modules`
+  remain allowed when no rule protects them. Structured path arguments
+  (`Write`/`Edit` with `file_path`/`notebook_path`) are still checked directly;
+  authorization is enforced at the execution boundary, not left to the model.
+
+Tests: `test-guardrail-shell-resolution.mjs` covers the bypass matrix
+(variables, `cd`, quoting, substitution, wrappers, `find`, case variants,
+`$HOME`/`~`, alternative delete tools, rule-store errors) plus positive literal
+targets; see also the existing guardrail, pre-tool-gate and forget-owner tests.
+
 ### Access Levels
 
 Nexus Memory supports three access levels with hierarchical filtering:

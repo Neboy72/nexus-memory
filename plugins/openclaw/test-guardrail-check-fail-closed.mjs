@@ -57,15 +57,17 @@ await t("nicht-destruktives Kommando bleibt allow trotz Store-Ausfall (reason ge
             `nicht-destruktiv darf nicht in den fail-closed-Pfad laufen: ${out.reason}`)
 })
 
-// F4 (W39): Target-lose destructive Commands short-circuiten VOR der Rule-Load
-// (dokumentierter 'no protected target'-Zweig) — gepinnt statt trivially-passend.
-await t("destruktiv ohne Target short-circuitet vor der Rule-Load (bewusst-so, gepinnt)", async () => {
+// F4 (W39) / 0.22.104: Target-lose destructive Commands sind NICHT mehr allow.
+// Der alte 'no protected target'-Allow-Zweig war der ClawHub-Befund; jetzt
+// laufen die Regeln (fail-closed bei Store-Fehler) und ohne Ziel ist Schluss.
+await t("destruktiv ohne Target → fail-closed (nicht allow), Rule-Load läuft", async () => {
   let storeHit = false
   const tool = makeTool({ scrollFilteredStrict: async () => { storeHit = true; return { points: [], complete: true } } })
   const out = parse(await tool.execute("id", { command: "kill -9 meinprozess" }))
-  assert.strictEqual(storeHit, false, "ohne Target darf die Rule-Load nicht laufen")
-  assert.strictEqual(out.verdict, "allow", `target-los ist allow: ${JSON.stringify(out)}`)
-  assert.ok(/no protected target/i.test(out.reason ?? ""), `Zweig-Text gepinnt: ${out.reason}`)
+  assert.strictEqual(storeHit, true, "die Rule-Load muss auch bei targetlosen destruktiven Commands laufen")
+  assert.notStrictEqual(out.verdict, "allow", `target-los darf nie allow sein: ${JSON.stringify(out)}`)
+  assert.strictEqual(out.verdict, "indeterminate", `erwartet indeterminate: ${JSON.stringify(out)}`)
+  assert.match(out.reason ?? "", /unresolved shell target/i, `Grund nennt das unaufgelöste Ziel: ${out.reason}`)
 })
 
 // F9 (medium): allow-Negativpfad auch mit reason pinnen (exakt der Zweig, nicht Short-circuit)

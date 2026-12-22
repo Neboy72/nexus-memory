@@ -92,13 +92,154 @@ export /**
  */
 const RELATIVE_RULE_PATH_PATTERN = /(?:^|\s)(\.{1,2}\/[\w./-]+|\.[A-Za-z_][\w.-]*)/g
 
-export function classifyAction(command: string): string | null {
+function classifyActionAtDepth(command: string, depth: number): string | null {
   for (const { action, patterns } of DESTRUCTIVE_PATTERNS) {
     for (const pattern of patterns) {
       if (pattern.test(command)) return action
     }
   }
+  // 0.22.104: a destructive command hidden inside `$(...)`, backticks or
+  // process substitution is still destructive at the shell boundary.
+  if (depth < 8) {
+    const subRe = /\$\(([^()]*)\)|`([^`]*)`|[<>]\(([^()]*)\)/g
+    let match: RegExpExecArray | null
+    let checked = 0
+    while ((match = subRe.exec(command)) !== null && checked < 32) {
+      checked++
+      const inner = match[1] ?? match[2] ?? match[3] ?? ""
+      if (inner.trim()) {
+        const nested = classifyActionAtDepth(inner, depth + 1)
+        if (nested) return nested
+      }
+    }
+    // Shell wrapper payloads (`bash -o pipefail -c '...'`, `cmd /c ...`,
+    // `powershell -Command "..."`, `eval ...`), including upper-case flags.
+    const wrapperMatch =
+      /(?:^|[;&|(\n]\s*)(?:bash|sh|zsh|dash|cmd|powershell)(?:\.exe)?\b[^\n;|&]*?\s(?:\/[ck]|-(?:[A-Za-z]*c|command))\b\s*([\s\S]+)$/i.exec(
+        command,
+      )
+    if (wrapperMatch) {
+      let payload = wrapperMatch[1].trim()
+      if (payload.length >= 2 && (payload[0] === "'" || payload[0] === '"')) {
+        const quote = payload[0]
+        const end = payload.indexOf(quote, 1)
+        if (end > 0) payload = payload.slice(1, end)
+      }
+      if (payload.trim()) {
+        const nested = classifyActionAtDepth(payload, depth + 1)
+        if (nested) return nested
+      }
+    }
+    const evalMatch = /(?:^|[;&|(\n]\s*)eval\s+([\s\S]+)$/i.exec(command)
+    if (evalMatch) {
+      let payload = evalMatch[1].trim()
+      if (payload.length >= 2 && (payload[0] === "'" || payload[0] === '"')) {
+        const quote = payload[0]
+        const end = payload.indexOf(quote, 1)
+        if (end > 0) payload = payload.slice(1, end)
+      }
+      if (payload.trim()) {
+        const nested = classifyActionAtDepth(payload, depth + 1)
+        if (nested) return nested
+      }
+    }
+
+    // Quoting/escape-obfuscated command verbs (`r''m`, `\rm`) are resolved
+    // from shell word values instead of the raw text regex.
+    const scanned = scanShellTokens(command)
+    let segmentWords: ShellToken[] = []
+    const segments: ShellToken[][] = []
+    for (const tok of scanned.tokens) {
+      if (
+        tok.kind === "op" &&
+        [";", "&&", "||", "|", "&", "\n", "(", ")", "<("].includes(tok.raw)
+      ) {
+        if (segmentWords.length > 0) segments.push(segmentWords)
+        segmentWords = []
+      } else if (tok.kind === "word") {
+        segmentWords.push(tok)
+      }
+    }
+    if (segmentWords.length > 0) segments.push(segmentWords)
+    const prefixWords = new Set([
+      "sudo", "env", "command", "exec", "nohup", "time", "nice", "timeout",
+      "xargs", "eval", "builtin", "if", "then", "elif", "else", "do", "while",
+      "until", "for",
+    ])
+    for (const words of segments) {
+      let wi = 0
+      while (wi < words.length) {
+        const word = words[wi]
+        const val = word.value
+        if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(word.raw)) {
+          wi++
+          continue
+        }
+        const base = val.replace(/^.*[\\/]/, "").toLowerCase()
+        if (prefixWords.has(base)) {
+          if (base === "timeout") {
+            wi++
+            while (wi < words.length) {
+              const a = words[wi].value
+              if (a.startsWith("-")) {
+                wi += ["-s", "--signal", "-k", "--kill-after"].includes(a) ? 2 : 1
+                continue
+              }
+              wi++ // duration
+              break
+            }
+            continue
+          }
+          if (base === "nice") {
+            wi++
+            while (wi < words.length && words[wi].value.startsWith("-")) {
+              wi += words[wi].value === "-n" ? 2 : 1
+            }
+            continue
+          }
+          if (base === "xargs") {
+            wi++
+            while (wi < words.length && words[wi].value.startsWith("-")) {
+              wi += ["-n", "-P", "-I", "-d", "-L", "-s", "-E", "-a",
+                "--max-args", "--max-procs", "--replace", "--delimiter"].includes(words[wi].value)
+                ? 2
+                : 1
+            }
+            continue
+          }
+          if (base === "sudo") {
+            wi++
+            while (wi < words.length && words[wi].value.startsWith("-")) {
+              wi += ["-u", "--user", "-g", "--group", "-h", "--host", "-p", "--prompt"].includes(words[wi].value)
+                ? 2
+                : 1
+            }
+            continue
+          }
+          if (base === "env") {
+            wi++
+            while (wi < words.length && words[wi].value.startsWith("-")) {
+              wi += ["-u", "--unset", "-C", "--chdir", "-S"].includes(words[wi].value) ? 2 : 1
+            }
+            continue
+          }
+          wi++
+          continue
+        }
+        if (val.startsWith("-") || /^\d+(?:\.\d+)?s?$/.test(val)) {
+          wi++
+          continue
+        }
+        if (deleteVerbOf(base) !== null) return "delete"
+        break
+      }
+    }
+  }
   return null
+}
+
+export function classifyAction(command: string): string | null {
+  return classifyActionAtDepth(command, 0)
 }
 
 /** Expand a leading `~` (bare or `~/...`) to the home directory. */
@@ -110,22 +251,33 @@ function expandHome(path: string): string {
 }
 
 /**
+ * 0.22.104: expand the shell's `$HOME` / `${HOME}` tokens for target
+ * COMPARISON only (never for execution). `$HOMEfoo` is a different variable
+ * and is deliberately not expanded. Other variables/substitutions are handled
+ * fail-closed by the shell analyzer below.
+ */
+function expandShellHomeText(text: string): string {
+  return text.replace(/\$\{HOME\}|\$HOME(?![A-Za-z0-9_])/gi, () => process.env.HOME || "~")
+}
+
+/**
  * Extract candidate destructive targets from a command string.
  *
  * H124: NO length/classic-path guard any more — `~`, `/`, `.` and one-char
- * paths are kept. If a caller ends up with an empty list it still treats the
- * action as allowed (the "no protected target" branch), but these classic
- * targets are now always present in the list.
+ * paths are kept. 0.22.104: `$HOME` / `${HOME}` are expanded for comparison,
+ * and an empty target list is NO longer an allow branch (see
+ * analyzeShellCommand / evaluateGuardrail — missing targets fail closed).
  *
  * Case is preserved (file systems are case-sensitive); `~` is expanded here so
  * the comparison against rule paths happens on concrete paths.
  */
 function extractTargets(command: string): string[] {
+  const expanded = expandShellHomeText(command)
   const targets: string[] = []
   for (const pattern of PATH_PATTERNS) {
     const globalPattern = new RegExp(pattern.source, pattern.flags)
     let match: RegExpExecArray | null
-    while ((match = globalPattern.exec(command)) !== null) {
+    while ((match = globalPattern.exec(expanded)) !== null) {
       // The bare `/` and `.` patterns capture a leading space via `(?:^|\s)`.
       const target = match[0].trim().replace(/^['"]|['"]$/g, "")
       if (!target) continue
@@ -178,18 +330,616 @@ function extractRelativeTargets(command: string): string[] {
 }
 
 /**
+ * 0.22.104 (ClawHub: "Shell Expansion Bypasses Protected-Path Deletion
+ * Guardrails"): shell-aware tokenization for destructive commands.
+ *
+ * A regex over the raw command text is not enough: shell variables,
+ * command/backtick substitution, `cd`, assignments, quoting concatenation
+ * (`.open'claw'`), globs, wrappers (`bash -c`, `eval`, `xargs`) and `find`
+ * change or hide the effective filesystem target. This tokenizer keeps the
+ * literal value AND the suspicious construct flags; anything it cannot prove
+ * to be a plain literal target is marked `unresolved` (fail-closed).
+ */
+interface ShellToken {
+  kind: "word" | "op"
+  raw: string
+  value: string
+  hasVariable: boolean
+  hasCommandSubstitution: boolean
+  hasBacktick: boolean
+  hasGlob: boolean
+  hasBrace: boolean
+  hasEscape: boolean
+  mixedQuoting: boolean
+  unterminated: boolean
+}
+
+interface DollarExpansion {
+  text: string
+  next: number
+  variable: boolean
+  substitution: boolean
+  unterminated?: boolean
+}
+
+function emptyShellToken(kind: "word" | "op", raw: string, value: string): ShellToken {
+  return {
+    kind,
+    raw,
+    value,
+    hasVariable: false,
+    hasCommandSubstitution: false,
+    hasBacktick: false,
+    hasGlob: false,
+    hasBrace: false,
+    hasEscape: false,
+    mixedQuoting: false,
+    unterminated: false,
+  }
+}
+
+function consumeDollar(command: string, start: number): DollarExpansion {
+  const nextChar = command[start + 1] ?? ""
+  if (nextChar === "(") {
+    // Command substitution `$(...)` or arithmetic `$((...))`: consume the
+    // balanced group so its characters do not leak into a literal target.
+    let depth = 0
+    let i = start + 1
+    let closed = false
+    while (i < command.length) {
+      const ch = command[i]
+      if (ch === "\\") {
+        i += 2
+        continue
+      }
+      if (ch === "'") {
+        i++
+        while (i < command.length && command[i] !== "'") i++
+        i++
+        continue
+      }
+      if (ch === '"') {
+        i++
+        while (i < command.length) {
+          if (command[i] === "\\") {
+            i += 2
+            continue
+          }
+          if (command[i] === '"') {
+            i++
+            break
+          }
+          i++
+        }
+        continue
+      }
+      if (ch === "(") depth++
+      else if (ch === ")") {
+        depth--
+        if (depth === 0) {
+          i++
+          closed = true
+          break
+        }
+      }
+      i++
+    }
+    return {
+      text: "",
+      next: i,
+      variable: true,
+      substitution: true,
+      unterminated: !closed,
+    }
+  }
+  if (nextChar === "{") {
+    const close = command.indexOf("}", start + 2)
+    if (close === -1) {
+      return { text: "", next: command.length, variable: true, substitution: false, unterminated: true }
+    }
+    const name = command.slice(start + 2, close)
+    if (/^HOME$/i.test(name)) {
+      return { text: process.env.HOME || "~", next: close + 1, variable: false, substitution: false }
+    }
+    return { text: "", next: close + 1, variable: true, substitution: false }
+  }
+  if (/[A-Za-z_]/.test(nextChar)) {
+    let i = start + 1
+    while (i < command.length && /[A-Za-z0-9_]/.test(command[i])) i++
+    const name = command.slice(start + 1, i)
+    if (/^HOME$/i.test(name)) {
+      return { text: process.env.HOME || "~", next: i, variable: false, substitution: false }
+    }
+    return { text: "", next: i, variable: true, substitution: false }
+  }
+  if (/[0-9?$!#@*-]/.test(nextChar)) {
+    return { text: "", next: start + 2, variable: true, substitution: false }
+  }
+  return { text: "$", next: start + 1, variable: false, substitution: false }
+}
+
+function readShellWord(
+  command: string,
+  start: number,
+): { token: ShellToken; next: number; processSubstitution: boolean } {
+  let i = start
+  let value = ""
+  let sawQuote = false
+  let sawUnquoted = false
+  let quoteSegments = 0
+  let hasVariable = false
+  let hasCommandSubstitution = false
+  let hasBacktick = false
+  let hasGlob = false
+  let hasBrace = false
+  let hasEscape = false
+  let unterminated = false
+  let processSubstitution = false
+
+  const consumeDoubleQuoted = (): void => {
+    // i currently points just after the opening `"`.
+    while (i < command.length) {
+      const ch = command[i]
+      if (ch === '"') {
+        i++
+        return
+      }
+      if (ch === "\\") {
+        hasEscape = true
+        const esc = command[i + 1]
+        if (esc !== undefined) {
+          value += esc
+          i += 2
+        } else {
+          i++
+        }
+        continue
+      }
+      if (ch === "$") {
+        const d = consumeDollar(command, i)
+        value += d.text
+        if (d.variable) hasVariable = true
+        if (d.substitution) hasCommandSubstitution = true
+        if (d.unterminated) unterminated = true
+        i = d.next
+        continue
+      }
+      if (ch === "`") {
+        hasBacktick = true
+        i++
+        while (i < command.length) {
+          if (command[i] === "\\") {
+            i += 2
+            continue
+          }
+          if (command[i] === "`") {
+            i++
+            break
+          }
+          i++
+        }
+        continue
+      }
+      value += ch
+      i++
+    }
+    unterminated = true
+  }
+
+  while (i < command.length) {
+    const ch = command[i]
+    if (ch === " " || ch === "\t" || ch === "\r" || ch === "\n" || ";|&<>()".includes(ch)) break
+    if (ch === "'") {
+      sawQuote = true
+      quoteSegments++
+      i++
+      let closed = false
+      while (i < command.length) {
+        const c = command[i]
+        if (c === "'") {
+          i++
+          closed = true
+          break
+        }
+        // Single quotes are literal in a shell, but a `$`/backtick inside a
+        // destructive operand is still suspicious for a guardrail: mark it
+        // unresolved instead of treating it as a clean literal path.
+        if (c === "$") hasVariable = true
+        if (c === "`") hasBacktick = true
+        value += c
+        i++
+      }
+      if (!closed) unterminated = true
+      continue
+    }
+    if (ch === '"') {
+      sawQuote = true
+      quoteSegments++
+      i++
+      consumeDoubleQuoted()
+      continue
+    }
+    if (ch === "\\") {
+      sawUnquoted = true
+      hasEscape = true
+      const esc = command[i + 1]
+      if (esc !== undefined) {
+        value += esc
+        i += 2
+      } else {
+        i++
+      }
+      continue
+    }
+    if (ch === "$") {
+      sawUnquoted = true
+      const d = consumeDollar(command, i)
+      value += d.text
+      if (d.variable) hasVariable = true
+      if (d.substitution) hasCommandSubstitution = true
+      if (d.unterminated) unterminated = true
+      i = d.next
+      continue
+    }
+    if (ch === "`") {
+      sawUnquoted = true
+      hasBacktick = true
+      i++
+      while (i < command.length) {
+        if (command[i] === "\\") {
+          i += 2
+          continue
+        }
+        if (command[i] === "`") {
+          i++
+          break
+        }
+        i++
+      }
+      continue
+    }
+    if (ch === "(" && i + 1 < command.length && command[i + 1] === "(") {
+      // Arithmetic expansion `$((...))` is consumed by `$`; a bare `((` is
+      // grouping and ends the word through the operator split.
+      sawUnquoted = true
+      value += ch
+      i++
+      continue
+    }
+    if (ch === "<" || ch === ">") {
+      // Process substitution `<(...)` / `>(...)` is recognized by the outer
+      // scanner; it ends the word here.
+      sawUnquoted = true
+      value += ch
+      i++
+      continue
+    }
+    if (ch === "*" || ch === "?") {
+      sawUnquoted = true
+      hasGlob = true
+      value += ch
+      i++
+      continue
+    }
+    if (ch === "{") {
+      sawUnquoted = true
+      hasBrace = true
+      value += ch
+      i++
+      continue
+    }
+    if (ch === "%") {
+      const m = /^%[A-Za-z_][A-Za-z0-9_]*%/.exec(command.slice(i))
+      if (m) {
+        sawUnquoted = true
+        hasVariable = true
+        value += m[0]
+        i += m[0].length
+        continue
+      }
+    }
+    if (ch === "(" || ch === ")") break
+    sawUnquoted = true
+    value += ch
+    i++
+  }
+
+  const mixedQuoting = (sawQuote && sawUnquoted) || quoteSegments > 1
+  const token = emptyShellToken("word", command.slice(start, i), value)
+  token.hasVariable = hasVariable
+  token.hasCommandSubstitution = hasCommandSubstitution
+  token.hasBacktick = hasBacktick
+  token.hasGlob = hasGlob
+  token.hasBrace = hasBrace
+  token.hasEscape = hasEscape
+  token.mixedQuoting = mixedQuoting
+  token.unterminated = unterminated
+  return { token, next: i, processSubstitution }
+}
+
+function scanShellTokens(command: string): { tokens: ShellToken[]; processSubstitution: boolean } {
+  const tokens: ShellToken[] = []
+  let processSubstitution = false
+  let i = 0
+  while (i < command.length) {
+    const ch = command[i]
+    if (ch === " " || ch === "\t" || ch === "\r") {
+      i++
+      continue
+    }
+    if (ch === "\n") {
+      tokens.push(emptyShellToken("op", "\n", "\n"))
+      i++
+      continue
+    }
+    if ((ch === "<" || ch === ">") && command[i + 1] === "(") {
+      processSubstitution = true
+      tokens.push(emptyShellToken("op", command.slice(i, i + 2), "<("))
+      i += 2
+      continue
+    }
+    if (";|&<>()".includes(ch)) {
+      let op = ch
+      if (ch === "<" || ch === ">") {
+        if (command[i + 1] === ch) op = ch + ch
+        else if (command[i + 1] === "&") op = ch + "&"
+      } else if (ch === "&" && command[i + 1] === ">") {
+        op = "&>"
+      } else if ((ch === "&" || ch === "|" || ch === ";") && command[i + 1] === ch) {
+        op = ch + ch
+      }
+      tokens.push(emptyShellToken("op", op, op))
+      i += op.length
+      continue
+    }
+    const read = readShellWord(command, i)
+    tokens.push(read.token)
+    if (read.processSubstitution) processSubstitution = true
+    if (read.next <= i) {
+      // Defensive: never loop forever on an unexpected character.
+      tokens.push(emptyShellToken("op", ch, ch))
+      i++
+    } else {
+      i = read.next
+    }
+  }
+  return { tokens, processSubstitution }
+}
+
+export interface ShellCommandAnalysis {
+  /** Comparison-form targets (home expanded, normalized against `base`). */
+  targets: string[]
+  /** True when a shell construct or missing operand prevents a proof of safety. */
+  unresolved: boolean
+  /** Stable internal reason codes — never command content. */
+  reasons: string[]
+}
+
+/**
+ * Analyze a shell command's effective destructive targets (0.22.104).
+ *
+ * Exported so `hooks/pre-tool-gate.ts` can use the exact same fail-closed
+ * resolution for the fixed PROTECTED_PATHS check as the central
+ * `evaluateGuardrail`.
+ */
+export function analyzeShellCommand(command: string, base: string | null): ShellCommandAnalysis {
+  const targets: string[] = []
+  const seenTargets = new Set<string>()
+  const reasons = new Set<string>()
+
+  const addTargetPath = (raw: string): void => {
+    const comp = comparisonPath(raw, base)
+    if (seenTargets.has(comp)) return
+    seenTargets.add(comp)
+    targets.push(comp)
+  }
+
+  // Baseline absolute/tilde targets from the whole text (home-expanded).
+  for (const raw of extractTargets(command)) addTargetPath(raw)
+
+  const collect = (initialTokens: ShellToken[], processSubstitution: boolean, depth: number): void => {
+    if (processSubstitution) reasons.add("process-substitution")
+
+    for (const tok of initialTokens) {
+      if (tok.kind !== "word") continue
+      if (tok.hasVariable) reasons.add("shell-variable")
+      if (tok.hasCommandSubstitution) reasons.add("command-substitution")
+      if (tok.hasBacktick) reasons.add("backtick-substitution")
+      if (tok.hasGlob) reasons.add("shell-glob")
+      if (tok.hasBrace) reasons.add("brace-expansion")
+      if (tok.hasEscape) reasons.add("shell-escape")
+      if (tok.mixedQuoting) reasons.add("quote-concatenation")
+      if (tok.unterminated) reasons.add("unterminated-quote")
+      if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(tok.raw)) reasons.add("shell-assignment")
+      const lower = tok.value.toLowerCase()
+      if (lower === "cd" || lower === "pushd" || lower === "popd") reasons.add("cd-state")
+    }
+
+    const segments: ShellToken[][] = []
+    let current: ShellToken[] = []
+    for (const tok of initialTokens) {
+      const isSegmentBreak =
+        tok.kind === "op" &&
+        [";", "&&", "||", "|", "&", "\n", "(", ")", "<("].includes(tok.raw)
+      if (isSegmentBreak) {
+        if (current.length > 0) segments.push(current)
+        current = []
+      } else {
+        current.push(tok)
+      }
+    }
+    if (current.length > 0) segments.push(current)
+
+    const collectPayload = (payload: string): void => {
+      if (!payload.trim()) return
+      if (depth >= 4) {
+        reasons.add("wrapper-depth")
+        return
+      }
+      const nested = scanShellTokens(payload)
+      collect(nested.tokens, nested.processSubstitution, depth + 1)
+    }
+
+    for (const seg of segments) {
+      // Wrappers / stateful indirection and find -delete/-exec.
+      for (let idx = 0; idx < seg.length; idx++) {
+        const tok = seg[idx]
+        if (tok.kind !== "word") continue
+        const baseName = tok.value.replace(/^.*[\\/]/, "").toLowerCase()
+        if (baseName === "xargs") reasons.add("shell-wrapper")
+        if (baseName === "eval") {
+          reasons.add("shell-wrapper")
+          const rest = seg
+            .slice(idx + 1)
+            .filter((t) => t.kind === "word")
+            .map((t) => t.value)
+            .join(" ")
+          collectPayload(rest)
+          continue
+        }
+        if (["bash", "sh", "zsh", "dash"].includes(baseName)) {
+          for (let k = idx + 1; k < seg.length; k++) {
+            const flag = seg[k]
+            if (flag.kind !== "word") continue
+            if (/^-[A-Za-z]*c[A-Za-z]*$/i.test(flag.value) || flag.value.toLowerCase() === "--command") {
+              reasons.add("shell-wrapper")
+              const payload = seg[k + 1]?.kind === "word" ? seg[k + 1].value : ""
+              collectPayload(payload)
+              break
+            }
+          }
+          continue
+        }
+        if (baseName === "cmd" || baseName === "cmd.exe") {
+          for (let k = idx + 1; k < seg.length; k++) {
+            const flag = seg[k]
+            if (flag.kind !== "word") break
+            if (/^\/[ck]$/i.test(flag.value)) {
+              reasons.add("shell-wrapper")
+              const payload = seg[k + 1]?.kind === "word" ? seg[k + 1].value : ""
+              collectPayload(payload)
+              break
+            }
+            if (!flag.value.startsWith("/")) break
+          }
+          continue
+        }
+        if (baseName === "powershell" || baseName === "powershell.exe") {
+          for (let k = idx + 1; k < seg.length; k++) {
+            const flag = seg[k]
+            if (flag.kind !== "word") break
+            if (/^-(?:command|c)$/i.test(flag.value)) {
+              reasons.add("shell-wrapper")
+              const payload = seg[k + 1]?.kind === "word" ? seg[k + 1].value : ""
+              collectPayload(payload)
+              break
+            }
+            if (!flag.value.startsWith("-")) break
+          }
+          continue
+        }
+        if (baseName === "find") {
+          for (let k = idx + 1; k < seg.length; k++) {
+            const arg = seg[k]
+            if (arg.kind !== "word") continue
+            if (/^-(?:delete|exec|execdir)$/i.test(arg.value)) {
+              reasons.add("find-exec")
+              break
+            }
+          }
+        }
+      }
+
+      const wordValues = seg.filter((t) => t.kind === "word").map((t) => t.value.toLowerCase())
+      if (wordValues.includes("git") && wordValues.includes("clean")) {
+        // `git clean` deletes in the working directory (implicit target).
+        if (base === null) reasons.add("relative-without-cwd")
+        else addTargetPath(".")
+      }
+
+      const evaluateOperand = (o: ShellToken): void => {
+        if (o.hasVariable || o.hasCommandSubstitution || o.hasBacktick || o.unterminated) return
+        if (o.hasGlob || o.hasBrace) return
+        const value = o.value
+        if (!value || value === "{}" || value === ";" || value === "\\") return
+        if (value.startsWith("-")) return
+        if (value.startsWith("~") || isAbsolutePath(value)) {
+          // Plain absolute/tilde targets are already in `extractTargets`.
+          // With quoting/escape obfuscation extractTargets may have seen only
+          // a prefix, so add the unquoted value explicitly (the construct is
+          // already marked unresolved, and the match still blocks).
+          if (o.mixedQuoting || o.hasEscape) addTargetPath(value)
+          return
+        }
+        if (value === ".") return // bare "." is covered by extractTargets
+        if (base === null) {
+          reasons.add("relative-without-cwd")
+          return
+        }
+        addTargetPath(value)
+      }
+
+      for (let idx = 0; idx < seg.length; idx++) {
+        const tok = seg[idx]
+        if (tok.kind !== "word") continue
+        if (deleteVerbOf(tok.value) === null) continue
+
+        let operands = 0
+        let j = idx + 1
+        while (j < seg.length) {
+          const o = seg[j]
+          if (o.kind === "op") {
+            if (o.raw === ">" || o.raw === ">>" || o.raw === "<" || o.raw === ">&" || o.raw === "<&" || o.raw === "&>") {
+              j += 2 // skip the redirection target
+              continue
+            }
+            j++
+            continue
+          }
+          if (/^\d+$/.test(o.value) && j + 1 < seg.length && seg[j + 1].kind === "op" && /^[<>]/.test(seg[j + 1].raw)) {
+            j++
+            continue
+          }
+          if (o.value.startsWith("-")) {
+            j++
+            continue
+          }
+          operands++
+          evaluateOperand(o)
+          j++
+        }
+        if (operands === 0) reasons.add("missing-operand")
+      }
+    }
+  }
+
+  const scanned = scanShellTokens(command)
+  collect(scanned.tokens, scanned.processSubstitution, 0)
+
+  return { targets, unresolved: reasons.size > 0, reasons: [...reasons].sort() }
+}
+
+/**
  * All comparison-form targets of a text, plus whether a relative target could
  * NOT be resolved for lack of a trusted working directory.
  */
 function resolveTargets(
   text: string,
   base: string | null,
-): { targets: string[]; unresolved: boolean } {
+): { targets: string[]; unresolved: boolean; reasons: string[] } {
   const resolved = extractTargets(text).map((target) => comparisonPath(target, base))
   const relative = extractRelativeTargets(text)
-  if (relative.length > 0 && base === null) return { targets: resolved, unresolved: true }
+  if (relative.length > 0 && base === null) {
+    return { targets: resolved, unresolved: true, reasons: ["relative-without-cwd"] }
+  }
   for (const target of relative) resolved.push(comparisonPath(target, base))
-  return { targets: resolved, unresolved: false }
+  // 0.22.104: variable/substitution operands skipped by the legacy relative
+  // extractor are NOT silently "no target" — they are unresolved. `$HOME` /
+  // `${HOME}` are literal expansions and stay resolvable.
+  const reasons: string[] = []
+  const residual = expandShellHomeText(text)
+  if (/\$[A-Za-z_{(]|`/.test(residual)) reasons.push("shell-variable")
+  return { targets: resolved, unresolved: reasons.length > 0, reasons }
 }
 
 /**
@@ -247,7 +997,7 @@ function comparisonPath(raw: string, base: string | null): string {
  * plugin process's own working directory is used — it is a real directory of
  * this agent, and resolving against it can only ADD matches, never remove one.
  */
-function trustedCwd(explicit?: unknown): string | null {
+export function trustedCwd(explicit?: unknown): string | null {
   if (explicit !== undefined) {
     if (typeof explicit !== "string") return null
     const trimmed = explicit.trim()
@@ -280,7 +1030,7 @@ function isPathInside(child: string, parent: string): boolean {
  *     sharing the prefix matches. `*` is deliberate, so prefix matching is the
  *     documented intent here (unlike rule 3, which stays boundary-exact).
  */
-function pathMatches(target: string, protectedPath: string): boolean {
+export function pathMatches(target: string, protectedPath: string): boolean {
   const t = normalizePath(target)
   const p = normalizePath(protectedPath)
 
@@ -451,6 +1201,29 @@ async function loadProtectionRules(
 const INDETERMINATE_REASON =
   "Destructive action with a relative target and no trusted working directory — cannot prove the target is unprotected"
 
+/** Reason for unresolved shell constructs / missing operands — fail-closed. */
+const UNRESOLVED_SHELL_REASON =
+  "Destructive action with unresolved shell target — cannot prove the target is unprotected"
+
+/** Fixed protected paths (mirrors PROTECTED_PATHS in hooks/pre-tool-gate.ts). */
+const FIXED_PROTECTED_RELATIVE = ["~/.openclaw", "~/.hermes", "~/nexus-memory"]
+
+function fixedProtectedPaths(): string[] {
+  const home = process.env.HOME || "~"
+  const out = new Set<string>()
+  for (const p of FIXED_PROTECTED_RELATIVE) {
+    out.add(comparisonPath(p.replace(/^~/, home), null))
+    out.add(comparisonPath(p, null))
+  }
+  return [...out]
+}
+
+/** True when a comparison-form target touches a fixed protected path. */
+export function matchesFixedProtectedTarget(target: string): boolean {
+  const lower = target.toLowerCase()
+  return fixedProtectedPaths().some((p) => pathMatches(lower, p.toLowerCase()))
+}
+
 /**
  * Core guardrail evaluation, shared by `nexus_guardrail_check`, the override
  * re-check (H140) and the execution boundary (`hooks/pre-tool-gate.ts`).
@@ -524,22 +1297,28 @@ export async function evaluateGuardrail(
   }
 
   const resolvedInput = resolveTargets(fullInput, base)
-  let targets = resolvedInput.targets
-  let unresolved = resolvedInput.unresolved
+  const shellAnalysis =
+    command.length > 0
+      ? analyzeShellCommand(command, base)
+      : { targets: [], unresolved: false, reasons: [] as string[] }
+  const targetSet = new Set<string>([...resolvedInput.targets, ...shellAnalysis.targets])
+  const unresolvedReasons = new Set<string>([...resolvedInput.reasons, ...shellAnalysis.reasons])
   // Also check tool_input values for paths
   if (toolInput && typeof toolInput === "object") {
     for (const v of Object.values(toolInput)) {
       if (typeof v === "string" && (v.includes("/") || v.includes("~"))) {
         const extra = resolveTargets(v, base)
-        targets = targets.concat(extra.targets)
-        unresolved = unresolved || extra.unresolved
+        for (const target of extra.targets) targetSet.add(target)
+        for (const reason of extra.reasons) unresolvedReasons.add(reason)
       }
     }
   }
+  const targets = [...targetSet]
 
-  if (targets.length === 0 && !unresolved) {
-    return { verdict: "allow", reason: `Destructive action (${action}) but no protected target`, matches: [] }
-  }
+  // 0.22.104: a destructive command with no recognizable target is NEVER an
+  // automatic allow (bare `rm -rf`, `kill -9 name`, unresolved expansion...).
+  if (targets.length === 0 && unresolvedReasons.size === 0) unresolvedReasons.add("no-target")
+  const unresolved = unresolvedReasons.size > 0
 
   const rules = await loadProtectionRules(qdrantClient, base)
   if (rules === null) {
@@ -551,9 +1330,6 @@ export async function evaluateGuardrail(
       matches: [],
     }
   }
-  if (rules.length === 0) {
-    return { verdict: "allow", reason: `Destructive action (${action}) but no protection rules`, matches: [] }
-  }
 
   const matched = collectMatches(targets, rules, action)
 
@@ -564,9 +1340,29 @@ export async function evaluateGuardrail(
       matches: matched,
     }
   }
-  // A target we could not resolve must never be reported as unprotected.
+
+  // Fixed protected paths are enforced even when the rule store is empty.
+  if (targets.some((t) => matchesFixedProtectedTarget(t))) {
+    return {
+      verdict: "block",
+      reason: `Destructive action (${action}) on protected target`,
+      matches: [],
+    }
+  }
+
+  // A target we could not resolve must never be reported as unprotected —
+  // not even when the rule store is confirmed empty.
   if (unresolved) {
-    return { verdict: "indeterminate", reason: INDETERMINATE_REASON, matches: [] }
+    const onlyRelative =
+      unresolvedReasons.size === 1 && unresolvedReasons.has("relative-without-cwd")
+    return {
+      verdict: "indeterminate",
+      reason: onlyRelative ? INDETERMINATE_REASON : UNRESOLVED_SHELL_REASON,
+      matches: [],
+    }
+  }
+  if (rules.length === 0) {
+    return { verdict: "allow", reason: `Destructive action (${action}) but no protection rules`, matches: [] }
   }
   return { verdict: "allow", reason: `Destructive action (${action}) on unprotected target`, matches: [] }
 }
