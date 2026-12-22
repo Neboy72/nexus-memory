@@ -11,6 +11,7 @@ import time
 
 import pytest
 
+from conftest import _requires_fcntl
 from plugins.memory.nexus import keyword_index as fts
 
 
@@ -49,7 +50,10 @@ print("released", flush=True)
 """
 
 
+@_requires_fcntl
 def test_worker_skips_build_while_other_process_holds_lock(tmp_path, monkeypatch):
+    # Der Halter im Subprozess nimmt ein echtes flock; ohne fcntl (Windows)
+    # gilt der bewusste In-Process-Fallback des Workers, daher uebersprungen.
     path = tmp_path / "nexus-fts.db"
     records = [{"id": "p1", "payload": {"content": "Kessel im Flur"}}]
     fake = _FakeQdrant(records)
