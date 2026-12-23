@@ -30,11 +30,12 @@ import {
   type TurnIdentity,
 } from "../lib/turn-context.ts"
 import {
-  PATH_CARRYING_TOOLS,
   analyzeShellCommand,
+  baseToolName,
   classifyAction,
   evaluateGuardrail,
   guardrailResponse,
+  isDirectPathTool,
   isPatchTool,
   matchesFixedProtectedTarget,
   pathMatches,
@@ -315,12 +316,13 @@ function checkGuardrails(toolName: string, params: Record<string, unknown>): Gua
   }
 
   // Block write/edit on openclaw.json without plan
-  if (toolName === "write" || toolName === "edit" || toolName === "apply_patch") {
-    const path = String(params.path ?? "")
+  const baseTool = baseToolName(toolName)
+  if (baseTool === "write" || baseTool === "edit" || baseTool === "apply_patch") {
+    const path = String(params.path ?? params.file_path ?? "")
     if (path.includes("openclaw.json")) {
       // We don't block outright — plan-zwang handles this
       // But we do block full overwrites (write) vs patches (edit/apply_patch)
-      if (toolName === "write") {
+      if (baseTool === "write") {
         return {
           block: true,
           reason: "BLOCKED: openclaw.json darf nicht mit write() überschrieben werden. edit() oder gateway config.patch nutzen.",
@@ -416,7 +418,7 @@ export function buildPreToolGateHandler(
       toolName === "write" && String(params.path ?? "") === resolvePlanLockPath(cfg.planGate)
     if (
       !isPlanLockWrite &&
-      (command || PATH_CARRYING_TOOLS[toolName] !== undefined || isPatchTool(toolName))
+      (command || isDirectPathTool(toolName) || isPatchTool(toolName))
     ) {
       const evaluation = await evaluateGuardrail(
         qdrantClient,

@@ -312,6 +312,27 @@ Tests: `test-guardrail-apply-patch.mjs` covers the tool and the execution
 boundary with protected/unprotected targets, relative/absolute paths, missing
 cwd, move/add/update/delete, fixed protected paths and rule-store failure.
 
+### Guardrail coverage for direct write/edit tools (1.22.115)
+
+ClawScan found in 1.22.114 that ordinary direct writes (`Write`, `Edit`,
+`MultiEdit`, `NotebookEdit`, their lowercase host aliases and namespace-
+prefixed tool names) could bypass the fixed protected directories when no
+stored protection rule matched. Both `nexus_guardrail_check` and the
+`before_tool_call` gate now check every direct path against:
+
+- the stored protection rules, and
+- the fixed protected paths `~/.openclaw`, `~/.hermes` and `~/nexus-memory`
+  (directory itself and every subpath, `~` and absolute form).
+
+Relative paths resolve against the trusted working directory and become
+`indeterminate` without one; an unavailable or incomplete rule store fails
+closed (`block`). Ordinary writes outside those paths stay allowed.
+
+Tests: `test-guardrail-fixed-protected-direct-path.mjs` covers all aliases
+(including namespace prefixes), both path forms, directory and subpaths,
+relative/absolute paths, missing cwd, rule-store failure and positive
+unprotected writes.
+
 ### Access Levels
 
 Nexus Memory supports three access levels with hierarchical filtering:

@@ -66,6 +66,51 @@ export const PATH_CARRYING_TOOLS: Record<string, string> = {
   notebookedit: "notebook_path",
 }
 
+/** Strip an OpenClaw namespace prefix (`memory__write` -> `write`). */
+export function baseToolName(toolName: string): string {
+  const trimmed = String(toolName || "").trim()
+  const separator = trimmed.lastIndexOf("__")
+  return separator >= 0 ? trimmed.slice(separator + 2) : trimmed
+}
+
+/** Direct target field for a path-carrying write/edit tool, namespaces included. */
+export function directPathFieldFor(toolName: string): string | undefined {
+  const trimmed = String(toolName || "").trim()
+  if (!trimmed) return undefined
+  for (const candidate of [trimmed, baseToolName(trimmed)]) {
+    if (PATH_CARRYING_TOOLS[candidate]) return PATH_CARRYING_TOOLS[candidate]
+    const lower = candidate.toLowerCase()
+    if (PATH_CARRYING_TOOLS[lower]) return PATH_CARRYING_TOOLS[lower]
+  }
+  return undefined
+}
+
+/** True when the tool names a file target in a dedicated path field. */
+export function isDirectPathTool(toolName: string): boolean {
+  return directPathFieldFor(toolName) !== undefined
+}
+
+const DIRECT_PATH_INPUT_FIELDS = ["file_path", "path", "notebook_path"]
+
+/**
+ * Target of a direct write/edit tool. The field mapped for the alias comes
+ * first; the other known path fields are checked as a fallback so a host that
+ * sends `path` for `Write` (or `file_path` for `write`) cannot slip past the
+ * fixed protected paths through a field-name mismatch.
+ */
+export function directPathFromInput(
+  toolName: string,
+  toolInput: Record<string, unknown>,
+): string {
+  const preferred = directPathFieldFor(toolName)
+  if (!preferred) return ""
+  for (const field of [preferred, ...DIRECT_PATH_INPUT_FIELDS.filter((f) => f !== preferred)]) {
+    const value = toolInput[field]
+    if (typeof value === "string" && value.trim()) return value.trim()
+  }
+  return ""
+}
+
 /**
  * 0.22.109 (ClawHub: "Patch-Based File Deletion Bypasses Protection-Rule
  * Enforcement"): the host's apply_patch tool changes files through a single
@@ -78,7 +123,7 @@ export const PATH_CARRYING_TOOLS: Record<string, string> = {
 export type PatchOperation = { path: string; action: "delete" | "overwrite" }
 
 export function isPatchTool(toolName: string): boolean {
-  return /^apply_?patch$/i.test(toolName.trim())
+  return /^apply_?patch$/i.test(baseToolName(toolName))
 }
 
 function patchTextOf(toolInput: Record<string, unknown>, command: string): string {
@@ -1298,11 +1343,7 @@ export async function evaluateGuardrail(
   // target in file_path/notebook_path, NOT in `command`. Check that path
   // directly against the protection rules BEFORE the empty-command shortcut —
   // otherwise an empty `command` returns "allow" and the write slips through.
-  const directPathField = PATH_CARRYING_TOOLS[checkedToolName]
-  const directPath =
-    directPathField && typeof toolInput[directPathField] === "string"
-      ? String(toolInput[directPathField]).trim()
-      : ""
+  const directPath = directPathFromInput(checkedToolName, toolInput)
 
   // 0.22.109: apply_patch deletes/moves/updates files without a `command` and
   // without a single `file_path`. Resolve every patch operation before the
@@ -1392,6 +1433,15 @@ export async function evaluateGuardrail(
         verdict: "block",
         reason: "Destructive action (overwrite) on protected target",
         matches: matched,
+      }
+    }
+    // Fixed protected directories are enforced even with an empty rule store —
+    // exactly like the apply_patch branch above and shell deletions below.
+    if (directTargets.some((t) => matchesFixedProtectedTarget(t))) {
+      return {
+        verdict: "block",
+        reason: "Destructive action (overwrite) on protected target",
+        matches: [],
       }
     }
   }
