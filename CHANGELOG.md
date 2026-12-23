@@ -1,3 +1,11 @@
+## [0.22.110] - 2026-12-23
+
+**Hermes reads the optional Paperless token through its profile-scoped secret store and passes it to the Nexus service.**
+
+Review fix requested on the Hermes catalog PR for 0.22.109: `NEXUS_PAPERLESS_TOKEN` is now declared in `plugin.yaml` under `optional_env` (`password: true`), read in `NexusMemoryProvider.initialize()` through `agent.secret_scope.get_secret`, and passed only to the local Nexus service subprocess environment. It is never copied from the Hermes process environment, and an empty scope value is passed explicitly so the service cannot fall back to another profile's `.env`; each profile therefore keeps its own token. The service still works without a token, with Paperless name resolution disabled. No database or configuration migration is needed. No OpenClaw plugin version change.
+
+Tests: `tests/test_hermes_paperless_secret.py` (14 cases) plus the existing write-gate, release, plugin and catalog suites.
+
 ## [0.22.109] - 2026-12-23
 
 **Closes the ClawHub finding "Patch-Based File Deletion Bypasses Protection-Rule Enforcement": `apply_patch` file operations now pass through the Nexus protection guardrails.**
