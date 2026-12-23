@@ -452,7 +452,11 @@ def nexus_remember(
             f"nexus_remember: upsert failed for point {point_id!r} "
             f"(HTTP {r.status_code}): {r.text[:200]}"
         )
-    return r.json()
+    _response = r.json()
+    if _prepared.get("secret_warnings"):
+        # Auch der Bibliotheksweg meldet die Bereinigung (nur Typ/Anzahl).
+        _response["secret_warnings"] = _prepared["secret_warnings"]
+    return _response
 
 
 # ── Auto-Fix / Consolidation ────────────────────────────────────────────

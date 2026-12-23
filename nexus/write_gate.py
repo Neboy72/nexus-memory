@@ -76,6 +76,8 @@ import threading
 import time
 from typing import Any, Dict, Optional
 
+from nexus.secret_gate import redact_secrets
+
 logger = logging.getLogger("nexus.write_gate")
 
 #: Stufe, wenn weder Quelle noch Angabe etwas anderes sagen.
@@ -729,6 +731,14 @@ def prepare(content: Any, category: str = "fact", access_level: Any = "",
     if not text:
         return _refuse("empty content", category, source)
 
+    # Geheimnis-Pruefung zuerst: typische Schluessel und Zugangsdaten werden
+    # vor Einbettung/Speicherung durch [REDACTED:<typ>] ersetzt. Alle
+    # bestehenden Formpruefungen laufen danach auf dem bereinigten Text.
+    # Der Schreibvorgang wird dadurch nicht abgelehnt; die Warnungen nennen
+    # nur Typ und Anzahl, nie den Wert.
+    text, secret_warnings = redact_secrets(text)
+    text = text.strip()
+
     cat = _normalize_category(category)
 
     # Diktat-Rest (20.11.2026): gesprochene Rede ist ein Transkript, kein
@@ -833,6 +843,14 @@ def prepare(content: Any, category: str = "fact", access_level: Any = "",
         "source": src,
         "provenance": _build_provenance(prov_input, src, str(source_type or "")),
     }
+    if secret_warnings:
+        # Feld im Ergebnis/Payload, damit der Aufrufer die Bereinigung sieht.
+        # Kein Fehler, keine Abweisung, kein geheimer Wert in der Warnung.
+        prepared["secret_warnings"] = secret_warnings
+        logger.warning(
+            "write_gate: Geheimnisse geschwaerzt (%s)",
+            ", ".join(secret_warnings),
+        )
     if has_state_value(text):
         # Nur ein Kennzeichen, kein neuer Inhalt: der Aufrufer schreibt es in
         # den Payload, damit die Einspielung den Punkt am Laengenfilter

@@ -4401,6 +4401,10 @@ class NexusMemoryProvider:
         # Zustandswert gehoert der Wert in einen eigenen Kurzfakt.
         if prepared.get("hint"):
             result["hint"] = prepared["hint"]
+        # Warnung der Geheimnis-Pruefung weiterreichen (nur Typ/Anzahl,
+        # niemals der Wert).
+        if prepared.get("secret_warnings"):
+            result["secret_warnings"] = prepared["secret_warnings"]
         return result
 
     def _bump_agent_stats(self, read: bool = False, write: bool = False) -> None:
@@ -5396,7 +5400,10 @@ class NexusMemoryProvider:
         # genau eine Zeile, wie jeder andere Weg.
         _log_movement("write", "ok", text=text, access_level=access_level,
                       target_id=eid, category="entity", after_text=text)
-        return {"status": "ok", "id": eid, "entity_type": entity.entity_type}
+        result = {"status": "ok", "id": eid, "entity_type": entity.entity_type}
+        if prepared.get("secret_warnings"):
+            result["secret_warnings"] = prepared["secret_warnings"]
+        return result
 
     def on_memory_write(self, action: str, target: str, content: str,
                         metadata: Optional[Dict[str, Any]] = None) -> None:

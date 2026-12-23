@@ -2008,6 +2008,10 @@ class MemoryStore:
         # gehoert in einen eigenen Kurzfakt. Kein Fehler, kein Blockieren.
         if prepared.get("hint"):
             result["hint"] = prepared["hint"]
+        # Geheimnis-Pruefung des Schreibtors: der Aufrufer sieht, dass und
+        # welcher Typ ersetzt wurde — ohne den geheimen Wert.
+        if prepared.get("secret_warnings"):
+            result["secret_warnings"] = prepared["secret_warnings"]
         # Bewegungsprotokoll: eine Zeile je Vorgang — mit Thema nur, wenn der
         # Eintrag nicht privat ist (die Stufe hat das Tor bereits aufgeloest).
         # ``write`` traegt nur ``after_hash``: einen Stand davor gibt es nicht.
