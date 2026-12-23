@@ -1,6 +1,6 @@
 ---
 name: nexus-memory
-version: 0.1.19
+version: 0.1.20
 description: >
   Persistent memory for Claude Code powered by Qdrant. Auto-Recall injects
   relevant memories before each prompt, Auto-Capture stores facts after each
@@ -11,8 +11,9 @@ description: >
   auto-recall by origin (`NEXUS_RECALL_EXCLUDE_SOURCES=paperless`).
   Self-hosted and private by default: embeddings run locally with
   Qwen3-Embedding-0.6B, nothing leaves the machine unless you add a cloud
-  key. Shares one store with Hermes Agent, OpenClaw, OpenCode / OpenBot and
-  the DeepSeek Harness, each agent with its own key. Use when the user asks to
+  key. Shares one store with OpenClaw, Hermes Agent, OpenCode / OpenBot and
+  the DeepSeek Harness, each agent with its own key; any other MCP-capable
+  agent can connect over the Nexus MCP server. Use when the user asks to
   "remember", "recall", "search memory", or when project context from past
   sessions is needed.
 ---
@@ -20,9 +21,10 @@ description: >
 # Nexus Memory
 
 Nexus Memory gives Claude Code persistent memory across sessions, backed by a
-local Qdrant instance. The same store is shared with Hermes Agent, OpenClaw,
+local Qdrant instance. The same store is shared with OpenClaw, Hermes Agent,
 OpenCode / OpenBot and the DeepSeek Harness — one brain, several agents, each
-with its own identity.
+with its own identity. Any other MCP-capable agent can join over the Nexus
+MCP server.
 
 ## How it works
 
@@ -199,8 +201,12 @@ demand.
 - **DeepSeek Harness**: `plugins/dsh`, brings its own `cordis.patch.yml` with
   the MCP wiring, so installing the plugin is enough. `scripts/install_dsh_plugin.mjs`
   enrols the harness, stores the key and installs the plugin's dependencies.
+- **Any other agent:** connect an MCP client to the Nexus MCP server
+  (`http://127.0.0.1:9122/mcp`, streamable HTTP) with its own agent key; it gets
+  the same memory, document and graph tools.
 
 ## Shared store
 
-A memory written by Claude Code is immediately visible to the other agents and
-vice versa. One brain, several agents.
+A memory written by Claude Code is immediately visible to OpenClaw, Hermes
+Agent, OpenCode / OpenBot, the DeepSeek Harness and any other connected MCP
+agent, and vice versa. One brain, several agents.
