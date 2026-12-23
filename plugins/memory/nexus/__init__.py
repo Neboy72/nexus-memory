@@ -49,6 +49,7 @@ _SERVICE_AUTH_KEY_FILE = "service_auth.key"
 # key is sent — it names the agent, so no header has to claim an identity.
 _HARNESS = "hermes"
 _AGENT_KEY_DIR = "agent_keys"
+_PAPERLESS_TOKEN_ENV = "NEXUS_PAPERLESS_TOKEN"
 
 
 def _service_agent_id() -> str:
@@ -1011,7 +1012,57 @@ def _provider_key_env_var(provider: str) -> "Optional[str]":
     }.get(provider)
 
 
-def _ensure_embed_service() -> "Tuple[bool, Optional[Any]]":
+def _paperless_token_from_secret_scope() -> str:
+    """Read the optional Paperless token from Hermes' profile secret scope.
+
+    Uses ``agent.secret_scope.get_secret`` (never ``os.environ``): when Hermes
+    serves several profiles from one process, each profile keeps its own
+    ``NEXUS_PAPERLESS_TOKEN``. The secret is optional; a missing module, scope
+    or value returns "" and the service keeps working without Paperless name
+    resolution. The value is never logged.
+    """
+    try:
+        from agent.secret_scope import get_secret
+    except Exception as exc:
+        logger.debug("paperless token: agent.secret_scope unavailable (%s)",
+                     type(exc).__name__)
+        return ""
+    try:
+        token = get_secret(_PAPERLESS_TOKEN_ENV)
+    except Exception as exc:
+        logger.warning("paperless token: get_secret failed (%s)",
+                       type(exc).__name__)
+        return ""
+    return token.strip() if isinstance(token, str) else ""
+
+
+def _embed_service_env(paperless_token: str = "") -> Dict[str, str]:
+    """Minimal, explicit environment for the service subprocess.
+
+    Never inherit every provider key from the host shell. Pass PATH, HOME,
+    NEXUS_* settings, the ONE cloud key for NEXUS_EMBEDDING_PROVIDER, and the
+    profile-scoped Paperless token from Hermes' secret scope. The token is not
+    copied from the process environment; even an empty value is set so the
+    service cannot fall back to another profile's ``~/.hermes/.env``.
+    """
+    env: Dict[str, str] = {
+        "PATH": os.environ.get("PATH", ""),
+        "HOME": os.environ.get("HOME", ""),
+    }
+    for k, v in os.environ.items():
+        if k.startswith("NEXUS_") and k != _PAPERLESS_TOKEN_ENV:
+            env[k] = v
+    env[_PAPERLESS_TOKEN_ENV] = (paperless_token or "").strip()
+    provider = os.environ.get("NEXUS_EMBEDDING_PROVIDER", "").strip().lower()
+    key_var = _provider_key_env_var(provider)
+    if key_var is not None:
+        key_value = os.environ.get(key_var)
+        if key_value is not None:
+            env[key_var] = key_value
+    return env
+
+
+def _ensure_embed_service(paperless_token: str = "") -> "Tuple[bool, Optional[Any]]":
     """True when /healthz answers; else try to start the daemon, best effort.
 
     Section 8 guard: the private venv is the service's runtime, started via the
@@ -1029,23 +1080,11 @@ def _ensure_embed_service() -> "Tuple[bool, Optional[Any]]":
     if not py.exists():
         return False, None  # nothing to start with — report, do not guess
 
-    # Minimal, explicit environment: do not inherit every provider key from the
-    # host shell. Pass only PATH, HOME, NEXUS_* settings, and the ONE cloud key
-    # that matches NEXUS_EMBEDDING_PROVIDER. The service itself decides which
-    # provider to use from NEXUS_EMBEDDING_PROVIDER and the key it sees.
-    env = {
-        "PATH": os.environ.get("PATH", ""),
-        "HOME": os.environ.get("HOME", ""),
-    }
-    for k, v in os.environ.items():
-        if k.startswith("NEXUS_"):
-            env[k] = v
-    provider = os.environ.get("NEXUS_EMBEDDING_PROVIDER", "").strip().lower()
-    key_var = _provider_key_env_var(provider)
-    if key_var is not None:
-        key_value = os.environ.get(key_var)
-        if key_value is not None:
-            env[key_var] = key_value
+    # Minimal, explicit environment: see _embed_service_env(). The service
+    # itself decides which embedding provider to use from
+    # NEXUS_EMBEDDING_PROVIDER and the key it sees; the Paperless token comes
+    # from Hermes' profile-scoped secret store via paperless_token.
+    env = _embed_service_env(paperless_token)
 
     process = None
     try:
@@ -1647,8 +1686,9 @@ class _Embedder:
     local embedding service (``POST /embed``) for the vector. The private venv
     is only that service's runtime.
     """
-    def __init__(self) -> None:
+    def __init__(self, paperless_token: str = "") -> None:
         self._impl: Any = None
+        self._paperless_token: str = paperless_token
         # Service fallback state.
         self._service_ok: bool = False
         self._service_model: str = ""
@@ -1682,7 +1722,11 @@ class _Embedder:
                 logger.warning(
                     "Nexus plugin: in-host embedding provider unavailable (%s) — "
                     "using the local embedder service", exc)
-        self._service_ok, self._service_process = _ensure_embed_service()
+        if paperless_token:
+            self._service_ok, self._service_process = _ensure_embed_service(
+                paperless_token=paperless_token)
+        else:
+            self._service_ok, self._service_process = _ensure_embed_service()
         if not self._service_ok:
             # Load, but never fail silently: every read answer and the status
             # will carry the note (sec. 8).
@@ -2334,6 +2378,7 @@ class NexusMemoryProvider:
 
     def __init__(self) -> None:
         self._session_id = ""; self._hermes_home = ""; self._agent_context = "primary"
+        self._paperless_token = ""
         self._qdrant: Optional[QdrantClient] = None; self._embedder: Optional[_Embedder] = None
         self._collection = _COLLECTION; self._prefetch_result = ""
         # "A prefetch run has completed" — independent of whether it found
@@ -2529,9 +2574,12 @@ class NexusMemoryProvider:
             # memory belongs to (and a missing owner warns once, not silently).
             self._owner_user_id()
             # Cloud keys are read from the environment; the engine's
-            # EmbeddingProvider handles its own key detection.
+            # EmbeddingProvider handles its own key detection. The optional
+            # Paperless token comes from this profile's Hermes secret scope
+            # and is handed to the service that the embedder may start.
+            self._paperless_token = _paperless_token_from_secret_scope()
             self._qdrant = QdrantClient(host=_HOST, port=_PORT)
-            self._embedder = _Embedder()
+            self._embedder = _Embedder(paperless_token=self._paperless_token)
             if self._embedder._impl is not None:
                 # Host can embed: keep the unchanged Regel-B binding path.
                 legacy_cfg = self._read_legacy_collections()

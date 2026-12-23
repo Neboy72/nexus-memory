@@ -9,6 +9,12 @@ pip_dependencies:
   # both manifests declare the same range instead of drifting.
   - "sentence-transformers>=3.0.0,<7.0.0"
 requires_env: []
+# Optional secrets are read through Hermes' profile-scoped secret scope
+# (agent.secret_scope.get_secret), never from the shared process environment.
+optional_env:
+  - name: NEXUS_PAPERLESS_TOKEN
+    description: "Optional Paperless-ngx API token for resolving correspondent, document-type and tag names in search_documents"
+    password: true
 # Optional env vars (provider-dependent): OPENAI_API_KEY | OPENAI_API_KEY |
 # GOOGLE_API_KEY | JINA_API_KEY | NEXUS_QDRANT_HOST | NEXUS_QDRANT_PORT |
 # NEXUS_COLLECTION. Cloud provider SDKs (openaiai, openai, google-generativeai)
