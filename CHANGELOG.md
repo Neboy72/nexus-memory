@@ -1,3 +1,11 @@
+## [0.22.109] - 2026-12-23
+
+**Closes the ClawHub finding "Patch-Based File Deletion Bypasses Protection-Rule Enforcement": `apply_patch` file operations now pass through the Nexus protection guardrails.**
+
+OpenClaw's `apply_patch` tool changes files through a single patch string (`input`) instead of a shell command or `file_path`. `*** Delete File: path` could therefore remove a protected file, and `*** Update File` / `*** Add File` / `*** Move to` could write protected targets, without the rules being checked. Both `nexus_guardrail_check` and the `before_tool_call` execution gate now parse every patch operation and check each concrete path against the protection rules and fixed protected paths (`~/.openclaw`, `~/.hermes`, `~/nexus-memory`): `Delete File` and the source of a move count as delete, `Update File`, `Add File` and the move destination count as overwrite. Relative patch paths resolve against the trusted working directory and become `indeterminate` without one; an unrecognized or unreadable patch payload is never allowed; an unavailable rule store fails closed. No database or configuration migration is needed. OpenClaw plugin version bumped to 1.22.109.
+
+Tests: `test-guardrail-apply-patch.mjs` (17 cases) plus the existing guardrail, shell-resolution, pre-tool-gate and protection-rule suites.
+
 ## [0.22.108] - 2026-12-23
 
 **The Nexus dashboard no longer offers a second "Hermes Agent" on a machine that only has a bare `~/.hermes` config directory.**
