@@ -1,8 +1,8 @@
 {
   "name": "@neboy72/nexus-memory",
-  "version": "1.22.112",
+  "version": "1.22.113",
   "type": "module",
-  "description": "OpenClaw Nexus Memory plugin \u2014 Auto-Recall + Auto-Capture over Qdrant + ingestion-time consolidation",
+  "description": "Long-term memory for OpenClaw on Qdrant, shared with Hermes Agent, Claude Code, OpenCode / OpenBot and the DeepSeek Harness. Auto-Recall injects relevant memories before every turn and Auto-Capture stores facts after each turn. Self-hosted and private by default (local embeddings, nothing leaves your machine unless you add a cloud key). Every stored memory names its author, writes without one are refused, typical secrets are redacted before storage, and Paperless papers can be kept out of auto-recall by origin. Use when the user asks to remember, recall or search memory, or needs context from past sessions.",
   "license": "MIT",
   "files": [
     "README.md",
