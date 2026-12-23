@@ -1,3 +1,11 @@
+## [0.22.111] - 2026-12-23
+
+**The service and dashboard load only Nexus keys from `~/.hermes/.env`, the dashboard writes only Nexus settings instead of Hermes' config, and Paperless tokens can be scoped per request.**
+
+Three follow-ups from the 0.22.110 Hermes review in one release. First, the service and the dashboard no longer copy the whole shared `~/.hermes/.env` into their process environments: an explicit allow-list keeps only `NEXUS_*` keys and the provider keys Nexus itself reads (`OPENAI_API_KEY`, `GOOGLE_API_KEY`, `JINA_API_KEY`, `OPENROUTER_API_KEY`, `NOUS_API_KEY`, `OLLAMA_API_KEY`); foreign Hermes variables stay out, an explicit process value still wins, and values are never logged. Second, the dashboard's "Connect a model" form and the recall-ordering toggle write only `~/.nexus-memory/config.json` (`rerank.llm`, `rerank.enabled`, `fuel`) and never `~/.hermes/config.yaml`: existing keys and backups stay intact, and the form points to `hermes model` for the model the Hermes agent itself uses. `load_rerank_config` now merges the own config over Hermes per field, so a saved `rerank.llm` block cannot hide Hermes' `rerank` switch; a broken Hermes file also no longer hides the own config. Third, an already running shared service can be used per profile: an authenticated `/mcp` or HTTP request may carry the profile's Paperless token in the `x-nexus-paperless-token` header. An explicit empty header blocks the start-environment fallback, the Paperless name cache is isolated per token and URL (token stored only as a hash), and the value is never logged; without a header the start-environment token remains the fallback for stdio and single-profile setups. No database or configuration migration is needed. No OpenClaw plugin version change.
+
+Tests: updated `tests/test_dashboard_model_binding.py`, new `tests/test_env_file_scoping.py`, `tests/test_dashboard_env_scoping.py` and `tests/test_paperless_request_token.py`, plus the existing Paperless-secret, rerank, and catalog suites.
+
 ## [0.22.110] - 2026-12-23
 
 **Hermes reads the optional Paperless token through its profile-scoped secret store and passes it to the Nexus service.**

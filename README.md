@@ -22,7 +22,7 @@ Every agent community runs into the same wall: the notes file. It works — unti
 [![License](https://img.shields.io/github/license/Neboy72/nexus-memory?style=flat-square)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue?style=flat-square&logo=python)](https://www.python.org/)
 [![Qdrant](https://img.shields.io/badge/qdrant-v1.12+-purple?style=flat-square)](https://qdrant.tech/)
-[![Version](https://img.shields.io/badge/version-0.22.110-brightgreen?style=flat-square)](https://github.com/Neboy72/nexus-memory/releases)
+[![Version](https://img.shields.io/badge/version-0.22.111-brightgreen?style=flat-square)](https://github.com/Neboy72/nexus-memory/releases)
 [![Tests](https://img.shields.io/badge/tests-green-brightgreen?style=flat-square)](tests/)
 [![MCP](https://img.shields.io/badge/MCP-native-orange?style=flat-square)](https://modelcontextprotocol.io)
 
@@ -336,10 +336,11 @@ Whichever you pick, **one collection belongs to one model**: the engine stores t
 ## 📦 Release History
 
 <details>
-<summary>Show full release history (83 releases, v0.22.110 to v0.22.28)</summary>
+<summary>Show full release history (84 releases, v0.22.111 to v0.22.28)</summary>
 
 | Version | Date | Highlight |
 |---------|------|-----------|
+| **v0.22.111** | 2026-12-23 | The service loads only Nexus keys from `~/.hermes/.env`, the dashboard writes only Nexus settings instead of Hermes' config, and Paperless tokens can be scoped per request. |
 | **v0.22.110** | 2026-12-23 | Hermes reads the optional Paperless token through its profile-scoped secret store and passes it to the Nexus service. |
 | **v0.22.109** | 2026-12-23 | Closes the ClawHub finding "Patch-Based File Deletion Bypasses Protection-Rule Enforcement": `apply_patch` file operations now pass through the Nexus protection guardrails. |
 | **v0.22.108** | 2026-12-23 | The Nexus dashboard no longer offers a second "Hermes Agent" on a machine that only has a bare `~/.hermes` config directory. |
@@ -475,4 +476,4 @@ MIT: use it, modify it, ship it.
 
 ☕️ [Buy me a Ko-fi](https://ko-fi.com/nexusmemory) · ❤️ [GitHub Sponsors](https://github.com/sponsors/Neboy72)
 
-<sub>Built by [Nebo](https://github.com/Neboy72) · continuously developed · v0.22.110 · One memory for all your agents</sub>
+<sub>Built by [Nebo](https://github.com/Neboy72) · continuously developed · v0.22.111 · One memory for all your agents</sub>
