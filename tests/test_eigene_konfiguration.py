@@ -85,3 +85,29 @@ def test_ohne_jede_konfiguration_laeuft_alles_weiter(tmp_path, monkeypatch):
     cfg = reranker.load_rerank_config(config_path=str(hermes))
     assert cfg["enabled"] is False
     assert consolidation.resolve_consolidation_model(config_path=str(hermes)) == ""
+
+
+def test_eigener_llm_block_verdeckt_den_hermes_schalter_nicht(tmp_path, monkeypatch):
+    """Nur ein gespeichertes Modell (rerank.llm) darf Hermes' Schalter nicht aushebeln.
+
+    Das Dashboard schreibt den Schalter ``rerank.enabled`` nur, wenn man ihn
+    umlegt; das Modellformular schreibt ``rerank.llm``. Vor 0.22.111 uebersprang
+    jeder eigene ``rerank``-Block den kompletten Hermes-Block — der Schalter
+    aus ``~/.hermes/config.yaml`` wurde dann still ignoriert.
+    """
+    _eigene_config(tmp_path, monkeypatch, {
+        "rerank": {"llm": {"base_url": "http://127.0.0.1:11434/v1",
+                           "api_key": "test-key", "model": "eigenes-modell"}},
+    })
+    hermes = tmp_path / "hermes.yaml"
+    hermes.write_text(
+        "nexus-memory:\n  rerank: true\n  rerank_pool: 12\n",
+        encoding="utf-8",
+    )
+
+    cfg = reranker.load_rerank_config(config_path=str(hermes))
+
+    assert cfg["enabled"] is True
+    assert cfg["pool_k"] == 12
+    assert cfg["llm_configured"] is True
+    assert cfg["llm_model"] == "eigenes-modell"

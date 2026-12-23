@@ -39,8 +39,11 @@ in a file only your user can read (permissions 600), never in logs.</li>
 <li>Enter the model name exactly as the provider knows it (<code>ollama list</code> shows yours).</li>
 <li>Press <b>Test connection</b>. A real call goes out: you either get an answer or a plain
 reason. Nothing is saved when the test fails.</li>
-<li>Press <b>Save</b>. Both cards — Memory AI and Recall Ordering — use it from then on.</li>
+<li>Press <b>Save</b>. Both Nexus cards — Memory AI and Recall Ordering — use it from then on.
+This form saves only Nexus' own settings; it never edits Hermes' configuration.</li>
 </ol>
+<p>To choose the model your Hermes agent itself uses, run <code>hermes model</code>. That is
+Hermes' own command; the Nexus dashboard leaves it alone.</p>
 <p>If your provider bills a flat monthly price instead of per token, tick
 <b>Flat-rate plan (no per-token charge)</b> in the same form. Memory AI then sorts without
 counting against the $5 budget, and the switch takes effect at once — no Save needed.</p>

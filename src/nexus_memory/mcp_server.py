@@ -97,6 +97,48 @@ _BACKGROUND_TASKS: set = set()
 # environment variables (API keys included) before the real server even starts.
 # The server's own `~/.hermes/.env` read is the Hermes-sanctioned home config;
 # an explicit path stays available through NEXUS_ENV_FILE for other setups.
+#
+# The shared ~/.hermes/.env also carries every other host secret (Telegram,
+# gateway tokens, ...). Only keys Nexus itself reads are copied into the
+# service process; foreign Hermes variables never enter the service env and
+# values are never logged. NEXUS_ENV_FILE follows the same allow-list.
+_ENV_FILE_PROVIDER_KEYS = frozenset({
+    "OPENAI_API_KEY",
+    "GOOGLE_API_KEY",
+    "JINA_API_KEY",
+    "OPENROUTER_API_KEY",
+    "NOUS_API_KEY",
+    "OLLAMA_API_KEY",
+})
+
+
+def _env_file_key_allowed(key: str) -> bool:
+    """True only for keys Nexus really reads: NEXUS_* and provider keys."""
+    return key.startswith("NEXUS_") or key in _ENV_FILE_PROVIDER_KEYS
+
+
+def _load_env_file(env_path: Path, environ: Optional[dict] = None) -> None:
+    """Copy allowed keys from one .env file; the process env always wins."""
+    if not env_path.exists():
+        return
+    target = os.environ if environ is None else environ
+    try:
+        with open(env_path) as f:
+            for line in f:
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                key, val = line.split("=", 1)
+                key = key.strip()
+                val = val.strip().strip("'\"")
+                if _env_file_key_allowed(key) and key not in target:
+                    target[key] = val
+    except Exception as exc:
+        # Name and exception type only; never a line or value from the file.
+        logging.warning("env-file: could not read %s (%s)",
+                        env_path, type(exc).__name__)
+
+
 env_paths = []
 custom_env = os.environ.get("NEXUS_ENV_FILE")
 if custom_env:
@@ -104,16 +146,7 @@ if custom_env:
 env_paths.append(Path.home() / ".hermes" / ".env")
 
 for env_path in env_paths:
-    if env_path.exists():
-        with open(env_path) as f:
-            for line in f:
-                line = line.strip()
-                if line and not line.startswith("#") and "=" in line:
-                    key, val = line.split("=", 1)
-                    key = key.strip()
-                    val = val.strip().strip("'\"")
-                    if key not in os.environ:
-                        os.environ[key] = val
+    _load_env_file(env_path)
 
 # ── Config ────────────────────────────────────────────────────────
 
@@ -716,22 +749,53 @@ def _scope_should(bundle: str) -> list:
 
 
 _PAPERLESS_CACHE: dict = {}
+#: Optional per-request Paperless token. Authenticated clients on a shared
+#: service can send their profile's token in this header; an explicitly
+#: present empty header means "this profile has none" and blocks the env
+#: fallback. The header value is never logged.
+PAPERLESS_TOKEN_HEADER = "x-nexus-paperless-token"
+_REQUEST_PAPERLESS_TOKEN: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar(
+    "nexus_request_paperless_token", default=None)
+
+
+def _request_paperless_token() -> Optional[str]:
+    """The Paperless token declared for the current HTTP request, or None."""
+    return _REQUEST_PAPERLESS_TOKEN.get()
+
+
+def _paperless_token_for_request() -> str:
+    """Token for this call: an explicit request value wins over the env.
+
+    ``None`` (no header) falls back to ``NEXUS_PAPERLESS_TOKEN`` of the
+    process, so stdio/library callers keep working. An explicitly present
+    header, even empty, is authoritative — a profile without a token cannot
+    borrow the token of the profile that started a shared service.
+    """
+    request_token = _request_paperless_token()
+    if request_token is not None:
+        return request_token
+    return os.environ.get("NEXUS_PAPERLESS_TOKEN") or ""
 
 
 def _paperless_map(kind: str) -> dict:
     """Paperless-Kennung -> Name (correspondents, document_types, tags).
 
     Einmal je Stunde geholt, Fehler still: ohne Paperless zeigt die Belegsuche
-    weiter Belegnummern und Titel, nur ohne Absendernamen.
+    weiter Belegnummern und Titel, nur ohne Absendernamen. Der Cache ist je
+    Ziel und Token getrennt (Token nur als Hash), damit zwei Profile auf einem
+    gemeinsamen Dienst keine Namen des anderen sehen.
     """
+    import hashlib
     import time as _t
     import urllib.request as _u
     from nexus_memory.safe_http import open_url as _safe_open
     url = (os.environ.get("NEXUS_PAPERLESS_URL") or "http://127.0.0.1:8010").rstrip("/")
-    token = os.environ.get("NEXUS_PAPERLESS_TOKEN") or ""
+    token = _paperless_token_for_request()
     if not token:
         return {}
-    hit = _PAPERLESS_CACHE.get(kind)
+    token_fp = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    cache_key = (kind, url, token_fp)
+    hit = _PAPERLESS_CACHE.get(cache_key)
     if hit and _t.time() - hit[0] < 3600:
         return hit[1]
     try:
@@ -742,7 +806,7 @@ def _paperless_map(kind: str) -> dict:
             data = json.loads(resp.read().decode())
         mapping = {str(item.get("id")): (item.get("name") or item.get("slug") or "")
                    for item in data.get("results", [])}
-        _PAPERLESS_CACHE[kind] = (_t.time(), mapping)
+        _PAPERLESS_CACHE[cache_key] = (_t.time(), mapping)
         return mapping
     except Exception as exc:
         logging.debug(f"paperless map {kind} unavailable: {exc}")
@@ -5695,9 +5759,17 @@ def build_serve_app():
             # leak an old name into an entry.
             token = _REQUEST_AGENT_ID.set(agent_id) if agent_id else None
             kind_token = service_auth.set_request_key_kind(service_auth.KEY_KIND_OWN)
+            paperless_raw = headers.get(PAPERLESS_TOKEN_HEADER.encode("ascii"))
+            paperless_token = (
+                _REQUEST_PAPERLESS_TOKEN.set(
+                    paperless_raw.decode("utf-8", "replace").strip())
+                if paperless_raw is not None else None
+            )
             try:
                 await self.app(scope, receive, send)
             finally:
+                if paperless_token is not None:
+                    _REQUEST_PAPERLESS_TOKEN.reset(paperless_token)
                 service_auth.reset_request_key_kind(kind_token)
                 if token is not None:
                     _REQUEST_AGENT_ID.reset(token)

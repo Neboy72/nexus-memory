@@ -153,7 +153,7 @@
     </div>
   </div>
 
-  <!-- Connect a model: the one form that writes model.default + provider block -->
+  <!-- Connect a model: saves only Nexus' own model binding, never Hermes' config -->
   <div class="insp-overlay" id="modelOverlay" role="dialog" aria-label="Connect a model" aria-hidden="true">
     <div class="insp-overlay__panel model-panel">
       <div class="insp-overlay__header">
@@ -166,6 +166,10 @@
           Memory search and saving already work. A model adds smarter ordering of
           results and automatic cleanup. It runs on your machine or your account —
           one call per search.
+        </p>
+        <p class="model-intro" id="model-hermes-hint">
+          Nexus stores this model in its own settings only. To choose the model your
+          Hermes agent itself uses, run <code>hermes model</code>.
         </p>
         <label class="model-field">
           <span>Address</span>

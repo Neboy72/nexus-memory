@@ -373,10 +373,11 @@ document.getElementById('recall-toggle')?.addEventListener('change', async (e) =
 });
 
 // ── Connect a model ──────────────────────────────────────────
-// Ein Eintrag, beide Kacheln: das Formular schreibt dorthin, wo Rerank und
-// Konsolidierung lesen (model.default + providers.<provider>.{base_url,api_key}
-// in der Hermes-Config) UND — mit Haken — in den "fuel"-Block der
-// Nexus-Config, den die Fuel-Kette zur Aufrufzeit liest.
+// Ein Eintrag, beide Nexus-Kacheln: das Formular schreibt ausschliesslich in
+// Nexus' eigene config.json — rerank.llm fuer die Recall-Reihenfolge und, mit
+// Haken, den "fuel"-Block, den die Fuel-Kette zur Aufrufzeit liest. Hermes'
+// config.yaml wird nie angefasst; fuer das Modell des Agenten selbst verweist
+// das Formular auf `hermes model`.
 // Der Schluessel wird nie zurueckgelesen (das Feld ist beim Oeffnen leer) und
 // nie geloggt; Fehler nennen nur HTTP-Status oder Transportfehler.
 const ModelSetup = {
@@ -388,6 +389,10 @@ const ModelSetup = {
     document.body.style.overflow = 'hidden';
     this._status('', '');
     const state = await fetchAPI('/api/settings/model');
+    const hermesHint = document.getElementById('model-hermes-hint');
+    if (hermesHint && state && state.hermes_model_hint) {
+      hermesHint.textContent = state.hermes_model_hint;
+    }
     const base = document.getElementById('model-base-url');
     const model = document.getElementById('model-name');
     const key = document.getElementById('model-api-key');
@@ -474,7 +479,7 @@ const ModelSetup = {
         return;
       }
       this.close();
-      showToast('Model connected — recall ordering and memory AI can use it now.', 'success');
+      showToast('Model saved for Nexus — recall ordering and memory AI can use it now.', 'success');
       loadRecallOrdering();
       loadStatus();
     } catch (err) {

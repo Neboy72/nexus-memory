@@ -81,13 +81,12 @@ search, saving and recall work without an AI model, because embeddings run local
 **Optional:** a chat model — only if you want search results re-ordered and old memories
 sorted automatically. Without one both features stay quiet and nothing breaks. To connect
 it: open the dashboard → **Connect model** → address (pre-filled for local Ollama), key
-(empty is fine for Ollama), model name → **Test connection** → **Save**. One entry feeds
-both tiles: search ordering reads `model.default` plus a provider block in
-`~/.hermes/config.yaml` (mode 600), and — unless you untick "Also sort old memories" —
-the same address, key and model are stored under `fuel` in `~/.nexus-memory/config.json`
-(mode 600). The Memory AI tile reads that at call time, so no restart is needed. The
-environment still wins: a `NEXUS_FUEL_*` value in the service's environment overrides
-the stored binding.
+(empty is fine for Ollama), model name → **Test connection** → **Save**. The form writes
+only Nexus' own `~/.nexus-memory/config.json` (mode 600): `rerank.llm` for search ordering
+and — unless you untick "Also sort old memories" — `fuel` for memory AI, which the Memory
+AI tile reads at call time (no restart). It never edits Hermes' `config.yaml`; to choose
+the model your Hermes agent itself uses, run `hermes model`. The environment still wins: a
+`NEXUS_FUEL_*` value in the service's environment overrides the stored binding.
 
 ### Tell your agent to install it
 
@@ -145,6 +144,8 @@ The local service on `127.0.0.1:9122` uses per-agent keys (`x-nexus-service-key`
 
 > **What this protection does not cover:** the model assumes the machine's own user account is trustworthy. Anything running as the same user, any program with write access to `<data-dir>` (other plugins, backup tools, sync services such as Dropbox/iCloud), or any process that can read `service_auth.key` can enrol itself as an existing harness. Real separation needs separate OS users; that is deliberately out of scope for now. Keep the data directory restricted and treat backups of it as sensitive.
 
+> **Service and dashboard environment, and Paperless:** the service and the dashboard read `NEXUS_ENV_FILE` / `~/.hermes/.env` only for keys Nexus itself uses (`NEXUS_*` and its embedding/LLM provider keys); other host secrets in that shared file never enter the service or dashboard process, and values are never logged. When one service is shared by several Hermes profiles, `NEXUS_PAPERLESS_TOKEN` in its start environment is the token of the profile that started it. For per-profile Paperless name resolution, send the profile's token in the authenticated `x-nexus-paperless-token` request header on `/mcp`, or run a separate service port per profile (the token header is never logged and an explicit empty value blocks the start-environment fallback).
+
 - **Ollama is not part of the automatic path.** It is extra software that not every machine has, so the automatic path never depends on it. If you run Ollama and want to use it, choose it explicitly: `NEXUS_EMBEDDING_PROVIDER=ollama` (then `ollama pull qwen3-embedding:0.6b`).
 - **A cloud provider** (OpenAI, Google, Jina) is only used when you name it explicitly — `NEXUS_EMBEDDING_PROVIDER=<name>` plus its key. A key alone is not enough, and there is no silent cloud fallback.
 - **Not sure?** `python3 -m nexus_memory.wizard` scans your machine, lists every provider with its status and recommends one.
@@ -181,8 +182,9 @@ Connected agents, memory graph with filters, inspector for every memory, drift s
 
 Two optional features let a chat model work on your memories: **recall ordering** (re-orders the
 candidate pool of a search) and **memory AI** (consolidation). Both use the model and the endpoint
-of the installation that runs them — `model.default` and the provider block of your agent
-configuration, or the environment overrides named below. **Nothing is built in**: without a
+stored in Nexus' own `~/.nexus-memory/config.json` (`rerank.llm` and `fuel`) or the environment
+overrides named below; a model in Hermes' `config.yaml` is still read as a fallback when no own
+binding exists, but the dashboard never writes that file. **Nothing is built in**: without a
 configured model nothing is called at all, you get one warning per process, and the previous order
 is kept.
 
@@ -190,8 +192,10 @@ is kept.
   show the model a call would use, and name the monthly cap.
 - **Or over the endpoint.** `GET /api/settings/rerank` returns `enabled`, `reranker`, `pool`,
   `llm_model` and `llm_configured`; `POST` the same route with `{"enabled": true}` to switch it. The
-  write is atomic, keeps every other key of your configuration and takes a timestamped backup
-  first; invalid input answers `400` and leaves the file untouched.
+  write goes to `~/.nexus-memory/config.json`, is atomic, keeps every other key of your
+  configuration and takes a timestamped backup first; invalid input answers `400` and leaves the
+  file untouched. Hermes' `config.yaml` is never written; use `hermes model` for the agent's own
+  model.
 - **Environment overrides.** `NEXUS_RERANK=0/1` and `NEXUS_RERANKER` for recall ordering;
   `NEXUS_RERANK_LLM_BASE_URL`, `NEXUS_RERANK_LLM_API_KEY` and `NEXUS_RERANK_LLM_MODEL` for its
   endpoint; `NEXUS_CONSOLIDATION=0/1` and `NEXUS_CONSOLIDATION_MODEL` for memory AI. The size of

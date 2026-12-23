@@ -239,10 +239,27 @@ def load_rerank_config(config_path: Optional[str] = None) -> Dict[str, Any]:
         "llm_model": None,
         "llm_configured": False,
     }
+    # Hermes ist eine moegliche weitere Quelle, nicht die Voraussetzung.
+    # Zuerst seine Werte lesen; die eigene Konfiguration gewinnt danach je
+    # Feld. So verdeckt ein eigener ``rerank.llm``-Block nicht den Schalter
+    # ``nexus-memory.rerank`` aus Hermes. Beide Quellen werden getrennt
+    # gelesen: eine kaputte Hermes-Datei darf die eigene Konfiguration nicht
+    # unlesbar machen.
     try:
-        # Eigene Konfiguration zuerst: Nexus Memory darf nicht voraussetzen,
-        # dass ein Agent installiert ist. Hermes ist eine moegliche weitere
-        # Quelle, nicht die Voraussetzung.
+        path = hermes_config_path(config_path)
+        if os.path.exists(path):
+            import yaml
+
+            with open(path) as f:
+                full = yaml.safe_load(f) or {}
+            block = full.get("nexus-memory", {}) or {}
+            cfg["enabled"] = bool(block.get("rerank", False))
+            cfg["reranker"] = str(block.get("reranker", DEFAULT_RERANKER))
+            cfg["pool_k"] = int(block.get("rerank_pool", DEFAULT_POOL_K))
+    except Exception as exc:  # fail-open: Hermes ergaenzt nur
+        logger.debug("rerank config read skipped (hermes): %s", exc)
+
+    try:
         own = read_nexus_config()
         own_block = own.get("rerank") if isinstance(own.get("rerank"), dict) else {}
         if own_block:
@@ -252,22 +269,8 @@ def load_rerank_config(config_path: Optional[str] = None) -> Dict[str, Any]:
                 cfg["reranker"] = str(own_block.get("reranker"))
             if own_block.get("pool_k") is not None:
                 cfg["pool_k"] = int(own_block.get("pool_k"))
-
-        path = hermes_config_path(config_path)
-        if os.path.exists(path):
-            import yaml
-
-            with open(path) as f:
-                full = yaml.safe_load(f) or {}
-            block = full.get("nexus-memory", {}) or {}
-            # Hermes fuellt nur, was die eigene Konfiguration nicht gesetzt hat.
-            if not own_block:
-                cfg["enabled"] = bool(block.get("rerank", False))
-                cfg["reranker"] = str(block.get("reranker", DEFAULT_RERANKER))
-                cfg["pool_k"] = int(block.get("rerank_pool", DEFAULT_POOL_K))
-
     except Exception as exc:  # fail-open: defaults stand
-        logger.debug("rerank config read skipped: %s", exc)
+        logger.debug("rerank config read skipped (own): %s", exc)
 
     # Env overrides win over config file. Accepted falsy tokens match the
     # shared boolean-env vocabulary (case-insensitive): 0/false/no/off/n/"".
