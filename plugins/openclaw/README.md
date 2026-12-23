@@ -289,6 +289,29 @@ Tests: `test-guardrail-shell-resolution.mjs` covers the bypass matrix
 `$HOME`/`~`, alternative delete tools, rule-store errors) plus positive literal
 targets; see also the existing guardrail, pre-tool-gate and forget-owner tests.
 
+### Guardrail coverage for `apply_patch` (0.22.109)
+
+The host's `apply_patch` tool changes files through a single patch string
+instead of a shell command or `file_path`. ClawHub flagged that
+`*** Delete File: path` could remove a protected file without the protection
+rules being checked. Both `nexus_guardrail_check` and the `before_tool_call`
+gate now parse every patch operation and check its concrete target fail-closed:
+
+- `*** Delete File: path` is checked as **delete**; relative paths resolve
+  against the trusted working directory and become `indeterminate` when none
+  is available.
+- `*** Update File: path` and `*** Add File: path` are checked as
+  **overwrite**.
+- `*** Move to: dest` checks the destination as **overwrite** and the
+  preceding `Update File` source as **delete** (the move removes it).
+- Fixed protected paths (`~/.openclaw`, `~/.hermes`, `~/nexus-memory`) still
+  block even with an empty rule store; an unreadable or unrecognized patch
+  payload is never allowed.
+
+Tests: `test-guardrail-apply-patch.mjs` covers the tool and the execution
+boundary with protected/unprotected targets, relative/absolute paths, missing
+cwd, move/add/update/delete, fixed protected paths and rule-store failure.
+
 ### Access Levels
 
 Nexus Memory supports three access levels with hierarchical filtering:

@@ -35,6 +35,7 @@ import {
   classifyAction,
   evaluateGuardrail,
   guardrailResponse,
+  isPatchTool,
   matchesFixedProtectedTarget,
   pathMatches,
   trustedCwd,
@@ -413,7 +414,10 @@ export function buildPreToolGateHandler(
     // see step 3), everything else destructive is checked against the rules.
     const isPlanLockWrite =
       toolName === "write" && String(params.path ?? "") === resolvePlanLockPath(cfg.planGate)
-    if (!isPlanLockWrite && (command || PATH_CARRYING_TOOLS[toolName] !== undefined)) {
+    if (
+      !isPlanLockWrite &&
+      (command || PATH_CARRYING_TOOLS[toolName] !== undefined || isPatchTool(toolName))
+    ) {
       const evaluation = await evaluateGuardrail(
         qdrantClient,
         cfg,

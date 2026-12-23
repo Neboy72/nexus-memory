@@ -67,6 +67,58 @@ export const PATH_CARRYING_TOOLS: Record<string, string> = {
 }
 
 /**
+ * 0.22.109 (ClawHub: "Patch-Based File Deletion Bypasses Protection-Rule
+ * Enforcement"): the host's apply_patch tool changes files through a single
+ * patch string instead of `command` or `file_path`. `*** Delete File: path`
+ * removes a file, `*** Update File: path` followed by `*** Move to: dest`
+ * removes the source and writes the destination, and `Update File` / `Add File`
+ * overwrite their target. Every operation must go through the same rules as
+ * shell deletes and direct-path writes.
+ */
+export type PatchOperation = { path: string; action: "delete" | "overwrite" }
+
+export function isPatchTool(toolName: string): boolean {
+  return /^apply_?patch$/i.test(toolName.trim())
+}
+
+function patchTextOf(toolInput: Record<string, unknown>, command: string): string {
+  for (const field of ["input", "patch", "command"]) {
+    const value = toolInput[field]
+    if (typeof value === "string" && value.trim()) return value
+  }
+  return typeof command === "string" ? command : ""
+}
+
+/** Parse the file operations of an apply_patch payload (OpenClaw patch format). */
+export function parsePatchOperations(patch: string): PatchOperation[] {
+  const ops: PatchOperation[] = []
+  let pendingUpdate: PatchOperation | null = null
+  for (const line of patch.split(/\r?\n/)) {
+    const match = /^\s*\*\*\*\s+(Delete File|Update File|Add File|Move to):\s*(.*?)\s*$/i.exec(line)
+    if (!match) continue
+    const kind = match[1].toLowerCase()
+    const path = match[2].replace(/^['"]|['"]$/g, "").trim()
+    if (!path) continue
+    if (kind === "delete file") {
+      ops.push({ path, action: "delete" })
+      pendingUpdate = null
+    } else if (kind === "update file") {
+      pendingUpdate = { path, action: "overwrite" }
+      ops.push(pendingUpdate)
+    } else if (kind === "move to") {
+      // The move removes the file named by the preceding Update File header.
+      if (pendingUpdate) pendingUpdate.action = "delete"
+      ops.push({ path, action: "overwrite" })
+      pendingUpdate = null
+    } else {
+      ops.push({ path, action: "overwrite" })
+      pendingUpdate = null
+    }
+  }
+  return ops
+}
+
+/**
  * Path-ish tokens inside a command or rule text.
  *
  * H124: the bare classic targets `~`, `/` and `.` are matched explicitly.
@@ -1251,6 +1303,61 @@ export async function evaluateGuardrail(
     directPathField && typeof toolInput[directPathField] === "string"
       ? String(toolInput[directPathField]).trim()
       : ""
+
+  // 0.22.109: apply_patch deletes/moves/updates files without a `command` and
+  // without a single `file_path`. Resolve every patch operation before the
+  // empty-command shortcut and before generic destructive-text classification,
+  // which did not recognize `*** Delete File: path`.
+  if (isPatchTool(checkedToolName)) {
+    const patchText = patchTextOf(toolInput, command)
+    if (!patchText.trim()) {
+      return { verdict: "allow", reason: "Empty command", matches: [] }
+    }
+    const patchOps = parsePatchOperations(patchText)
+    if (patchOps.length === 0) {
+      return {
+        verdict: "indeterminate",
+        reason:
+          "Destructive action (apply_patch) with unrecognized patch target — cannot prove the target is unprotected",
+        matches: [],
+      }
+    }
+    const patchTargets: PatchOperation[] = []
+    for (const op of patchOps) {
+      if (!isAbsolutePath(expandHome(op.path)) && base === null) {
+        return { verdict: "indeterminate", reason: INDETERMINATE_REASON, matches: [] }
+      }
+      patchTargets.push({ path: comparisonPath(op.path, base), action: op.action })
+    }
+    const rules = await loadProtectionRules(qdrantClient, base)
+    if (rules === null) {
+      return {
+        verdict: "block",
+        reason: "Destructive action (patch) but protection rules unavailable — fail-closed",
+        matches: [],
+      }
+    }
+    const matched: RuleMatch[] = []
+    for (const target of patchTargets) {
+      matched.push(...collectMatches([target.path], rules, target.action))
+    }
+    if (matched.length > 0) {
+      const actions = [...new Set(patchTargets.map((t) => t.action))].join("/")
+      return {
+        verdict: "block",
+        reason: `Destructive action (${actions}) on protected target`,
+        matches: matched,
+      }
+    }
+    if (patchTargets.some((t) => matchesFixedProtectedTarget(t.path))) {
+      return {
+        verdict: "block",
+        reason: "Destructive action (patch) on protected target",
+        matches: [],
+      }
+    }
+    return { verdict: "allow", reason: "Patch targets are unprotected", matches: [] }
+  }
 
   if (!command && !directPath) {
     return { verdict: "allow", reason: "Empty command", matches: [] }
