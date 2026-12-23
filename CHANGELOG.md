@@ -1,3 +1,11 @@
+## [0.22.108] - 2026-12-23
+
+**The Nexus dashboard no longer offers a second "Hermes Agent" on a machine that only has a bare `~/.hermes` config directory.**
+
+Hermes detection now requires a real installation marker: the `hermes` CLI or the `~/.hermes/hermes-agent` tree. A `~/.hermes` folder that only holds Nexus settings (for example `config.yaml` or state files created by Nexus) no longer counts as a Hermes installation. Previously any existing `~/.hermes` directory was enough, so on the K16 the dashboard listed an available Hermes seat next to the one connected from the Mac mini. `config_dir` and `nexus_installed` are only reported for an actual installation. No database or configuration migration is needed. OpenClaw plugin version bumped to 1.22.108.
+
+Tests: `tests/test_hermes_detect_marker.py` (3 cases) plus the agent cleanup and access-level suites.
+
 ## [0.22.107] - 2026-12-23
 
 **Secrets in texts written to memory are redacted before embedding and storage, with a warning that names only the type and count.**
