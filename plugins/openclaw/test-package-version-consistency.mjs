@@ -158,3 +158,7 @@ const peerRange = pkg.peerDependencies.openclaw
 assert.ok(lockRoot.peerDependencies?.openclaw, "package-lock root spiegelt peerDependencies.openclaw nicht (Drift oder Format)")
 assert.strictEqual(lockRoot.peerDependencies.openclaw, peerRange, "peerRange in package-lock driftet von package.json")
 console.log("PASS  Nr 408: package-lock peerRange gespiegelt:", peerRange)
+// Manifest-Version muss mit package.json uebereinstimmen (ClawHub: package-manifest-version-drift)
+const manifest = loadJson(new URL("./openclaw.plugin.json", import.meta.url), "plugins/openclaw/openclaw.plugin.json")
+assert.strictEqual(manifest.version, pkg.version, "openclaw.plugin.json version driftet von package.json")
+console.log("PASS  package-manifest-version: openclaw.plugin.json = package.json =", pkg.version)
