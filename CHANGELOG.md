@@ -1,3 +1,11 @@
+## [0.22.107] - 2026-12-23
+
+**Secrets in texts written to memory are redacted before embedding and storage, with a warning that names only the type and count.**
+
+A new standard-library-only guard in `nexus/secret_gate.py` runs centrally in `nexus/write_gate.py::prepare()` before any embedding or storage. It replaces typical credentials with markers of the form `[REDACTED:<type>]`, including PEM private-key blocks, AWS access keys and secret assignments, GitHub, Slack, OpenAI-style `sk-` and Telegram bot tokens, JWTs, `Authorization` headers, bare `Bearer`/`Basic` lines, and generic `api_key`/`secret`/`token`/`password`/`passwort` assignments. Writes are not rejected; `secret_warnings` reports only the type and count, never the value, and the redaction is idempotent. Bare hex strings, UUIDs, Git hashes and prose without credential context are deliberately left untouched. MCP `remember`, the library path and the Hermes memory provider pass the warning through. No new dependency is added. OpenClaw plugin version bumped to 1.22.107.
+
+Tests: `tests/test_secret_gate.py` (74 cases) plus the existing write-gate and related suites.
+
 ## [0.22.106] - 2026-12-22
 
 **OpenClaw incident reporting is off by default and sends only sanitized metadata when explicitly enabled.**
