@@ -38,4 +38,4 @@ package = false
 # another review. The sha cannot move. `tests/test_pin_chain_is_closed.py`
 # proves both places name it and that the commit the catalog pins changes no
 # engine file over it.
-nexus-memory = { git = "https://github.com/Neboy72/nexus-memory.git", rev = "26ecc58a63805a518073f52fd682ecb8448b9d3b" }
+nexus-memory = { git = "https://github.com/Neboy72/nexus-memory.git", rev = "8ed6cb3266aefab46ed65ed7d55ba0823ad0dcc9" }
