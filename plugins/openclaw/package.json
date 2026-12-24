@@ -1,8 +1,8 @@
 {
   "name": "@neboy72/nexus-memory",
-  "version": "1.22.115",
+  "version": "1.22.116",
   "type": "module",
-  "description": "Long-term memory for OpenClaw on Qdrant. OpenClaw shares one store with Hermes Agent, Claude Code, OpenCode / OpenBot and the DeepSeek Harness — each agent with its own key — and any other MCP-capable agent can join over the Nexus MCP server. Auto-Recall injects relevant memories before every turn and Auto-Capture stores facts after each turn. Self-hosted and private by default (local embeddings, nothing leaves your machine unless you add a cloud key). Every stored memory names its author, writes without one are refused, typical secrets are redacted before storage, and Paperless papers can be kept out of auto-recall by origin. Use when the user asks to remember, recall or search memory, or needs context from past sessions.",
+  "description": "Long-term memory for OpenClaw on Qdrant. OpenClaw shares one store with Hermes Agent, Claude Code, OpenCode / OpenBot and the DeepSeek Harness — each agent with its own key — and any other MCP-capable agent can join over the Nexus MCP server. Auto-Recall injects relevant memories before every turn and Auto-Capture stores facts after each turn. Self-hosted and private by default: local embeddings through HuggingFace (Qwen3-Embedding-0.6B, downloaded automatically on first use) with no account or API key — Ollama is not required, and nothing leaves your machine unless you add a cloud key. Every stored memory names its author, writes without one are refused, typical secrets are redacted before storage, and Paperless papers can be kept out of auto-recall by origin. Use when the user asks to remember, recall or search memory, or needs context from past sessions.",
   "license": "MIT",
   "files": [
     "README.md",

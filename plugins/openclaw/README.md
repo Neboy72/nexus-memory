@@ -4,8 +4,9 @@ Long-term memory for [OpenClaw](https://openclaw.ai), powered by [Qdrant](https:
 
 > **Thin TypeScript plugin** that reads from Qdrant REST directly and writes
 > through the local Nexus service's shared write gate (`POST /write`).
-> Embeddings via the Nexus service, OpenAI, Ollama, Google, or Jina — all over
-> HTTP.
+> Embeddings default to the local Nexus service (local HuggingFace, no extra
+> software, no Ollama required). OpenAI, Ollama, Google, and Jina can be
+> selected explicitly — all over HTTP.
 
 ## Install
 
@@ -60,35 +61,8 @@ cp -r ~/nexus-memory/plugins/openclaw ~/.openclaw/plugins/nexus-memory
    docker run -d -p 6333:6333 qdrant/qdrant
    ```
 
-2. **Embedding source** — pick one. Every Recall and every Capture embeds
-   through it, so the plugin has nothing to recall or capture without one.
-
-   **a. Ollama — local, free, recommended for a fresh install**
-
-   ```bash
-   ollama pull qwen3-embedding:0.6b
-   ```
-
-   Then name the provider in the plugin config (see
-   [Configuration](#configuration)): `"embedding": { "provider": "ollama" }`.
-   Default model `qwen3-embedding:0.6b`, 1024 dimensions. Exporting
-   `OLLAMA_HOST` or `OLLAMA_BASE_URL` also selects Ollama — and that endpoint —
-   when the config names no provider.
-
-   **b. A cloud provider with your own key** — name the provider in the config
-   (`"provider": "openai"` etc.) and export its key:
-
-   | Provider | Env Var | Default Model | Dimensions |
-   |----------|---------|---------------|------------|
-   | **OpenAI** | `OPENAI_API_KEY` | `text-embedding-3-small` | 1536 |
-   | **Google** | `GOOGLE_API_KEY` | `text-embedding-004` | 768 |
-   | **Jina** | `JINA_API_KEY` | `jina-embeddings-v3` | 1024 |
-
-   ```bash
-   export OPENAI_API_KEY="<dein-schluessel>"
-   ```
-
-   **c. The local Nexus service** — only if you run Nexus Memory yourself:
+2. **The local Nexus service** — required for writes and the default embedding
+   path. Install it from the repository:
 
    ```bash
    # Install from the repository — NOT from PyPI (see note below).
@@ -97,6 +71,14 @@ cp -r ~/nexus-memory/plugins/openclaw ~/.openclaw/plugins/nexus-memory
    nexus-memory serve   # http://127.0.0.1:9122
    ```
 
+   **Embeddings work locally with no extra software and no Ollama.** On first
+   use, Nexus embeds through HuggingFace: `sentence-transformers` ships as a
+   normal dependency and downloads `Qwen/Qwen3-Embedding-0.6B` (~1.2 GB, cached
+   after the first use) — 1024 dimensions, multilingual. Nothing leaves the
+   machine, no account or API key is needed. The plugin defaults to the local
+   Nexus service (`embedding.provider: "nexus"`) and asks it for vectors via
+   `POST /embed`, so it shares the same vector space as every other agent.
+
    > **The PyPI package named `nexus-memory` is not this project.** PyPI serves
    > version 1.0.2 with the note "DEPRECATED: renamed to smriti-memcore", so
    > `pip install nexus-memory` installs someone else's package. Install from
@@ -104,18 +86,46 @@ cp -r ~/nexus-memory/plugins/openclaw ~/.openclaw/plugins/nexus-memory
    > `pip install "git+https://github.com/Neboy72/nexus-memory.git"` if your pip
    > may install from Git).
 
-   This is our in-house setup, not the default for a ClawHub install: the
-   plugin does not ship that service. Point the plugin elsewhere with
-   `embedding.baseUrl`; the service picks its own embedding backend through the
-   engine's `NEXUS_EMBEDDING_PROVIDER`.
+   The plugin does not ship that service; point it elsewhere with
+   `embedding.baseUrl` or `writeGate.url` if it runs on another address. The
+   service picks its own embedding backend through the engine's
+   `NEXUS_EMBEDDING_PROVIDER`.
 
-   > **Without one of these three sources** the plugin still loads, but there is
-   > no Recall and no Capture. `openclaw plugins doctor` and the plugin's
+3. **Optional embedding providers** — only when you deliberately choose one;
+   Ollama is never required and never selected automatically:
+
+   - **Ollama (explicit local choice)** — only if you already run Ollama:
+
+     ```bash
+     ollama pull qwen3-embedding:0.6b
+     ```
+
+     Then name the provider in the plugin config (see
+     [Configuration](#configuration)): `"embedding": { "provider": "ollama" }`.
+     Default model `qwen3-embedding:0.6b`, 1024 dimensions. Exporting
+     `OLLAMA_HOST` or `OLLAMA_BASE_URL` also selects Ollama — and that endpoint —
+     when the config names no provider.
+
+   - **A cloud provider with your own key** — name the provider in the config
+     (`"provider": "openai"` etc.) and export its key:
+
+     | Provider | Env Var | Default Model | Dimensions |
+     |----------|---------|---------------|------------|
+     | **OpenAI** | `OPENAI_API_KEY` | `text-embedding-3-small` | 1536 |
+     | **Google** | `GOOGLE_API_KEY` | `text-embedding-004` | 768 |
+     | **Jina** | `JINA_API_KEY` | `jina-embeddings-v3` | 1024 |
+
+     ```bash
+     export OPENAI_API_KEY="<your-api-key>"
+     ```
+
+   > **Without a reachable embedding source** the plugin still loads, but there
+   > is no Recall and no Capture. `openclaw plugins doctor` and the plugin's
    > self-report show it.
 
-3. **The Nexus service for writes** — since 10.11.2026 every write goes to
+4. **Writes go through the shared gate** — since 10.11.2026 every write goes to
    `POST /write` on `writeGate.url`, where the shared write gate checks it
-   before anything reaches Qdrant. Run it from a repository checkout with
+   before anything reaches Qdrant. Run the local service with
    `nexus-memory serve` (http://127.0.0.1:9122) and put the installation key
    (`~/.nexus-memory/service_auth.key`) in `writeGate.key`. That key does one
    thing only: it enrolls the agent (`POST /enroll`), and the plugin then keeps
@@ -147,11 +157,6 @@ Add to `~/.openclaw/openclaw.json`:
             "url": "http://127.0.0.1:9122",
             "key": "${NEXUS_SERVICE_AUTH_KEY}"
           },
-          "embedding": {
-            "provider": "openai",
-            "model": "text-embedding-3-small",
-            "apiKey": "${OPENAI_API_KEY}"
-          },
           "autoRecall": true,
           "autoCapture": true,
           "maxRecallResults": 10,
@@ -175,10 +180,10 @@ Add to `~/.openclaw/openclaw.json`:
 | `collection` | `string` | `nexus` | Qdrant collection name |
 | `writeGate.url` | `string` | — (required) | Nexus service base URL; writes go to `POST /write` there, never straight to Qdrant |
 | `writeGate.key` | `string` | — (required) | Installation key (`<data-dir>/service_auth.key`): enrolls once, data calls then use `<data-dir>/agent_keys/openclaw.key`; supports `${ENV_VAR}` |
-| `embedding.provider` | `string` | auto-detected | `openai`, `ollama`, `google`, or `jina` |
+| `embedding.provider` | `string` | `nexus` (local service; `ollama` only if `OLLAMA_HOST` or `OLLAMA_BASE_URL` is exported) | `nexus`, `openai`, `ollama`, `google`, or `jina` |
 | `embedding.model` | `string` | provider default | Embedding model name |
 | `embedding.apiKey` | `string` | env var | API key (supports `${ENV_VAR}` interpolation) |
-| `embedding.baseUrl` | `string` | provider default | Base URL (mainly for Ollama) |
+| `embedding.baseUrl` | `string` | provider default | Base URL (local Nexus service or Ollama) |
 | `embedding.dimensions` | `number` | provider default | Vector dimensions |
 | `autoRecall` | `boolean` | `true` | Inject relevant memories before every AI turn |
 | `autoCapture` | `boolean` | `true` | Store conversation turns to Qdrant after each AI turn |
@@ -718,7 +723,7 @@ plugins/openclaw/
 │   └── openclaw.d.ts      # OpenClaw SDK type declarations
 ├── lib/
 │   ├── config.ts          # Config parser + schema
-│   ├── embedder.ts        # Embedding provider (OpenAI/Ollama/Google/Jina)
+│   ├── embedder.ts        # Embedding provider (Nexus service/OpenAI/Ollama/Google/Jina)
 │   └── qdrant-client.ts   # Qdrant REST API client
 ├── hooks/
 │   ├── trigger.ts         # isInteractiveTrigger helper

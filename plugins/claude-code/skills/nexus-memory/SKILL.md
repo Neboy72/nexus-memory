@@ -1,6 +1,6 @@
 ---
 name: nexus-memory
-version: 0.1.20
+version: 0.1.21
 description: >
   Persistent memory for Claude Code powered by Qdrant. Auto-Recall injects
   relevant memories before each prompt, Auto-Capture stores facts after each
@@ -9,13 +9,14 @@ description: >
   Filed papers — invoices, contracts — share the store as `source=paperless`
   and are searched on demand with `search_documents`; keep them out of
   auto-recall by origin (`NEXUS_RECALL_EXCLUDE_SOURCES=paperless`).
-  Self-hosted and private by default: embeddings run locally with
-  Qwen3-Embedding-0.6B, nothing leaves the machine unless you add a cloud
-  key. Shares one store with OpenClaw, Hermes Agent, OpenCode / OpenBot and
-  the DeepSeek Harness, each agent with its own key; any other MCP-capable
-  agent can connect over the Nexus MCP server. Use when the user asks to
-  "remember", "recall", "search memory", or when project context from past
-  sessions is needed.
+  Self-hosted and private by default: embeddings run locally through
+  HuggingFace with Qwen3-Embedding-0.6B, downloaded automatically on first
+  use; nothing leaves the machine unless you add a cloud key, and Ollama is
+  not required. Shares one store with OpenClaw, Hermes Agent, OpenCode /
+  OpenBot and the DeepSeek Harness, each agent with its own key; any other
+  MCP-capable agent can connect over the Nexus MCP server. Use when the user
+  asks to "remember", "recall", "search memory", or when project context
+  from past sessions is needed.
 ---
 
 # Nexus Memory
@@ -37,7 +38,10 @@ MCP server.
 ### Setup (once)
 
 The default embedding path is local: the local Nexus service on
-`127.0.0.1:9122` embeds with its own model. Install and start it once:
+`127.0.0.1:9122` embeds through HuggingFace (`sentence-transformers`, which
+ships with the package) and downloads `Qwen/Qwen3-Embedding-0.6B` (~1.2 GB,
+cached after first use) — 1024 dimensions, multilingual. No account or API key
+is needed, and **Ollama is not required**. Install and start the service once:
 
 ```bash
 # Do NOT `pip install nexus-memory`: the PyPI package of that name is a
@@ -47,9 +51,10 @@ pip install -e ~/nexus-memory
 nexus-memory serve        # http://127.0.0.1:9122, installed as a user service
 ```
 
-The explicit local alternative is Ollama (`ollama pull qwen3-embedding:0.6b`
-with `NEXUS_EMBEDDING_PROVIDER=ollama`). Cloud embedders are opt-in: they run
-only if `NEXUS_EMBEDDING_PROVIDER` names one *and* its key is present. A fresh
+Ollama is optional and never selected automatically: only if you run it and
+explicitly set `NEXUS_EMBEDDING_PROVIDER=ollama` (after
+`ollama pull qwen3-embedding:0.6b`). Cloud embedders are opt-in: they run only
+if `NEXUS_EMBEDDING_PROVIDER` names one *and* its key is present. A fresh
 install sends nothing off the machine.
 
 Point the hooks elsewhere with `NEXUS_SERVICE_URL` if the service listens
@@ -93,7 +98,7 @@ Environment variables (`.env` or shell):
 | `NEXUS_DATA_DIR` | `~/.nexus-memory` | Keys, reports, service state |
 | `NEXUS_QDRANT_URL` | `http://localhost:6333` | Qdrant server URL |
 | `NEXUS_COLLECTION` | `nexus` | Collection name |
-| `NEXUS_EMBEDDING_PROVIDER` | `auto` | `auto` (local Nexus service; default is local), `ollama`, `openai`, `google`, `jina` |
+| `NEXUS_EMBEDDING_PROVIDER` | `auto` | `auto` (local HuggingFace through the Nexus service; default is local), `ollama` (explicit only), `openai`, `google`, `jina` |
 | `NEXUS_EMBEDDING_MODEL` | `Qwen/Qwen3-Embedding-0.6B` | Local model, 1024 dimensions |
 | `NEXUS_MAX_RECALL` | `3` | Entries injected per prompt |
 | `NEXUS_RECALL_BUDGET` | `800` | Character budget for the injected block |
