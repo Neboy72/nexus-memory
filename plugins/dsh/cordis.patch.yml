@@ -2,7 +2,7 @@
     - id: nexus-memory
       name: '@local/dsh-nexus-memory'
       config:
-        # --- transport: redet HTTP mit einem laufenden `nexus-memory serve` ---
+        # --- transport: talks HTTP to a running `nexus-memory serve` ---
         transport: http
         baseUrl: 'http://127.0.0.1:9122'
         keyFile: '~/.nexus-memory/service_auth.key'
@@ -10,12 +10,12 @@
         captureCategory: session
 
         # --- Auto-Recall ---
-        # Drei Eintraege statt fuenf (Messung 20.11.2026 an 25 echten Fragen:
-        # fuenf Eintraege brachten 2,96 unpassende je Nachricht, drei 1,76).
-        # Diese Datei ueberschreibt die Vorgabe im Code, deshalb steht die Zahl
-        # hier und nicht nur in index.js. Ausschluss statt Erlaubnisliste:
-        # Protokolle (session) und Etiketten (entity) bleiben draussen, Wissen
-        # wie lesson/pattern/procedure kommt durch. Mindestpunktzahl bleibt aus.
+        # Three entries instead of five (measurement 20.11.2026 on 25 real questions:
+        # five entries brought 2.96 mismatched per message, three 1.76).
+        # This file overrides the default in the code, which is why the number is
+        # here and not only in index.js. Exclusion instead of an allowlist:
+        # logs (session) and labels (entity) stay out, knowledge
+        # like lesson/pattern/procedure passes. Minimum score stays off.
         recall: true
         recallLimit: 3
         recallExcludeCategories:
@@ -30,9 +30,9 @@
         captureMaxChars: 1600
         captureSubagents: false
 
-        # --- Fallback ohne Daemon: transport: stdio --------------------------
-        # Nur noetig, wenn kein nexus-memory-Dienst laeuft, aber das Python-Paket
-        # installiert ist. Pfade sind Beispiele, bitte an das eigene System anpassen.
+        # --- Fallback without daemon: transport: stdio --------------------------
+        # Only needed if no nexus-memory service is running, but the Python package
+        # is installed. Paths are examples, please adapt them to your own system.
         # transport: stdio
         # python: '/pfad/zu/python3'
         # nexusHome: '/pfad/zu/nexus-memory'
@@ -41,12 +41,12 @@
         # qdrantPort: 6333
         # embeddingProvider: ollama
 
-    # --- Werkzeuge: recall, remember, forget, fact_history, report, health ----
-    # Der Harness bringt einen MCP-Client mit; damit werden die Nexus-Werkzeuge zu
-    # echten Werkzeugen des Agenten, nicht nur zu automatischem Erinnern.
-    # Der Agentenschluessel kommt aus der Umgebung: `nexus-memory-dsh-install`
-    # (oder das Install-Skript) legt ihn nach dem Enroll in <profil>/.env ab.
-    # Fehlt er, startet der Harness trotzdem — dann nur ohne Werkzeuge.
+    # --- Tools: recall, remember, forget, fact_history, report, health ----
+    # The harness ships an MCP client; with it the Nexus tools become
+    # real tools of the agent, not just automatic remembering.
+    # The agent key comes from the environment: `nexus-memory-dsh-install`
+    # (or the install script) stores it in <profil>/.env after enrolment.
+    # If it is missing, the harness still starts — then only without tools.
     - id: mcp-nexus
       name: '@deepseek-ai/dsh-mcp-client'
       config:

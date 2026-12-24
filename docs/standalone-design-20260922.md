@@ -1,90 +1,90 @@
-# Design-Blatt: Full Standalone Independence (v0.21-Kandidat)
+# Design Sheet: Full Standalone Independence (v0.21 candidate)
 
-Stand: 22.09.2026, 20:10 Uhr · Status: WARTET AUF BLICK
-Baseline: ae37787 · OpenClaw 26/26 grün · Pytest 1945 passed / 3 skipped / 0 failed
-
----
-
-## Klartext (dieser Abschnitt zählt)
-
-**Was ändert sich für dich: NICHTS.** Der Butler (Auto-Injection) arbeitet genau wie heute.
-Nexus bekommt zusätzlich ein eigenes Leben: Er läuft künftig als eigener Dienst im Haus,
-startet beim Einschalten von selbst und lebt, auch wenn gerade kein Bot wach ist.
-
-**Die zwei obersten Gesetze (22.09.):**
-
-1. **Beim Plugin ändert sich nichts.** Alles bleibt wie bisher. Es wird höchstens besser.
-   Wird auch nur EINE Sache schlechter: Projekt Abbruch. Kein Workaround.
-2. **Der alte Install-Weg bleibt funktionieren.** Wer einem Bot sagt "installiere Nexus",
-   bekommt denselben funktionierenden Weg wie heute, ohne Standalone-Infrastruktur.
+As of: 22.09.2026, 20:10 · Status: AWAITING REVIEW
+Baseline: ae37787 · OpenClaw 26/26 green · Pytest 1945 passed / 3 skipped / 0 failed
 
 ---
 
-## Technischer Plan
+## Plain Terms (this section counts)
 
-### Was heute ist (Fakten aus dem Code)
+**What changes for you: NOTHING.** The butler (auto-injection) works exactly as today.
+Nexus additionally gets a life of its own: it will run as its own service in the house,
+starts on power-up by itself and lives even when no bot is awake right now.
 
-- Die Plugins (Hermes, OpenClaw) reden DIREKT mit Qdrant (localhost:6333), nicht über den
-  MCP-Server. Ihr Kernwert Auto-Injection hängt an Qdrant, nicht am Server.
-- Der MCP-Server (`nexus-memory`, 15 Werkzeuge) ist der stdio-Weg für Claude Code, Cursor
-  und jeden MCP-Client.
-- Qdrant läuft als Docker-Container. Embeddings: lokales HuggingFace-Modell (Qwen3-Embedding) oder explizit benannter Cloud-Provider (Keys in .env).
+**The two supreme laws (22.09.):**
 
-### Baustein A: `nexus serve` (HTTP-Dienst)
+1. **Nothing changes with the plugin.** Everything stays as before. At most it gets better.
+   If even ONE thing gets worse: project abort. No workaround.
+2. **The old install path keeps working.** Anyone who tells a bot "install Nexus"
+   gets the same working path as today, without standalone infrastructure.
 
-- Neuer Modus im bestehenden Server: `nexus-memory serve` startet MCP über Streamable HTTP
-  statt nur stdio. Port **9122** (geprüft frei; 9119 bis 9121 sind Hermes).
-- stdio bleibt unverändert als zweiter Weg. Nichts wird ersetzt.
-- Health-Endpoint auf 9122/healthz: meldet Qdrant-Erreichbarkeit, Embedder-Status, Version.
+---
 
-### Baustein B: launchd-Unit (Dienst im Haus)
+## Technical Plan
 
-- `ai.nexus.serve.plist` in ~/Library/LaunchAgents/ (Muster wie ai.hermes.*).
-- RunAtLoad + KeepAlive: startet beim Boot, kommt nach Crash selbst zurück.
-- Log nach ~/nexus-memory/logs/serve.log (Rotation, max 5 MB).
+### What exists today (facts from the code)
 
-### Baustein C: Eigener Fuel-Chain (der fetteste Teil)
+- The plugins (Hermes, OpenClaw) talk DIRECTLY to Qdrant (localhost:6333), not via the
+  MCP server. Their core value auto-injection depends on Qdrant, not on the server.
+- The MCP server (`nexus-memory`, 15 tools) is the stdio path for Claude Code, Cursor
+  and any MCP client.
+- Qdrant runs as a Docker container. Embeddings: local HuggingFace model (Qwen3-Embedding) or explicitly named cloud provider (keys in .env).
 
-- Der Consolidation-Daemon läuft künftig aus dem Dienst selbst, nicht mehr aus einem
-  Agenten heraus. Multi-Fuel (Ollama → OpenRouter → OpenAI-kompatibel) bleibt logisch
-  identisch, nur der Startort ändert sich.
-- Der Dienst liest dieselbe .env wie heute. Keine neuen Keys, keine neue Config-Quelle.
+### Component A: `nexus serve` (HTTP service)
 
-### Baustein D: Plugin-Vertrag (kein Umbau!)
+- New mode in the existing server: `nexus-memory serve` starts MCP over Streamable HTTP
+  instead of only stdio. Port **9122** (checked free; 9119 to 9121 are Hermes).
+- stdio remains unchanged as a second path. Nothing is replaced.
+- Health endpoint on 9122/healthz: reports Qdrant reachability, embedder status, version.
 
-- Hermes- und OpenClaw-Plugin bleiben, WIE SIE SIND: direkter Qdrant-Zugriff, unverändert.
-- Ihre Konfiguration bekommt höchstens EIN neues optionales Feld (health-check-Anzeige),
-  Standard aus. Vom Verhalten her: 1 zu 1, bewiesen durch die Test-Baseline.
+### Component B: launchd unit (service in the house)
 
-### Was NICHT gebaut wird
+- `ai.nexus.serve.plist` in ~/Library/LaunchAgents/ (pattern like ai.hermes.*).
+- RunAtLoad + KeepAlive: starts at boot, comes back by itself after a crash.
+- Log to ~/nexus-memory/logs/serve.log (rotation, max 5 MB).
 
-- Kein Transport-Zwang: MCP-stdio-Install (der Alt-Weg) bleibt erstklassig dokumentiert
-  und getestet.
-- Keine Qdrant-Migration, keine Collection-Änderung, kein Schema-Bruch.
-- Kein Auth-Bau (das ist Roadmap #2, kommt separat danach).
+### Component C: Own Fuel Chain (the fattest part)
 
-### Beweis-Kette (Abnahme, in dieser Reihenfolge)
+- The consolidation daemon will run from the service itself, no longer from inside an
+  agent. Multi-fuel (Ollama → OpenRouter → OpenAI-compatible) remains logically
+  identical, only the starting location changes.
+- The service reads the same .env as today. No new keys, no new config source.
 
-1. Plugin-Regression: volle Suite (1945) + OpenClaw (26) grün NACH dem Umbau, plus
-   Live-Gegenprobe: Auto-Injection in einem echten Hermes-Turn und OpenClaw-Turn, vorher/
-   nachher verglichen. EINE Verschlechterung = Abbruch (Gesetz 1).
-2. Alt-Weg: frische Testumgebung, Bot-Sag-Install nach AGENTS.md, funktioniert ohne
-   den Dienst. (Gesetz 2)
-3. Kill-Test: Dienst stoppen → KeepAlive holt ihn zurück → Health meldet wieder grün.
-4. Abnahme: "Läuft Nexus, ohne dass Hermes ihn anfasst?" (Ohr-Test)
+### Component D: Plugin Contract (no rebuild!)
+
+- Hermes and OpenClaw plugins stay AS THEY ARE: direct Qdrant access, unchanged.
+- Their configuration gets at most ONE new optional field (health-check display),
+  off by default. Behavior-wise: 1 to 1, proven by the test baseline.
+
+### What will NOT be built
+
+- No transport mandate: MCP stdio install (the old path) remains first-class documented
+  and tested.
+- No Qdrant migration, no collection change, no schema break.
+- No auth build (that is Roadmap #2, comes separately afterwards).
+
+### Proof Chain (acceptance, in this order)
+
+1. Plugin regression: full suite (1945) + OpenClaw (26) green AFTER the rebuild, plus
+   live counter-check: auto-injection in a real Hermes turn and OpenClaw turn, compared
+   before/after. ONE regression = abort (law 1).
+2. Old path: fresh test environment, bot-say install per AGENTS.md, works without
+   the service. (law 2)
+3. Kill test: stop the service → KeepAlive brings it back → health reports green again.
+4. Acceptance: "Does Nexus run without Hermes touching it?" (ear test)
 
 ### Rollback
 
-- Der Dienst ist ein ZUSATZ. Aus = launchd-Unit entladen, alles ist wie heute.
-- Vor jedem Schritt: git-Tag + Qdrant-Backup (heilig, wie immer).
+- The service is an ADDITION. Off = unload launchd unit, everything is as today.
+- Before every step: git tag + Qdrant backup (sacred, as always).
 
-### Wer baut
+### Who Builds
 
-- Claude Code Workers (DeepSeek V4.1 Flash, localhost:11434) bauen Bausteine A bis C
-  je mit Quellen-Pflicht (decision-gate bleibt aktiv). Der Agent reviewt jeden Baustein,
-  Replika-Container-Gegenprobe vor jedem Push.
+- Claude Code Workers (DeepSeek V4.1 Flash, localhost:11434) build components A to C
+  each with a source requirement (decision-gate remains active). The agent reviews each
+  component, replica container counter-check before every push.
 
-### Zeit (Schätzung, keine Zusage)
+### Time (estimate, no promise)
 
-- A: 1 bis 2 Abende · B: 1 Abend · C: 1 bis 2 Abende · Beweis-Kette: 1 bis 2 Abende.
-- Risiko-Meldung kommt aus Baustein C, sobald bekannt, nicht am Ende.
+- A: 1 to 2 evenings · B: 1 evening · C: 1 to 2 evenings · proof chain: 1 to 2 evenings.
+- A risk report comes from component C as soon as known, not at the end.

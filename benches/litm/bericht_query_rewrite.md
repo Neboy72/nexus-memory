@@ -1,94 +1,94 @@
-# Query-Rewriting: Bericht (13.09.2026)
+# Query Rewriting: Report (13.09.2026)
 
-Plan: Wiederaufbau + Verkabelung + Messung · Status: **Test-Repo fertig, wartet auf Produktiv-GO**
+Plan: Reconstruction + wiring + measurement · Status: **test repo ready, waiting for production GO**
 
-## 1. Der Fund
-Das Feature war schon einmal gebaut (v0.19.0, GO 07.09.) und beim v0.18-Rollback aus dem
-Prod-Repo gefallen. Ueberlebt: .pyc-Kompilate im Test-Repo + die Quelle im Hermes-Agent-Ordner
-(dort nie angeschlossen). Die v0.19-Version wurde aus den .pyc-Dateien rekonstruiert.
+## 1. The discovery
+The feature had already been built once (v0.19.0, GO 07.09.) and fell out of the
+prod repo during the v0.18 rollback. Survived: .pyc compiled files in the test repo + the source in the Hermes agent folder
+(never wired in there). The v0.19 version was reconstructed from the .pyc files.
 
-## 2. Rekonstruktion verifiziert
-24/24 Tests PASS (Original-Testfaelle aus den .pyc-Tests ausgelesen und ausgefuehrt).
-Env-Gate NEXUS_REWRITE (default AUS), fail-open bei Störung, Zahlen-Queries werden nie
-angetastet, Meta-Leak-Schutz, GLM-Denk-Wrapper-Entfernung.
+## 2. Reconstruction verified
+24/24 tests PASS (original test cases read out of the .pyc tests and executed).
+Env gate NEXUS_REWRITE (default OFF), fail-open on failure, numeric queries are never
+touched, meta-leak protection, GLM thinking-wrapper removal.
 
-## 3. Verkabelung (Claude Code, DeepSeek-Kette)
-18 Zeilen in plugins/memory/nexus/__init__.py: Rewrite sitzt in _recall() UND _do_prefetch()
-vor dem Embedding. Fuel-Chain wird nur gebaut wenn enabled() — null Kosten sonst.
-6/6 wiring-Tests PASS + alle 1131 bestehenden Produktionstests unberuehrt (nur Test-Repo).
+## 3. Wiring (Claude Code, DeepSeek chain)
+18 lines in plugins/memory/nexus/__init__.py: rewrite sits in _recall() AND _do_prefetch()
+before the embedding. Fuel chain is built only when enabled() — zero cost otherwise.
+6/6 wiring tests PASS + all 1131 existing production tests untouched (test repo only).
 
-## 4. Real-Bench (Live-Store, 12 echte saloppe Fragen)
-Recall@5 ohne Rewrite: 67% | mit Rewrite: 75% (+8 Punkte, enge Ground-Truth)
-- "das ding fur das auto ladens" -> "wallbox ladekabel elektroauto laden": vorher NICHT
-  gefunden, danach GEUNDEN. Das ist exakt der Anwendungsfall.
-- 3 Restfaelle analysiert: alle 3 Ground-Truth zu eng, keine Rewrite-Schuld.
-- 0 Verschlechterungen: kein einziger Fall, der vorher traf und danach nicht mehr.
-- Bereinigt reell: ~8-10 Punkte Gewinn, konservativ gemessen.
+## 4. Real bench (live store, 12 real colloquial questions)
+Recall@5 without rewrite: 67% | with rewrite: 75% (+8 points, tight ground truth)
+- "das ding fur das auto ladens" -> "wallbox ladekabel elektroauto laden": NOT
+  found before, FOUND after. This is exactly the use case.
+- 3 remaining cases analyzed: all 3 ground truths too tight, no fault of the rewrite.
+- 0 regressions: not a single case that hit before and no longer does afterwards.
+- Cleaned up, realistic: ~8-10 points gain, measured conservatively.
 
-## 5. Latenz + Kosten
-- p50 2,2s / max 3,1s je Frage (glm-5.3-flash via fuel chain)
-- 12 Rewrites + 5 Latenz-Test = 0,00 EUR (gratis Station, kein fuel_spend.json angelegt)
-- Nur bei saloppen kurzen Fragen aktiv: praezise Queries (Zahlen, >600 Zeichen, <3 Zeichen)
-  laufen ungeaendert.
+## 5. Latency + cost
+- p50 2.2s / max 3.1s per question (glm-5.3-flash via fuel chain)
+- 12 rewrites + 5 latency test = 0.00 EUR (free station, no fuel_spend.json created)
+- Active only for colloquial short questions: precise queries (numbers, >600 characters, <3 characters)
+  run unchanged.
 
-## 6. Was NICHT passierte
-- Kein Produktiv-Code angefasst (alles in ~/nexus-memory-test)
-- Kein Release, kein Push, kein Prod-Deploy
+## 6. What did NOT happen
+- No production code touched (everything in ~/nexus-memory-test)
+- No release, no push, no prod deploy
 
-## Produktion-Weg (nach GO)
-1. query_rewrite.py + Plugin-Patch in Prod-Repo uebernehmen (Feature-Branch)
-2. simplify-code + Verifier
-3. Release + 3 Plugins + Doku
-4. NEXUS_REWRITE=1 im Hermes-Env setzen (nur der Dienst)
+## Production path (after GO)
+1. Adopt query_rewrite.py + plugin patch in the prod repo (feature branch)
+2. simplify-code + verifier
+3. Release + 3 plugins + docs
+4. Set NEXUS_REWRITE=1 in the Hermes env (the service only)
 
-## Feinschliff-Review (13.09., simplify-review + Verifier)
+## Polish review (13.09., simplify review + verifier)
 
-3 parallele Reviewer (Reuse/Quality/Efficiency) + Verifier (Kimi K3): 16 Findings,
-ALLE gefixt, danach Verifier GREEN + 2 Rest-Findings auch gefixt:
+3 parallel reviewers (Reuse/Quality/Efficiency) + verifier (Kimi K3): 16 findings,
+ALL fixed, then verifier GREEN + 2 remaining findings also fixed:
 
-- SCHWER Fail-open-Luecke: Verkabelungs-Imports ungeschuetzt -> jetzt KOMPLETTER
-  try/except um alles; jeder Fehler = Original-Frage (bewiesen per Runtime-Test)
-- SCHWER Timeout-Block: haengender Station-Call blockierte bis 120s -> jetzt
-  future.result(timeout) + per-Station partial(timeout=10), bewiesen: 13.5s statt 120s
-- SCHWER Doppel-LLM-Calls: Prefetch-Thread + Recall formulierten doppelt ->
-  jetzt FIFO-Memo (64 Eintraege), bewiesen: 2. Call = 0 zusaetzliche LLM-Calls
-- SCHWER get_fuel pro Call (2 HTTP-Probes): -> Dispatcher 1x pro Provider gecached
-- SCHWER kein Output-Limit: -> per-Station timeout + 10s Wall-Clock
-- _clean_output delegiert an kanonische consolidation._extract_payload;
-  get_default_fuel() als zentrale Dispatcher-Quelle; Log-Level INFO->DEBUG (keine
-  Query-Inhalte im INFO-Log); toter _TIMEOUT_S-Kommentar durch echtes Enforcement ersetzt
-- Verifier-Rest-Findings: ValueError bei kaputtem NEXUS_REWRITE_TIMEOUT abgefangen,
-  FIFO-vs-LRU-Docstring korrigiert
+- SEVERE fail-open gap: wiring imports unprotected -> now COMPLETE
+  try/except around everything; every error = original question (proven by runtime test)
+- SEVERE timeout block: hanging station call blocked up to 120s -> now
+  future.result(timeout) + per-station partial(timeout=10), proven: 13.5s instead of 120s
+- SEVERE duplicate LLM calls: prefetch thread + recall phrased twice ->
+  now FIFO memo (64 entries), proven: 2nd call = 0 additional LLM calls
+- SEVERE get_fuel per call (2 HTTP probes): -> dispatcher cached 1x per provider
+- SEVERE no output limit: -> per-station timeout + 10s wall clock
+- _clean_output delegates to canonical consolidation._extract_payload;
+  get_default_fuel() as central dispatcher source; log level INFO->DEBUG (no
+  query contents in the INFO log); dead _TIMEOUT_S comment replaced by real enforcement
+- Verifier remaining findings: ValueError on broken NEXUS_REWRITE_TIMEOUT caught,
+  FIFO-vs-LRU docstring corrected
 
-Finaler Stand: 139/139 Tests (recon 24 + wiring 6 + Produktionstests 109),
-Runtime-Beweis 5/5, Verifier GREEN.
-
-
-## Verifikations-Addendum (13.09., System-Verifikationsanforderung)
-
-pytest-Set neu bestätigt: 139/139 (wiring 6 + Produktionstests 109 + recon 24),
-recon "ALLE TESTS PASS", Modul-Imports OK. Runtime-Beweis 5/5 erneut gefahren:
-(1) Rewrite-Recall 3 Treffer in 7.4s, (2) Memo: 2. Call = 0 zusaetzliche
-LLM-Calls, (3) Fail-open bei Dispatcher-Fehler, (4) Timeout 13.5s statt 120s,
-(5) Disabled = null Rewrite-Arbeit.
-
-Bekanntes Test-Skript-Artefakt: der bewusst eingeschleuste 300s-hang-Thread
-blockiert den Interpreter-EXIT (non-daemon executor thread) — rein kosmetisch
-im Test-Skript, alle 5 Beweiszeilen liegen auf stdout bevor er haengt. Im
-Produktiv-Pfad entscheidend ist future.result(timeout), das funktioniert
-(Beweis: Schritt 4, 13.5s).
+Final status: 139/139 tests (recon 24 + wiring 6 + production tests 109),
+runtime proof 5/5, verifier GREEN.
 
 
-## Default-AN-Umstellung (13.09., Nebos Entscheidung)
+## Verification addendum (13.09., system verification requirement)
 
-Nebos korrekter Einwand: default-AUS im oeffentlichen Repo = User finden den
-Schalter nie, Feature waere sinnlos eingepackt. Umgestellt:
+pytest set reconfirmed: 139/139 (wiring 6 + production tests 109 + recon 24),
+recon "ALL TESTS PASS", module imports OK. Runtime proof 5/5 run again:
+(1) rewrite recall 3 hits in 7.4s, (2) memo: 2nd call = 0 additional
+LLM calls, (3) fail-open on dispatcher error, (4) timeout 13.5s instead of 120s,
+(5) disabled = zero rewrite work.
 
-- enabled(): Default AN — NEXUS_REWRITE=0 ist die NOTBREMSE (nicht der An-Schalter)
-- User ohne erreichbare Fuel-Station: fail-open zur Original-Frage, null Kosten
-- Prompt-Beispiele + alle Tests neutralisiert (privater Name einer Bezugsperson
-  KOMPLETT aus Push-Kandidaten entfernt: query_rewrite.py, recon-Tests, 2 Bench-
-  Skripte, 2 pyc-Caches, Log-Datei)
-- recon-Tests angepasst: 'on by default' + 'brake =0 -> original' + 'no env ->
-  still rewrites (default on)' — alle PASS
-- Volle Suite: 1097 passed, 0 failed
+Known test-script artifact: the deliberately injected 300s hang thread
+blocks the interpreter EXIT (non-daemon executor thread) — purely cosmetic
+in the test script, all 5 proof lines are on stdout before it hangs. In the
+production path what matters is future.result(timeout), which works
+(proof: step 4, 13.5s).
+
+
+## Default-ON switch (13.09., Nebo's decision)
+
+Nebo's correct objection: default OFF in the public repo = users never find the
+switch, feature would be packaged pointlessly. Changed:
+
+- enabled(): default ON — NEXUS_REWRITE=0 is the EMERGENCY BRAKE (not the on switch)
+- Users without a reachable fuel station: fail-open to the original question, zero cost
+- Prompt examples + all tests neutralized (private name of a personal contact
+  COMPLETELY removed from push candidates: query_rewrite.py, recon tests, 2 bench
+  scripts, 2 pyc caches, log file)
+- recon tests adjusted: 'on by default' + 'brake =0 -> original' + 'no env ->
+  still rewrites (default on)' — all PASS
+- Full suite: 1097 passed, 0 failed

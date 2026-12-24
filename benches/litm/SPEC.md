@@ -1,101 +1,101 @@
-# Bench-Spec: Lost-in-the-Middle (LitM) Adaption
+# Bench Spec: Lost-in-the-Middle (LitM) Adaptation
 
-Stand: 13.09.2026 · Status: Bau läuft (GO erteilt)
-Repo: ~/nexus-memory-test (Test-Repo, KEIN Produktions-Code)
+As of: 13.09.2026 · Status: build in progress (GO given)
+Repo: ~/nexus-memory-test (test repo, NO production code)
 Plan: ~/.hermes/plans/memory-adaption-litm.md
 
-## 1. Was gemessen wird
+## 1. What is measured
 
-Der Auto-Recall-Block (Prefetch) injiziert Memories als Textblock in den Prompt.
-Steht die entscheidende Info in der Block-MITTE, überlesen Modelle sie öfter
-("Lost in the Middle"). Dieser Bench misst, wie oft das passiert, und prüft ob
-eine Umsortierung des Blocks die Trefferquote erhöht.
+The auto-recall block (prefetch) injects memories as a text block into the prompt.
+When the decisive info is in the MIDDLE of the block, models overlook it more often
+("Lost in the Middle"). This bench measures how often that happens and checks whether
+reordering the block increases the hit rate.
 
-## 2. Bench-Design
+## 2. Bench design
 
-### 2.1 Testdaten (synthetisch, KEINE echten Daten)
+### 2.1 Test data (synthetic, NO real data)
 
-- 45 Sessions, je 8 Fake-Memories (= 360 Injektions-Blöcke)
-- Jede Session hat genau 1 "Needle" (gezielte Fakten-Zeile mit eindeutiger ID
-  wie N-0042), platziert nach Rotation: Anfang / Mitte / Ende
-  (15x je Position, rotiert über Sessions)
-- Needles stammen aus 3 Themenbereichen (je 15): Homeinfra, Voice, Projekte —
-  gleiche Verteilung über Positionen
-- Distraktor-Memories: plausibel klingende Fake-Fakten (Namensschema
-  DIST-<n>), thematisch nah aber ohne die Needle-Info
-- Fixtures-File: benches/litm/fixtures.jsonl (ein Datensatz pro Session)
+- 45 sessions, 8 fake memories each (= 360 injection blocks)
+- Each session has exactly 1 "needle" (targeted fact line with a unique ID
+  such as N-0042), placed by rotation: beginning / middle / end
+  (15x per position, rotated across sessions)
+- Needles come from 3 topic areas (15 each): home infrastructure, voice, projects —
+  same distribution across positions
+- Distractor memories: plausible-sounding fake facts (naming scheme
+  DIST-<n>), thematically close but without the needle info
+- Fixtures file: benches/litm/fixtures.jsonl (one record per session)
 
-### 2.2 Prompt-Format
+### 2.2 Prompt format
 
-Jede Frage wird ALLEIN mit dem Injektions-Block gestellt (kein weiterer
-System-Kontext), exakt im Plugin-Format:
+Each question is asked ALONE with the injection block (no further
+system context), exactly in the plugin format:
 
     [category] score=0.87: Text ...
 
-Block-Kopf wie im Plugin: "Nexus Memory active. Relevant memories are
-automatically injected." — danach die Items, Budget 2400 Zeichen
-(NEXUS_PREFETCH_CHARS-Default der Produktion).
+Block header as in the plugin: "Nexus Memory active. Relevant memories are
+automatically injected." — followed by the items, budget 2400 characters
+(NEXUS_PREFETCH_CHARS default in production).
 
-### 2.3 Modelle (Kette, NIE Trainings-Tier)
+### 2.3 Models (chain, NEVER training tier)
 
-- Hauptmessung: glm-5.3-flash:cloud (Produktions-Main, beide Varianten)
-- Cross-Check: kimi-k3:cloud (verifier-Modell, nur Stichprobe ~15 Fragen)
-- Kosten: ~450 Cloud-Calls Hauptmessung + ~15 Cross-Check, Cent-Bereich,
-  Budget-Bremse 2,00 EUR gesamt, Checkpoint-Resume nach jedem Chunk von 10
+- Main measurement: glm-5.3-flash:cloud (production main, both variants)
+- Cross-check: kimi-k3:cloud (verifier model, only sample of ~15 questions)
+- Cost: ~450 cloud calls main measurement + ~15 cross-check, cent range,
+  budget cap 2.00 EUR total, checkpoint resume after every chunk of 10
 
-### 2.4 Metriken
+### 2.4 Metrics
 
-| Metrik | Definition |
+| Metric | Definition |
 |--------|-----------|
-| hit | Needle-ID korrekt in Antwort genannt |
-| position_hit | Hit-Rate je Platzierung (Anfang/Mitte/Ende) |
-| litm_gap | hit(Anfang) minus hit(Mitte) — der Schaden |
-| tokens | gemessene Block-Größe je Variante |
-| latency | p50/p95 je Variante (Call-Dauer) |
+| hit | needle ID correctly named in the answer |
+| position_hit | hit rate per placement (beginning/middle/end) |
+| litm_gap | hit(beginning) minus hit(middle) — the damage |
+| tokens | measured block size per variant |
+| latency | p50/p95 per variant (call duration) |
 
-## 3. Varianten
+## 3. Variants
 
-| ID | Name | Anordnung | Änderung |
+| ID | Name | Arrangement | Change |
 |----|------|-----------|----------|
-| BASE | Baseline | Score-Ordnung wie Produktion (Top-Score zuerst, Graph-Items hinten) | keine |
-| B1 | Edge-Placement | beste 2 Items an Block-ANFANG + Block-ENDE, Rest Mitte, Graph-Items bleiben hinten | Item-Reihenfolge im fertigen Block |
-| B2 | Summary-Layer | 1-Zeilen-Zusammenfassung je Item als Vorschau, Volltext nur Top-2 | Item-Inhalt |
+| BASE | Baseline | score order as in production (top score first, graph items at the back) | none |
+| B1 | Edge Placement | best 2 items at block START + block END, rest in the middle, graph items stay at the back | item order in the finished block |
+| B2 | Summary Layer | 1-line summary per item as preview, full text only for top 2 | item content |
 
-B1 = reine Umsortierung im _do_prefetch-Output (nur Reihenfolge, keine
-Code-Logik im Plugin geändert — Varianten werden im Bench-Harness umsortiert).
-B2 = Zusammenfassungen kommen aus den Fixtures (vorgefertigt, keine LLM-Kosten
-im Bench), Volltext-Kürzung wie Produktion.
+B1 = pure reordering in the _do_prefetch output (order only, no
+code logic in the plugin changed — variants are reordered in the bench harness).
+B2 = summaries come from the fixtures (prebuilt, no LLM cost
+in the bench), full-text truncation as in production.
 
-## 4. Ablauf
+## 4. Procedure
 
-1. **A — Bench bauen:** fixtures.jsonl erzeugen (haus-betrieb), harness
-   (benches/litm/run_bench.py, Claude Code), Baseline-FIXTURES gegenprüfen
-2. **B — Messung:** BASE messen (checkpoint alle 10 Fragen), B1 messen,
-   wenn litm_gap(BASE) >= 5 Punkte: auch B2 messen; sonst B2 entfallen
-3. **C — Auswertung:** results.json + bericht.md, verifier prüft Zahlen
-   (Kimi K3), der Agent fasst zusammen
+1. **A — Build bench:** generate fixtures.jsonl (haus-betrieb), harness
+   (benches/litm/run_bench.py, Claude Code), cross-check baseline FIXTURES
+2. **B — Measurement:** measure BASE (checkpoint every 10 questions), measure B1,
+   if litm_gap(BASE) >= 5 points: also measure B2; otherwise B2 is dropped
+3. **C — Evaluation:** results.json + bericht.md, verifier checks the numbers
+   (Kimi K3), the agent summarizes
 
-## 5. Erfolgskriterien (HART, für Produktion)
+## 5. Success criteria (HARD, for production)
 
-- hit(Mitte) B1 vs BASE: mindestens +10 Prozentpunkte
-- hit(gesamt) B1: nicht schlechter als BASE (Toleranz -1 Punkt)
-- tokens: B1 gleich BASE (Umsortierung ändert nichts), B2 kleiner
-- latency p95: höchstens +10 Prozent
-- Unter +5 Punkten = ehrlich als "nicht Produktion reif" melden
-  (Lektion Reranking-Bench: +3,2 war zu schwach)
+- hit(middle) B1 vs BASE: at least +10 percentage points
+- hit(overall) B1: not worse than BASE (tolerance -1 point)
+- tokens: B1 same as BASE (reordering changes nothing), B2 smaller
+- latency p95: at most +10 percent
+- Below +5 points = honestly report as "not production ready"
+  (lesson from reranking bench: +3.2 was too weak)
 
-## 6. Rollen
+## 6. Roles
 
-1. haus-betrieb: fixtures.jsonl (45x8 Fake-Memories + Needles + Fragen)
-2. Claude Code (coder, DeepSeek-Kette): run_bench.py + Varianten + Checkpoint
-3. Messung starten, überwachen, auswerten
-4. verifier (Kimi K3): Zahlen gegenprüfen
-5. Bericht + GO-Frage Produktion
+1. haus-betrieb: fixtures.jsonl (45x8 fake memories + needles + questions)
+2. Claude Code (coder, DeepSeek chain): run_bench.py + variants + checkpoint
+3. Start, monitor, and evaluate the measurement
+4. verifier (Kimi K3): cross-check the numbers
+5. Report + GO question for production
 
-## 7. Kehrregeln
+## 7. Guardrails
 
-- Nur Fake-Daten (Namensschema N-/DIST-), keine Familien-, Finanz-,
-  Nutzerdaten
-- NIE Trainings-Tier-Modelle; nur glm-5.3-flash + kimi-k3
-- Mac-Mini-Last: Bench-Läufe checkpoint-basiert, bei Nebos Arbeit sofort stoppen
-- Produktions-Code (plugins/) wird NUR nach neuer GO-Frage angefasst
+- Only fake data (naming scheme N-/DIST-), no family, financial,
+  or user data
+- NEVER training-tier models; only glm-5.3-flash + kimi-k3
+- Mac mini load: bench runs checkpoint-based, stop immediately when Nebo is working
+- Production code (plugins/) is touched ONLY after a new GO decision

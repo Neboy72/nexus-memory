@@ -1,43 +1,43 @@
-# Übergabe: DeepSeek Harness ↔ Nexus Memory
+# Handover: DeepSeek Harness ↔ Nexus Memory
 
-Dieses Dokument ist für den Agenten geschrieben, der die **bestehende**
-Nexus-Memory-Installation betreut (Hermes). Ziel: den DeepSeek Harness als
-weiteren Client an *denselben* Store hängen — Auto-Recall vor dem Turn,
-Auto-Capture nach dem Turn.
+This document is written for the agent who maintains the **existing**
+Nexus Memory installation (Hermes). Goal: attach the DeepSeek Harness as
+another client to *the same* store — auto-recall before the turn,
+auto-capture after the turn.
 
-**Wichtig:** Das Plugin bringt keinen eigenen Store mit. Es ist ein Client.
-Qdrant, Embeddings, Kategorien, Access-Level und Maintenance bleiben da, wo sie
-schon sind.
+**Important:** The plugin brings no own store. It is a client.
+Qdrant, embeddings, categories, access levels and maintenance stay where they
+already are.
 
 ---
 
-## 1. Der Vertrag
+## 1. The contract
 
-Das Plugin spricht ausschließlich HTTP mit einem laufenden
-`nexus-memory serve` (Standard `http://127.0.0.1:9122`). Es braucht **keinen**
-Zugriff auf Qdrant, **keine** Embedding-Provider-Zugänge und **kein** Python.
+The plugin talks exclusively HTTP with a running
+`nexus-memory serve` (default `http://127.0.0.1:9122`). It needs **no**
+access to Qdrant, **no** embedding provider credentials and **no** Python.
 
-Drei Endpunkte, alle loopback-only:
+Three endpoints, all loopback-only:
 
-| Endpunkt | Zweck | Auth |
+| Endpoint | Purpose | Auth |
 |---|---|---|
-| `GET /healthz` | Lebt der Dienst? | keins |
-| `POST /mcp` | MCP über Streamable HTTP — `recall` | Agentenschlüssel (`<data-dir>/agent_keys/dsh.key`) |
-| `POST /write` | Schreibpfad mit Write-Gate — Capture | Agentenschlüssel (`<data-dir>/agent_keys/dsh.key`) |
-| `POST /enroll` | einmalig den eigenen Schlüssel holen | Installationsschlüssel, nur von Loopback |
+| `GET /healthz` | Is the service alive? | none |
+| `POST /mcp` | MCP over Streamable HTTP — `recall` | agent key (`<data-dir>/agent_keys/dsh.key`) |
+| `POST /write` | write path with write gate — capture | agent key (`<data-dir>/agent_keys/dsh.key`) |
+| `POST /enroll` | fetch its own key once | installation key, loopback only |
 
-Zwei Schlüssel, zwei Aufgaben. Der **Installationsschlüssel** liegt in
-`<data-dir>/service_auth.key` (mode 0600), wird beim ersten Start des Daemons
-erzeugt und kann per `NEXUS_SERVICE_AUTH_KEY` überschrieben werden. Er öffnet
-nur `POST /enroll`; auf `/embed`, `/write` und `/mcp` antwortet er mit
-`401 plugin update required`. Der **Agentenschlüssel** liegt in
-`<data-dir>/agent_keys/dsh.key`, wird beim ersten Start des Plugins geholt und
-benennt den Agenten. `<data-dir>` ist `NEXUS_DATA_DIR` oder `~/.nexus-memory`.
-Der Kopf `x-nexus-agent-id` hat auf Datenrouten keine Wirkung mehr.
+Two keys, two jobs. The **installation key** is in
+`<data-dir>/service_auth.key` (mode 0600), is generated on first start of the daemon
+and can be overridden via `NEXUS_SERVICE_AUTH_KEY`. It opens
+only `POST /enroll`; on `/embed`, `/write` and `/mcp` it answers with
+`401 plugin update required`. The **agent key** is in
+`<data-dir>/agent_keys/dsh.key`, is fetched on first start of the plugin and
+names the agent. `<data-dir>` is `NEXUS_DATA_DIR` or `~/.nexus-memory`.
+The `x-nexus-agent-id` header has no effect on data routes anymore.
 
-### 1.1 Recall (JSON-RPC über SSE)
+### 1.1 Recall (JSON-RPC over SSE)
 
-`POST /mcp`, Header:
+`POST /mcp`, headers:
 
 ```
 content-type: application/json
@@ -45,7 +45,7 @@ accept: application/json, text/event-stream
 x-nexus-service-key: <key>
 ```
 
-Schritt 1 — Handshake:
+Step 1 — handshake:
 
 ```json
 {"jsonrpc":"2.0","id":1,"method":"initialize",
@@ -53,8 +53,8 @@ Schritt 1 — Handshake:
            "clientInfo":{"name":"dsh-nexus-memory","version":"0.3.0"}}}
 ```
 
-Antwort: `200`, `content-type: text/event-stream`, Header `mcp-session-id`,
-Body als SSE-Frame:
+Response: `200`, `content-type: text/event-stream`, header `mcp-session-id`,
+body as SSE frame:
 
 ```
 event: message
@@ -62,15 +62,15 @@ event: message
 data: {"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"nexus-memory","version":"0.22.48"}}}
 ```
 
-Schritt 2 — Quittung (Antwort `202`, kein Body):
+Step 2 — acknowledgement (response `202`, no body):
 
 ```json
 {"jsonrpc":"2.0","method":"notifications/initialized"}
 ```
 
-Ab jetzt gehört `mcp-session-id` in **jeden** weiteren Request.
+From now on `mcp-session-id` belongs in **every** further request.
 
-Schritt 3 — Recall:
+Step 3 — recall:
 
 ```json
 {"jsonrpc":"2.0","id":2,"method":"tools/call",
@@ -78,19 +78,19 @@ Schritt 3 — Recall:
            "arguments":{"query":"…","limit":5,"filter_level":"private"}}}
 ```
 
-Antwort (wieder SSE):
+Response (SSE again):
 
 ```json
 {"jsonrpc":"2.0","id":2,"result":{"content":[
   {"type":"text","text":"{\"results\":[…],\"count\":3}"}],"isError":false}}
 ```
 
-**Stolperfalle:** `result.content[0].text` ist ein *String*, der erst geparst
-werden muss. Jeder Treffer hat u. a. `text`, `score`, `category`, `source`,
+**Pitfall:** `result.content[0].text` is a *string* that must be parsed
+first. Each hit has among others `text`, `score`, `category`, `source`,
 `access_level`, `created_at`, `verification`, `id`.
 
-`filter_level` ist das Access-Level des Aufrufers: `private` sieht alles,
-`public` sieht nur öffentliche Einträge.
+`filter_level` is the caller's access level: `private` sees everything,
+`public` sees only public entries.
 
 ### 1.2 Capture (`POST /write`)
 
@@ -99,84 +99,84 @@ werden muss. Jeder Treffer hat u. a. `text`, `score`, `category`, `source`,
  "source":"dsh-plugin","source_type":"session"}
 ```
 
-Antwort `200`:
+Response `200`:
 
 ```json
 {"status":"ok","id":"<uuid>","access_level":"private","category":"session","scope":"default","superseded":null}
 ```
 
-Antwort `422` (Write-Gate hat abgelehnt — nichts wurde geschrieben):
+Response `422` (write gate rejected — nothing was written):
 
 ```json
 {"status":"rejected","reason":"…"}
 ```
 
-Das Gate gilt hier genauso wie für alle anderen Clients: nicht-leerer Inhalt,
-`fact` muss eine Aussage sein, Herkunft (`source`) nicht leer, Access-Level
-passend zur Quelle, `rule` nur mit `rule_proof`.
+The gate applies here just as for all other clients: non-empty content,
+`fact` must be a statement, origin (`source`) non-empty, access level
+matching the source, `rule` only with `rule_proof`.
 
-### 1.3 Fehlerbilder
+### 1.3 Error patterns
 
-| Symptom | Ursache |
+| Symptom | Cause |
 |---|---|
-| `401 {"error":"unauthorized"}` | Key fehlt oder ist falsch |
-| `401 {"error":"plugin update required"}` | Installationsschlüssel auf einer Datenroute benutzt — Plugin muss sich per `/enroll` einen eigenen Schlüssel holen |
-| `400 {"code":-32600,"message":"Bad Request: Missing session ID"}` | `initialize` fehlt oder `mcp-session-id` wird nicht mitgeschickt |
-| `503` auf `/embed` | kein Embedding-Provider im Dienst verfügbar |
-| Verbindung abgelehnt | Daemon läuft nicht (oder anderer Port) |
+| `401 {"error":"unauthorized"}` | key missing or wrong |
+| `401 {"error":"plugin update required"}` | installation key used on a data route — plugin must fetch its own key via `/enroll` |
+| `400 {"code":-32600,"message":"Bad Request: Missing session ID"}` | `initialize` missing or `mcp-session-id` not sent along |
+| `503` on `/embed` | no embedding provider available in the service |
+| connection refused | daemon not running (or different port) |
 
 ---
 
-## 2. Was Hermes tun muss
+## 2. What Hermes must do
 
-1. **Daemon prüfen.** `curl -s http://127.0.0.1:9122/healthz` →
-   `{"status":"ok","qdrant":true}`. Läuft er nicht: `./scripts/install_serve.sh`
-   (installiert ihn als OS-Dienst; idempotent). Ohne Daemon funktioniert nur der
-   Fallback aus Abschnitt 4.
-2. **Schlüssel feststellen.** Zwei Dateien, zwei Aufgaben:
-   `<data-dir>/service_auth.key` ist der Installationsschlüssel (nur `POST /enroll`,
-   Loopback), `<data-dir>/agent_keys/dsh.key` ist der eigene Schlüssel des Harness
-   (Datenzugriff) und entsteht beim ersten Start des Plugins. Fehlt er, einmalig
-   mit dem Installationsschlüssel enrolen: `POST /enroll` mit `{"harness":"dsh"}`.
-   Der Agentenschlüssel muss für den DSH-Nutzer lesbar sein.
-3. **Nichts am Store ändern.** Kein neuer Collection-Name, keine neue
-   Embedding-Konfiguration, kein zweiter Qdrant. Der Harness schreibt in
-   dieselbe Collection `nexus` und wird als eigener Agent sichtbar
+1. **Check daemon.** `curl -s http://127.0.0.1:9122/healthz` →
+   `{"status":"ok","qdrant":true}`. If it is not running: `./scripts/install_serve.sh`
+   (installs it as an OS service; idempotent). Without a daemon only the
+   fallback from section 4 works.
+2. **Determine keys.** Two files, two jobs:
+   `<data-dir>/service_auth.key` is the installation key (only `POST /enroll`,
+   loopback), `<data-dir>/agent_keys/dsh.key` is the harness's own key
+   (data access) and is created on first start of the plugin. If it is missing, enrol once
+   with the installation key: `POST /enroll` with `{"harness":"dsh"}`.
+   The agent key must be readable for the DSH user.
+3. **Change nothing in the store.** No new collection name, no new
+   embedding configuration, no second Qdrant. The harness writes into
+   the same collection `nexus` and becomes visible as its own agent
    (`source: dsh-plugin`).
-4. **Optional: Retention für `session` prüfen.** Die gecapturten Turns sind
-   episodisch (`category: session`). `SICA_RETENTION_SESSION` (Default 7 Tage)
-   bestimmt, wie lange sie im Recall auftauchen. Wer längere Erinnerung will,
-   hebt den Wert oder lässt den Consolidation-Daemon sie in Fakten verdichten.
-5. **Plugin im DSH-Profil installieren** (siehe Abschnitt 3) und den Harness
-   neu starten — Bundle-Listen werden nur beim Start gelesen.
+4. **Optional: check retention for `session`.** The captured turns are
+   episodic (`category: session`). `SICA_RETENTION_SESSION` (default 7 days)
+   determines how long they appear in recall. If you want longer memory,
+   raise the value or let the consolidation daemon condense them into facts.
+5. **Install plugin in the DSH profile** (see section 3) and restart the harness
+   — bundle lists are only read at startup.
 
-## 3. Installation auf der DSH-Seite
+## 3. Installation on the DSH side
 
-Das Bundle liegt als Ordner `nexus-memory/` vor (dieses Verzeichnis). Auf dem
-Rechner des Harness, **ein Schritt** (macOS, Linux, Windows gleich):
+The bundle is present as folder `nexus-memory/` (this directory). On the
+harness machine, **one step** (same on macOS, Linux, Windows):
 
 ```bash
 node scripts/install_dsh_plugin.mjs --profile desktop --harness dsh
-# danach den Harness neu starten
+# then restart the harness
 ```
 
-Das Skript prüft den Dienst (`/healthz`), prüft einen schon vorhandenen Schlüssel
-gegen `/embed` und enrolt nur, wenn keiner gilt oder er abgelehnt wird. Es legt
-`<datenverzeichnis>/agent_keys/<harness>.key` an und setzt `NEXUS_AGENT_KEY` in
-`<profil>/.env` — daraus liest die mitgelieferte Werkzeug-Anbindung ihren
-Schlüssel beim Start.
+The script checks the service (`/healthz`), checks an already existing key
+against `/embed` and enrols only if none is valid or it is rejected. It creates
+`<datenverzeichnis>/agent_keys/<harness>.key` and sets `NEXUS_AGENT_KEY` in
+`<profil>/.env` — from there the included tool binding reads its
+key on startup.
 
-Von Hand, ohne Skript:
+Manually, without script:
 
 ```powershell
-# 1. Ordner ablegen, z. B. unter <workspace>\plugins\nexus-memory
-# 2. Als Profil-Bundle registrieren (schreibt dependency + bundles-Liste):
+# 1. place folder, e.g. under <workspace>\plugins\nexus-memory
+# 2. register as profile bundle (writes dependency + bundles list):
 dsh plugin --profile desktop add <absoluter-pfad>/nexus-memory
 
-# 3. Harness neu starten
+# 3. restart harness
 ```
 
-Alternativ von Hand in `~/.dsh/profiles/<profil>/package.json`:
+Alternatively manually in `~/.dsh/profiles/<profil>/package.json`:
 
 ```json
 {
@@ -185,7 +185,7 @@ Alternativ von Hand in `~/.dsh/profiles/<profil>/package.json`:
 }
 ```
 
-Danach in `cordis.patch.yml` (im Bundle) oder direkt in der Profil-Patch-Datei:
+Then in `cordis.patch.yml` (in the bundle) or directly in the profile patch file:
 
 ```yaml
 - insert:
@@ -194,87 +194,86 @@ Danach in `cordis.patch.yml` (im Bundle) oder direkt in der Profil-Patch-Datei:
       config:
         transport: http
         baseUrl: 'http://127.0.0.1:9122'
-        keyFile: '~/.nexus-memory/service_auth.key'   # Installationsschlüssel, nur für /enroll
+        keyFile: '~/.nexus-memory/service_auth.key'   # installation key, only for /enroll
         accessLevel: private
 ```
 
-Läuft der Daemon auf einem anderen Port/Host, nur `baseUrl` ändern.
+If the daemon runs on another port/host, only change `baseUrl`.
 
-## 4. Fallback ohne Daemon: `transport: stdio`
+## 4. Fallback without daemon: `transport: stdio`
 
-Wenn auf der Harness-Maschine kein Dienst laufen soll, das Python-Paket aber
-installiert ist (`pip install -e <checkout>` oder `pip install nexus-memory`),
-importiert `nexus_bridge.py` den Store direkt:
+If no service should run on the harness machine, but the Python package is
+installed (`pip install -e <checkout>` or `pip install nexus-memory`),
+`nexus_bridge.py` imports the store directly:
 
 ```yaml
 config:
   transport: stdio
-  python: 'C:\…\python.exe'          # Interpreter, der nexus_memory importieren kann
-  nexusHome: 'C:\…\nexus-memory'      # optional, wird PYTHONPATH vorangestellt
+  python: 'C:\…\python.exe'          # interpreter that can import nexus_memory
+  nexusHome: 'C:\…\nexus-memory'      # optional, prepended to PYTHONPATH
   pythonPath: '…\nexus-memory\src;…\pylibs'
   qdrantHost: 127.0.0.1
   qdrantPort: 6333
 ```
 
-Dieser Pfad benutzt `MemoryStore.remember()` / `.recall()` — dieselben
-Funktionen wie der MCP-Server, also dieselbe Collection und dieselben Regeln,
-aber **ohne** Write-Gate-HTTP-Runde. Er ist der Rückfallweg, nicht der
-Normalbetrieb.
+This path uses `MemoryStore.remember()` / `.recall()` — the same
+functions as the MCP server, therefore the same collection and the same rules,
+but **without** write-gate HTTP round trip. It is the fallback, not the
+normal mode.
 
-## 5. Abnahme
+## 5. Acceptance
 
 ```bash
-# a) Dienst lebt
+# a) service is alive
 curl -s http://127.0.0.1:9122/healthz
 
-# b) eigener Agentenschlüssel funktioniert
+# b) own agent key works
 KEY=$(cat ~/.nexus-memory/agent_keys/dsh.key)
 curl -s -X POST http://127.0.0.1:9122/write \
   -H 'content-type: application/json' -H "x-nexus-service-key: $KEY" \
-  -d '{"content":"Abnahme-Probe: DSH schreibt über den Serve-Daemon.","category":"session","source":"dsh-handover","source_type":"session"}'
+  -d '{"content":"Acceptance probe: DSH writes through the serve daemon.","category":"session","source":"dsh-handover","source_type":"session"}'
 # → {"status":"ok","id":"…"}
-# Gegenprobe: der Installationsschlüssel muss hier 401 "plugin update required" geben
+# Counter-check: the installation key must return 401 "plugin update required" here
 
-# c) Recall findet sie
-#    (gleiche initialize/tools/call-Sequenz wie in 1.1, filter_level: private)
+# c) recall finds it
+#    (same initialize/tools/call sequence as in 1.1, filter_level: private)
 ```
 
-Im Harness:
+In the harness:
 
-1. Neustart, dann eine Frage stellen, die zu einer gespeicherten Erinnerung
-   passt.
-2. Im Session-Log erscheint vor der Antwort eine User-Nachricht mit
-   `source.kind = "nexus-memory"` und dem Block
+1. Restart, then ask a question that matches a stored memory.
+2. In the session log, before the answer, a user message appears with
+   `source.kind = "nexus-memory"` and the block
    `Nexus Memory — N relevant entries …`.
-3. Nach dem Turn ist ein neuer Punkt im Store (Dashboard oder `recall`).
+3. After the turn, a new item is in the store (dashboard or `recall`).
 
-**Negativtest:** Daemon stoppen, Turn fahren. Der Turn läuft normal durch, im
-Log steht eine Warnung `auto-recall skipped`, nichts blockiert. Das ist Absicht
-— Erinnerung darf nie Arbeit verhindern.
+**Negative test:** stop the daemon, run a turn. The turn completes normally, the
+log contains a warning `auto-recall skipped`, nothing blocks. That is intentional
+— memory must never prevent work.
 
-## 6. Was das Plugin bewusst nicht tut
+## 6. What the plugin deliberately does not do
 
-- **Kein eigener Store, keine eigenen Embeddings.** Es ruft den Dienst, der die
-  Vektoren ohnehin schon hat.
-- **Kein LLM-Extraktor im Capture.** Gespeichert wird der Turn als Episode;
-  Destillieren in Fakten übernimmt der Consolidation-Daemon (Dreaming/SICA),
-  der bereits läuft.
-- **Kein Schreiben in den Systemprompt.** Die Erinnerungen sind eine
-  quellenattribuierte User-Nachricht im Session-Log: sichtbar, forkbar,
-  nachvollziehbar.
-- **Kein Retry-Sturm.** Recall hat ein hartes Zeitlimit (Default 4 s), Capture
-  läuft fire-and-forget nach `turn/end`.
+- **No own store, no own embeddings.** It calls the service that already has the
+  vectors anyway.
+- **No LLM extractor in capture.** The turn is stored as an episode;
+  distillation into facts is done by the consolidation daemon (dreaming/SICA)
+  that is already running.
+- **No writing into the system prompt.** The memories are a
+  source-attributed user message in the session log: visible, forkable,
+  traceable.
+- **No retry storm.** Recall has a hard timeout (default 4 s), capture
+  runs fire-and-forget after `turn/end`.
 
-## 7. Tuning für den Alltag
+## 7. Everyday tuning
 
-| Feld | Default | Wirkung |
+| Field | Default | Effect |
 |---|---|---|
-| `recallLimit` | 5 | Treffer pro Turn |
-| `recallBudgetChars` | 1600 | Zeichenbudget des injizierten Blocks |
-| `recallTimeoutMs` | 4000 | danach ohne Erinnerung weiter |
-| `accessLevel` | private | bestimmt Sichtbarkeit **und** Ablage-Level |
-| `captureCategory` | session | Kategorie der Auto-Captures |
-| `captureMinChars` | 12 | kürzere Turns werden nicht gespeichert |
-| `captureSubagents` | false | Subagent-Turns nicht mitschreiben |
+| `recallLimit` | 5 | hits per turn |
+| `recallBudgetChars` | 1600 | character budget of the injected block |
+| `recallTimeoutMs` | 4000 | after that continues without memory |
+| `accessLevel` | private | determines visibility **and** storage level |
+| `captureCategory` | session | category of auto-captures |
+| `captureMinChars` | 12 | shorter turns are not stored |
+| `captureSubagents` | false | do not record subagent turns |
 
-Die vollständige Liste steht in `README.md` im Bundle.
+The full list is in `README.md` in the bundle.

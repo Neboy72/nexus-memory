@@ -1,78 +1,78 @@
 # Nexus Memory — Roadmap
 
-> Lernpunkte aus externen Systemen, die wir adaptieren oder als Benchmark nutzen können.
-> Jeder Eintrag: Quelle, was übernommen werden soll, warum, Status.
+> Learnings from external systems that we can adapt or use as a benchmark.
+> Every entry: source, what should be adopted, why, status.
 
 ---
 
-## 1. TencentDB Agent Memory — Schichten-Destillation (L0→L3)
+## 1. TencentDB Agent Memory — Layer Distillation (L0→L3)
 
-- **Quelle:** https://github.com/TencentCloud/TencentDB-Agent-Memory (27.038 Stars Stand 20.09.2026, MIT, letzter Commit 20.09.2026, stabil v2.0.1)
-- **Was:** Vierstufige Destillations-Pipeline: L0 Rohkonversation → L1 atomare Fakten → L2 Szenarien-Blöcke → L3 Persona, per asynchroner LLM-Extraktion mit Vektordedup beim Schreiben. L2/L3 werden in den Systemprompt injiziert, L1/L0 als Tools on-demand (KV-Cache-freundlich).
-- **Warum für Nexus:** Nexus' Auto-Capture speichert Turns linear; eine echte Schichten-Destillation mit automatischer Persona-Synthese (L3) fehlt. Die L1-Extraktions-Prompts und die Vektordedup-Logik sind direkt benchbar gegen unsere remember-Pipeline.
-- **Status:** Offen — noch nicht begonnen.
-- **Nächster Schritt:** Evaluierungs-Deployment auf dem Mac Mini (SQLite-Backend + lokale Embeddings, Ports 8125/8420/8421), L1-Extraktions-Prompts gegen Nexus-Auto-Capture benchen.
+- **Source:** https://github.com/TencentCloud/TencentDB-Agent-Memory (27,038 stars as of 20.09.2026, MIT, last commit 20.09.2026, stable v2.0.1)
+- **What:** Four-stage distillation pipeline: L0 raw conversation → L1 atomic facts → L2 scenario blocks → L3 persona, via asynchronous LLM extraction with vector deduplication on write. L2/L3 are injected into the system prompt, L1/L0 as tools on-demand (KV-cache-friendly).
+- **Why for Nexus:** Nexus' auto-capture stores turns linearly; a true layer distillation with automatic persona synthesis (L3) is missing. The L1 extraction prompts and the vector dedup logic can be benchmarked directly against our remember pipeline.
+- **Status:** Open — not yet started.
+- **Next step:** Evaluation deployment on the Mac Mini (SQLite backend + local embeddings, ports 8125/8420/8421), benchmark L1 extraction prompts against Nexus auto-capture.
 
-## 2. Proxy-Injection statt Plugin-Zwang (MemoryProxy)
+## 2. Proxy Injection instead of Plugin Mandate (MemoryProxy)
 
-- **Quelle:** wie oben — transparenter Reverse-Proxy auf :8421/:8096, der OpenAI- und Anthropic-Protokolle unverändert weiterleitet und Memory-Injection + Write-back einhängt.
-- **Was:** Zero-Code-Anbindung beliebiger Agenten über base-URL-Wechsel — kein Plugin, kein MCP nötig.
-- **Warum für Nexus:** Ergänzt Nexus' Vision "universal memory layer für ALLE Agenten": Agenten ohne Plugin-/MCP-Pfad (z.B. fremde Coding-Tools) bekämen Memory trotzdem. Könnte als optionaler zweiter Pfad neben Hermes/OpenClaw-Plugin und MCP-Server existieren. Das KV-Cache-freundliche Toolisieren von L0/L1 ist ein starkes Detail gegen unser Prefetch-Modell.
-- **Status:** Offen.
+- **Source:** as above — transparent reverse proxy on :8421/:8096 that forwards OpenAI and Anthropic protocols unchanged and hooks in memory injection + write-back.
+- **What:** Zero-code integration of arbitrary agents via a base URL change — no plugin, no MCP needed.
+- **Why for Nexus:** Complements Nexus' vision of a "universal memory layer for ALL agents": agents without a plugin/MCP path (e.g. third-party coding tools) would still get memory. Could exist as an optional second path alongside the Hermes/OpenClaw plugin and MCP server. Turning L0/L1 into tools in a KV-cache-friendly way is a strong detail compared to our prefetch model.
+- **Status:** Open.
 
-## 3. Skill-Assets mit Review-Workflow + Web-Panel-Governance
+## 3. Skill Assets with Review Workflow + Web Panel Governance
 
-- **Quelle:** MemoryPanel (Web-UI) + Skill-Asset-Typ mit Versionen, Trigger-Grenzen, Ausführungsschritten, Validierungsregeln.
-- **Was:** Menschliche Governance-Schicht: Assets reviewen, sharen, Versionen/Ownership/Usage-Counts verwalten.
-- **Warum für Nexus:** Nexus hat nur reinen API-Zugriff; ein Review-Panel als UX-Maßstab für unsere (geplante) Team-/Governance-Features.
-- **Status:** Offen.
+- **Source:** MemoryPanel (web UI) + skill asset type with versions, trigger boundaries, execution steps, validation rules.
+- **What:** Human governance layer: review assets, share them, manage versions/ownership/usage counts.
+- **Why for Nexus:** Nexus only has pure API access; a review panel as a UX benchmark for our (planned) team/governance features.
+- **Status:** Open.
 
-## 4. Lokale Embedding-Fallback-Strategie
+## 4. Local Embedding Fallback Strategy
 
-- **Quelle:** Tencent läuft default komplett lokal (node-llama-cpp, embeddinggemma-300m GGUF) mit Auto-Fallback-Kette.
-- **Warum für Nexus:** Im Auto-Modus ist Nexus heute lokal-zuerst (HuggingFace `sentence-transformers`; Ollama nur auf ausdrückliche Wahl); die Cloud-Kette (Voyage → OpenAI → Google → Jina) läuft nur auf ausdrückliche Wahl. Offen bleibt: Qualitätsangabe je lokalem Tier dokumentieren.
-- **Status:** Offen.
+- **Source:** Tencent runs completely locally by default (node-llama-cpp, embeddinggemma-300m GGUF) with an auto-fallback chain.
+- **Why for Nexus:** In auto mode, Nexus is currently local-first (HuggingFace `sentence-transformers`; Ollama only on explicit choice); the cloud chain (Voyage → OpenAI → Google → Jina) runs only on explicit choice. Still open: document the quality rating per local tier.
+- **Status:** Open.
 
-## Nicht adaptieren (Differenzierung behalten)
+## Not to adopt (keep differentiation)
 
-Diese Nexus-Features hat Tencent (Stand 20.09.2026) nicht — das bleibt unser Vorsprung:
+These Nexus features Tencent does not have (as of 20.09.2026) — this remains our lead:
 
-- Getypter Knowledge Graph mit Multi-Hop-Traversal (device/service/person/...)
-- Fact-History mit Supersession-Chain
-- Active Guardrails (destruktive Aktionen prüfen vor Ausführung)
-- SICA Self-Improvement mit Drift-/Stale-Detection
-- Memory-Kategorien mit Decay und Salience
-- Source-Tier-Boost im RRF-Ranking
-- Webhook-Subscriptions
+- Typed knowledge graph with multi-hop traversal (device/service/person/...)
+- Fact history with supersession chain
+- Active guardrails (check destructive actions before execution)
+- SICA self-improvement with drift/stale detection
+- Memory categories with decay and salience
+- Source tier boost in RRF ranking
+- Webhook subscriptions
 
-## 5. Nexus in den Hermes Plugin-Katalog (GO erteilt 20.09., Ausführung wartet auf Nebos Anstoß)
+## 5. Nexus in the Hermes Plugin Catalog (GO granted 20.09., execution waits for Nebo's go-ahead)
 
-- **Quelle:** `hermes plugins`-System (Katalog + Install-Weg) in Hermes v0.21.3; Plugin besteht `hermes plugins validate` komplett grün (geprüft 20.09.).
-- **Was:** Verpackung, kein Neubau: (1) Install per `hermes plugins install neboy72/nexus-memory` testen und Repo-Layout nötigenfalls anpassen, (2) Katalog-YAML-Eintrag schreiben (auf exakten 40-Zeichen-Commit gepinnt, Kategorie `memory`), (3) Logo aus raw.githubusercontent.com hinterlegen, (4) PR an NousResearch/hermes-agent.
-- **Aufwand:** 2-4 Stunden unsere Seite; danach Review durch Nous (Tage bis Wochen, außerhalb unserer Kontrolle). Vor Katalog-Aufnahme funktioniert Repo-Shorthand-Install bereits.
-- **Status:** GO erteilt, Start sobald angefragt (morgen/übermorgen) — frische Session dafür.
+- **Source:** `hermes plugins` system (catalog + install path) in Hermes v0.21.3; plugin passes `hermes plugins validate` completely green (checked 20.09.).
+- **What:** Packaging, no rebuild: (1) test install via `hermes plugins install neboy72/nexus-memory` and adjust the repo layout if necessary, (2) write catalog YAML entry (pinned to the exact 40-character commit, category `memory`), (3) add logo from raw.githubusercontent.com, (4) PR to NousResearch/hermes-agent.
+- **Effort:** 2-4 hours on our side; then review by Nous (days to weeks, outside our control). Before catalog inclusion, repo shorthand install already works.
+- **Status:** GO granted, start as soon as requested (tomorrow/day after) — fresh session for that.
 
-## 6. Dashboard-Zugang: Erststart, Ändern, Zurücksetzen (gesetzt 24.10., Ausführung offen)
+## 6. Dashboard Access: First Start, Change, Reset (set 24.10., execution open)
 
-- **Quelle:** Befund vom 24.10.: Der Leseschutz ist gebaut, die Bedienung drumherum nicht.
-- **Befund (am Code gemessen, `dashboard/server.py`):** (a) Fehlt `~/.nexus-memory/dashboard.pass`, hebt `_basic_auth_ok()` die Anmeldung komplett auf — ein frischer Start ist also offen, ohne dass es jemand merkt; (b) der Benutzername hat einen fest eingebauten Standardwert (`NEXUS_DASHBOARD_USER`); (c) kein Passwort-Ändern im eingeloggten Zustand; (d) kein „Passwort vergessen" — nur Datei löschen im Terminal.
-- **Was:** (1) Erststart-Seite: keine Einrichtung vorhanden → Benutzername + Passwort + Wiederholung, nur als Prüfsumme gespeichert (0600), alles andere bis dahin gesperrt (nicht offen). (2) Passwort ändern im Dashboard gegen altes Passwort. (3) `nexus-memory dashboard-reset` in der Konsole → Erststart-Seite kommt zurück; dieselbe Aktion muss ein Agent per Terminal ausführen können. (4) Bestehende Klartext-Passdatei beim ersten Start übernehmen und danach löschen (kein Aussperren). (5) Tests: Erststart, falsches Passwort, Reset, Alt-Zustand.
-- **Zusatzfrage:** `dashboard/` ist nicht im Wheel (nur Repo-Checkout, siehe `pyproject.toml`-Kommentar) — soll es ins Paket, damit es jeder Installierte überhaupt hat?
-- **Status:** Auf Wunsch (24.10.) NICHT heute — hier geparkt.
-- **Nächster Schritt:** Rückweg zuerst belegen (Alt-Passwort-Übernahme), dann Erststart + Ändern + Reset in einem Zug mit Tests.
+- **Source:** Finding from 24.10.: read protection is built, the interface around it is not.
+- **Finding (measured on the code, `dashboard/server.py`):** (a) If `~/.nexus-memory/dashboard.pass` is missing, `_basic_auth_ok()` removes authentication completely — so a fresh start is open without anyone noticing; (b) the username has a hard-coded default (`NEXUS_DASHBOARD_USER`); (c) no password change while logged in; (d) no "forgot password" — only deleting the file in the terminal.
+- **What:** (1) First-start page: no setup present → username + password + repeat, stored only as checksum (0600), everything else locked until then (not open). (2) Change password in the dashboard against the old password. (3) `nexus-memory dashboard-reset` in the console → first-start page returns; the same action must be executable by an agent via terminal. (4) Take over the existing plaintext password file on first start and delete it afterwards (no lockout). (5) Tests: first start, wrong password, reset, legacy state.
+- **Additional question:** `dashboard/` is not in the wheel (repo checkout only, see `pyproject.toml` comment) — should it go into the package so that every installation has it at all?
+- **Status:** At request (24.10.) NOT today — parked here.
+- **Next step:** Prove the fallback path first (legacy password takeover), then first start + change + reset in one go with tests.
 
-## 7. Plugin für DSH (DeepSeek Harness) — automatische Injection statt MCP-Abfrage (gesetzt 03.11., Ausführung offen)
+## 7. Plugin for DSH (DeepSeek Harness) — automatic injection instead of MCP query (set 03.11., execution open)
 
-- **Quelle:** `plastic-labs/dsh-honcho` (Honcho bringt ein fertiges Memory-Plugin für DSH mit, Doku `honcho.dev/docs/v3/guides/integrations/deepseek-harness`); daneben `kingcharleslzy-ai/dsh-honcho-memory`. Beide Repos am 04.11. abgefragt und vorhanden; eine GitHub-Suche nach DSH-Memory-Plugins liefert rund zwei Dutzend weitere. Es gibt damit bereits einen kleinen Markt an DSH-Memory-Plugins.
-- **Was:** Ein Paket für DSH, das Nexus' Gedächtnis **automatisch** in den Lauf injiziert und Turns zurückschreibt, statt dass der Agent per MCP selbst abfragen muss. DSH ist ausdrücklich „alles ist ein Plugin" (Cordis): Paket mit `name`, `inject`, `Config`, `apply(ctx, config)`; Werkzeuge und Hooks werden dort registriert.
-- **Warum für Nexus:** Damit hätte Nexus vier Anbindungen (Hermes-Plugin, OpenClaw-Plugin, Claude-Code-Plugin, DSH-Plugin) und deckt damit die zweite große Terminal-Hülle neben Claude Code ab. Der Unterschied ist qualitativ: MCP verlangt, dass der Agent von sich aus abfragt; ein Plugin injiziert immer. Genau das war Nebos Punkt am 03.11.
-- **Aufwand (Schätzung, ungeprüft):** 1 bis 2 konzentrierte Tage inklusive Tests, sofern die Cordis-Schnittstelle hält, was die Doku verspricht. Vor jeder Zahl: Plugin-Doku (`deepseek-harness.github.io/deepseek-harness/en/develop/`) und `dsh-honcho` lesen.
-- **Ehrlichkeit:** Ein DSH-Plugin ist eine Veröffentlichung für Fremde. Es gilt die GitHub-Pflicht: nur was durch Code und Tests gedeckt ist, kommt auf die Seite.
-- **Status:** Auf Nebos Wunsch (03.11.2026) geparkt, nicht begonnen.
-- **Nächster Schritt:** Schnittstelle und Honcho-Plugin lesen, belastbare Aufwandsschätzung vorlegen, dann GO oder Ablehnung durch Nebo.
+- **Source:** `plastic-labs/dsh-honcho` (Honcho ships a ready-made memory plugin for DSH, docs `honcho.dev/docs/v3/guides/integrations/deepseek-harness`); alongside it `kingcharleslzy-ai/dsh-honcho-memory`. Both repos queried on 04.11. and present; a GitHub search for DSH memory plugins returns around two dozen more. There is thus already a small market of DSH memory plugins.
+- **What:** A package for DSH that **automatically** injects Nexus' memory into the run and writes turns back, instead of the agent having to query it itself via MCP. DSH is explicitly "everything is a plugin" (Cordis): package with `name`, `inject`, `Config`, `apply(ctx, config)`; tools and hooks are registered there.
+- **Why for Nexus:** Nexus would then have four integrations (Hermes plugin, OpenClaw plugin, Claude Code plugin, DSH plugin) and thus cover the second major terminal shell alongside Claude Code. The difference is qualitative: MCP requires the agent to query on its own; a plugin always injects. That was exactly Nebo's point on 03.11.
+- **Effort (estimate, unverified):** 1 to 2 focused days including tests, provided the Cordis interface holds what the docs promise. Before any number: read the plugin docs (`deepseek-harness.github.io/deepseek-harness/en/develop/`) and `dsh-honcho`.
+- **Honesty:** A DSH plugin is a publication for strangers. The GitHub rule applies: only what is covered by code and tests goes public.
+- **Status:** Parked at Nebo's request (03.11.2026), not started.
+- **Next step:** Read the interface and the Honcho plugin, present a solid effort estimate, then GO or rejection by Nebo.
 
-## Prüfregeln für Adaptions-Kandidaten
+## Review Rules for Adaptation Candidates
 
-- Updates an Nexus NUR nach Tests auf `~/nexus-memory-test/` (HART-Regel, siehe Memory).
-- Backups heilig, Portabilität Prio.
-- Keine Familien-/Finanz-Daten in öffentlichen Artefakten.
+- Updates to Nexus ONLY after tests on `~/nexus-memory-test/` (HARD rule, see Memory).
+- Backups sacred, portability priority.
+- No family/financial data in public artifacts.

@@ -276,7 +276,7 @@ The service also answers `POST /write` (same agent key, same loopback
 rules). It runs the text through `nexus/write_gate.py` and only stores it if
 the five rules hold: non-empty content; a `fact` that is a statement and not
 just a label (`wort: wert` without punctuation or verb — short facts with a
-number or code such as `Tür-Code: 4711` pass); a non-empty origin; the
+number or code such as `door code: 4711` pass); a non-empty origin; the
 strictest access level implied by the source (mail, calendar, health, finance
 and document sources are always `private`); and `rule` only from a manual
 origin or a deliberate call — automatic turn extraction never writes rules,
@@ -291,7 +291,7 @@ fails loudly rather than writing unchecked.
 ```bash
 curl -s -X POST http://127.0.0.1:9122/write \
      -H 'Content-Type: application/json' -H "x-nexus-service-key: $(cat ~/.nexus-memory/agent_keys/hermes.key)" \
-     -d '{"content":"Der Verteiler steht im Flur","category":"fact","source":"chat","source_type":"chat"}'
+     -d '{"content":"The distribution board is in the hallway","category":"fact","source":"chat","source_type":"chat"}'
 ```
 
 ## Shared Store: One Qdrant, Two Access Paths

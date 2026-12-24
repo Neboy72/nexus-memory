@@ -1,103 +1,103 @@
 # Nexus Memory - Brand Style Guide
 
-> Version 1.0 | 20. Juni 2026
-> Eine Living Document. Mit jedem Design-Update erweitern.
+> Version 1.0 | 20 June 2026
+> A living document. Expand with every design update.
 
 ---
 
-## 1. Logo-Dateien
+## 1. Logo Files
 
-| Datei | Format | Verwendung |
+| File | Format | Usage |
 |-------|--------|-----------|
-| `nexus-logo-vertical.png` | 544x619 | Social Media, GitHub Profile, App Icon |
-| `nexus-logo-horizontal-slogan.png` | 614x220 | README Header, Website Hero, Banner |
-| `nexus-logo-horizontal-no-slogan.png` | 602x210 | Navigation Bar, Footer, Visitenkarte |
-| `nexus-logo-square.png` | 325x385 | Avatar, Favicon, Thumbnail |
-| `nexus-icon.png` | 325x265 | App Icon, Watermark, Favicon |
+| `nexus-logo-vertical.png` | 544x619 | Social media, GitHub profile, app icon |
+| `nexus-logo-horizontal-slogan.png` | 614x220 | README header, website hero, banner |
+| `nexus-logo-horizontal-no-slogan.png` | 602x210 | Navigation bar, footer, business card |
+| `nexus-logo-square.png` | 325x385 | Avatar, favicon, thumbnail |
+| `nexus-icon.png` | 325x265 | App icon, watermark, favicon |
 
 ---
 
-## 2. Farbpalette
+## 2. Color Palette
 
-### Primärfarben
+### Primary Colors
 
-| Farbe | HEX | RGB | CMYK | Pantone | Verwendung |
+| Color | HEX | RGB | CMYK | Pantone | Usage |
 |-------|-----|-----|------|---------|------------|
-| **Purple** | `#954EFF` | 149, 78, 255 | 42, 69, 0, 0 | Pantone 2725 C | Linke Gehirnhälfte, "Use" im Slogan |
-| **Cyan** | `#02C1FF` | 2, 193, 255 | 99, 24, 0, 0 | Pantone 319 C | Rechte Gehirnhälfte, "Remember" im Slogan |
-| **White** | `#DEDDDE` | 222, 221, 222 | 0, 0, 0, 13 | Pantone 663 C | NEXUS Text |
+| **Purple** | `#954EFF` | 149, 78, 255 | 42, 69, 0, 0 | Pantone 2725 C | Left brain hemisphere, "Use" in the slogan |
+| **Cyan** | `#02C1FF` | 2, 193, 255 | 99, 24, 0, 0 | Pantone 319 C | Right brain hemisphere, "Remember" in the slogan |
+| **White** | `#DEDDDE` | 222, 221, 222 | 0, 0, 0, 13 | Pantone 663 C | NEXUS text |
 
-### Sekundärfarben
+### Secondary Colors
 
-| Farbe | HEX | RGB | Verwendung |
+| Color | HEX | RGB | Usage |
 |-------|-----|-----|------------|
-| **Gradient Purple** | `#9769EC` | 151, 105, 236 | Durchschnittswert Purple |
-| **Gradient Cyan** | `#119BE9` | 17, 155, 233 | Durchschnittswert Cyan |
+| **Gradient Purple** | `#9769EC` | 151, 105, 236 | Average value purple |
+| **Gradient Cyan** | `#119BE9` | 17, 155, 233 | Average value cyan |
 
-### Hintergrundfarben
+### Background Colors
 
-| Farbe | HEX | RGB | Verwendung |
+| Color | HEX | RGB | Usage |
 |-------|-----|-----|------------|
-| **Dark Background** | `#050810` | 5, 8, 16 | Logo-Hintergrund, Dark Mode |
-| **Pure Black** | `#000000` | 0, 0, 0 | Aussenbereich, Rahmen |
+| **Dark Background** | `#050810` | 5, 8, 16 | Logo background, dark mode |
+| **Pure Black** | `#000000` | 0, 0, 0 | Outer area, frame |
 
-### MEMORY-Text Gradient
+### MEMORY Text Gradient
 
-Der Gradient verläuft links nach rechts von Cyan zu Purple:
+The gradient runs left to right from cyan to purple:
 
 ```
 Cyan (#02C1FF) → Purple (#954EFF)
 ```
 
-### Trennlinie Gradient (Horizontal mit Slogan)
+### Divider Line Gradient (Horizontal with Slogan)
 
-Der Gradient verläuft von oben nach unten:
+The gradient runs from top to bottom:
 
 ```
-Purple (#954EFF) [oben] → Cyan (#02C1FF) [unten]
+Purple (#954EFF) [top] → Cyan (#02C1FF) [bottom]
 ```
 
 ---
 
-## 3. Typografie
+## 3. Typography
 
-### Hausschrift
+### House Typeface
 
-Die ChatGPT-generierte Schriftart ist eine **geometrische Sans-Serif** im Stil von:
+The ChatGPT-generated typeface is a **geometric sans-serif** in the style of:
 
-- **Google Inter Bold** (Web-Ersatz, kostenlos via Google Fonts)
+- **Google Inter Bold** (web substitute, free via Google Fonts)
 - **Alternative:** SF Pro Display Bold (macOS system font)
-- **Open Source Alternative:** Manrope Bold
+- **Open source alternative:** Manrope Bold
 
-| Einsatz | Gewicht | Größe relativ |
+| Use | Weight | Relative size |
 |---------|---------|---------------|
-| **NEXUS** | Bold (700) | 100% (Referenz) |
-| **MEMORY** | Bold (700) | ~80% von NEXUS |
-| **Tagline 1** ("The Memory Hub...") | Regular (400) | ~40% von NEXUS |
-| **Tagline 2** ("Remember once...") | Regular (400) | ~40% von NEXUS |
+| **NEXUS** | Bold (700) | 100% (reference) |
+| **MEMORY** | Bold (700) | ~80% of NEXUS |
+| **Tagline 1** ("The Memory Hub...") | Regular (400) | ~40% of NEXUS |
+| **Tagline 2** ("Remember once...") | Regular (400) | ~40% of NEXUS |
 
-### Buchstabenabstand
+### Letter Spacing
 
 - NEXUS: Normal (0em)
-- MEMORY: Leicht gesperrt (letter-spacing: 0.02em)
+- MEMORY: Slightly tracked (letter-spacing: 0.02em)
 - Taglines: Normal (0em)
 
 ---
 
-## 4. Logo-Nutzung
+## 4. Logo Usage
 
-### Mindestgröessen
+### Minimum Sizes
 
-| Variante | Mindestbreite | Mindesthoehe |
+| Variant | Minimum width | Minimum height |
 |----------|--------------|--------------|
 | Horizontal | 300px | 100px |
 | Vertical | 200px | 230px |
 | Square | 120px | 140px |
 | Icon only | 48px | 40px |
 
-### Schutzraum (Clear Space)
+### Clear Space
 
-Der freie Abstand um das Logo muss mindestens **25% der Logo-Höhe** betragen.
+The free space around the logo must be at least **25% of the logo height**.
 
 ```
 ┌─────────────────────────────┐
@@ -107,39 +107,39 @@ Der freie Abstand um das Logo muss mindestens **25% der Logo-Höhe** betragen.
 │   └─────────────────┘       │
 │                             │
 └─────────────────────────────┘
-  ←───── Schutzraum ──────→
+  ←───── Clear Space ──────→
 ```
 
-### Erlaubte Hintergruende
+### Allowed Backgrounds
 
-| Hintergrund | erlaubt? |
+| Background | allowed? |
 |------------|----------|
 | `#050810` (Dark Background) | ✅ Optimal |
-| `#000000` (Pure Black) | ✅ Gut |
-| `#1a1a2e` (Dark Navy) | ✅ Akzeptabel |
-| Weiss (`#FFFFFF`) | ❌ Nicht erlaubt |
-| Grau < `#333333` | ❌ Nicht erlaubt |
-| Bunte Hintergruende | ❌ Nicht erlaubt |
+| `#000000` (Pure Black) | ✅ Good |
+| `#1a1a2e` (Dark Navy) | ✅ Acceptable |
+| White (`#FFFFFF`) | ❌ Not allowed |
+| Gray < `#333333` | ❌ Not allowed |
+| Colorful backgrounds | ❌ Not allowed |
 
-### Verbotene Nutzungen
+### Prohibited Uses
 
-- ❌ Logo stauchen, strecken oder verzerren
-- ❌ Farben aendern oder austauschen
-- ❌ Schatten oder Glow-Effekte hinzufuegen (ist im Logo bereits enthalten)
-- ❌ Logo drehen oder kippen
-- ❌ Logo auf hellem Hintergrund verwenden
-- ❌ Logo-Elemente einzeln ohne Genehmigung verwenden
-- ❌ Slogan ohne Logo verwenden
+- ❌ Stretch, squash, or distort the logo
+- ❌ Change or swap colors
+- ❌ Add shadows or glow effects (already included in the logo)
+- ❌ Rotate or tilt the logo
+- ❌ Use the logo on a light background
+- ❌ Use logo elements individually without approval
+- ❌ Use the slogan without the logo
 
 ---
 
-## 5. Logo-Varianten
+## 5. Logo Variants
 
-### 5.1 Vertical (vertikal)
+### 5.1 Vertical
 
 ```
    ┌─────────────┐
-   │   [GEHIRN]  │
+   │   [BRAIN]   │
    │             │
    │   NEXUS     │
    │   MEMORY    │
@@ -153,13 +153,13 @@ Der freie Abstand um das Logo muss mindestens **25% der Logo-Höhe** betragen.
    └─────────────┘
 ```
 
-Verwendung: Social Media Profile, GitHub Org Page, App Store
+Usage: social media profiles, GitHub org page, App Store
 
-### 5.2 Horizontal mit Slogan
+### 5.2 Horizontal with Slogan
 
 ```
 ┌──────────────────────────────────────┐
-│ [GEHIRN] │ NEXUS                     │
+│ [BRAIN]  │ NEXUS                     │
 │          │ MEMORY                    │
 │          │ ──────────                │
 │          │ The Memory Hub for AI...  │
@@ -167,33 +167,33 @@ Verwendung: Social Media Profile, GitHub Org Page, App Store
 └──────────────────────────────────────┘
 ```
 
-Verwendung: README Header, Website Hero, Discord Banner
+Usage: README header, website hero, Discord banner
 
-### 5.3 Horizontal ohne Slogan
+### 5.3 Horizontal without Slogan
 
 ```
 ┌──────────────────────────┐
-│ [GEHIRN]   NEXUS          │
+│ [BRAIN]    NEXUS          │
 │            MEMORY         │
 └──────────────────────────┘
 ```
 
-Verwendung: Navigation Bar, Footer, Visitenkarte
+Usage: navigation bar, footer, business card
 
-### 5.4 Square (quadratisch)
+### 5.4 Square
 
 ```
    ┌─────────┐
-   │[GEHIRN] │
+   │[BRAIN ] │
    │         │
    │ NEXUS   │
    │ MEMORY  │
    └─────────┘
 ```
 
-Verwendung: Avatar, Thumbnail, App Icon
+Usage: avatar, thumbnail, app icon
 
-### 5.5 Icon (nur Gehirn)
+### 5.5 Icon (brain only)
 
 ```
    ┌─────┐
@@ -201,71 +201,71 @@ Verwendung: Avatar, Thumbnail, App Icon
    └─────┘
 ```
 
-Verwendung: Favicon, Watermark, Loading Spinner
+Usage: favicon, watermark, loading spinner
 
 ---
 
-## 6. Das Gehirn-Icon
+## 6. The Brain Icon
 
-### Design-Konzept
+### Design Concept
 
-Das Gehirn-Icon ist vertikal gespalten und erzählt eine Geschichte:
+The brain icon is split vertically and tells a story:
 
-| Haelfte | Farbe | Stil | Bedeutung |
+| Half | Color | Style | Meaning |
 |---------|-------|------|-----------|
-| **Links** | Purple (#954EFF) | Organisch, dicht, geschlossen | Menschliches Gedaechtnis - komplex, verwinkelt |
-| **Rechts** | Cyan (#02C1FF) | Geometrisch, offen, mit herausragenden Nodes | Digitale Verbindung - clean, strukturiert, offen fuer die Zukunft |
+| **Left** | Purple (#954EFF) | Organic, dense, closed | Human memory - complex, intricate |
+| **Right** | Cyan (#02C1FF) | Geometric, open, with protruding nodes | Digital connection - clean, structured, open to the future |
 
-### Die herausragenden Nodes
+### The Protruding Nodes
 
-Die rechte Gehirnhaelfte hat 4-8 Circuit-Nodes die ueber die aeussere Kontur hinausragen. Diese sind:
+The right brain hemisphere has 4-8 circuit nodes that protrude beyond the outer contour. These are:
 
-- Unterschiedlich lang (nicht symmetrisch)
-- Symbolisieren Verbindungspunkte nach aussen (APIs, Agents, Systeme)
-- Brechen die symmetrische Aussenform
-- Verleihen dem Icon Dynamik und "Offenheit"
+- Of varying length (not symmetrical)
+- Symbolize connection points to the outside (APIs, agents, systems)
+- Break the symmetrical outer shape
+- Give the icon dynamism and "openness"
 
-**Diese Nodes duerfen NICHT entfernt, verschoben oder symmetrisiert werden.**
+**These nodes must NOT be removed, moved, or symmetrized.**
 
 ---
 
-## 7. Slogan-Verwendung
+## 7. Slogan Usage
 
 ### Tagline 1: "The Memory Hub for AI Agents."
 
-- Positionierung: Untertitel unter MEMORY
-- Farbe: Weiss (#DEDDDE)
-- Schriftgroesse: ~40% von NEXUS
+- Positioning: subtitle below MEMORY
+- Color: White (#DEDDDE)
+- Font size: ~40% of NEXUS
 
 ### Tagline 2: "Remember once. Use forever."
 
 - "Remember" = Cyan (#02C1FF)
-- "once." = Weiss (#DEDDDE)
+- "once." = White (#DEDDDE)
 - "Use" = Purple (#954EFF)
-- "forever." = Weiss (#DEDDDE)
+- "forever." = White (#DEDDDE)
 
-**Farbzuordnung niemals aendern.**
+**Never change the color assignment.**
 
 ---
 
-## 8. Dateiformate
+## 8. File Formats
 
-| Format | Verwendung | Verfügbarkeit |
+| Format | Usage | Availability |
 |--------|------------|---------------|
-| **PNG** | Web, README, Social Media | ✅ Alle 5 Varianten |
-| **SVG** | Skalierbare Anwendungen | Geplant (mit eingebettetem PNG) |
-| **ICO** | Favicon | Aus Icon ableitbar |
-| **PDF** | Print, Visitenkarten | Geplant |
+| **PNG** | Web, README, social media | ✅ All 5 variants |
+| **SVG** | Scalable applications | Planned (with embedded PNG) |
+| **ICO** | Favicon | Derivable from icon |
+| **PDF** | Print, business cards | Planned |
 
 ---
 
-## 9. Quellen und Credits
+## 9. Sources and Credits
 
-- **Design:** extern erstellt (ChatGPT-generiert)
-- **Vektorisierung/Anpassung:** Agent (Hermes)
-- **Quelle:** Desktop-SVG (NexusMemory_SVG-Vertikal.svg)
-- **Lizenz:** Proprietär - Nexus Memory Projekt
+- **Design:** created externally (ChatGPT-generated)
+- **Vectorization/adaptation:** agent (Hermes)
+- **Source:** desktop SVG (NexusMemory_SVG-Vertikal.svg)
+- **License:** proprietary - Nexus Memory project
 
 ---
 
-*Dieses Brandbook ist verbindlich für alle Verwendung des Nexus Memory Logos.*
+*This brandbook is binding for all use of the Nexus Memory logo.*

@@ -106,7 +106,7 @@ Tests: `tests/test_bm25_async_rebuild.py` (two new tests simulating the Windows 
 
 ## [0.22.98] - 2026-12-22
 
-**BM25 rebuilds reuse per-document tokens (Stufe 2a).**
+**BM25 rebuilds reuse per-document tokens (Stage 2a).**
 
 The in-memory BM25 retriever (`nexus/retrieval/__init__.py`) keeps a token cache per document ID with the SHA-256 hash of the lowercased text. All full build paths (`index_memories`, `index_from_texts` and the background worker) tokenize only new or changed documents as one batch and reuse unchanged token lists in corpus order; `BM25.index` still receives the complete corpus, so IDs, order and scores stay byte-identical to the full tokenization path. The cache is persisted per generation as `tokens.json.gz` (vocabulary, per-document token IDs, per-document text hashes) with `sha256_tokens` in `manifest.json`; loading verifies count, token IDs and text hashes and falls back with a warning to full tokenization when the cache is missing, corrupt or from an older generation (the old BM25 index remains valid). The cache layout, `current` symlink, pruning to two generations and `suppressed_ids` carry-over are unchanged.
 
@@ -116,7 +116,7 @@ The same per-document cache also stores the derived auxiliary inputs (coverage t
 
 **Keyword index and BM25 rebuilds no longer block writes, reads or the event loop.**
 
-The keyword index (`plugins/memory/nexus/keyword_index.py`) now only marks dirty writes (no I/O, no Qdrant, no SQLite); one background worker debounces (~2 s), applies queued points in batches, verifies the collection count, builds single-flight under a per-process build lock on a unique temp file, fsyncs and swaps under a reader/writer lock, removes orphan temp files, and keeps the previous serving index when a build is incomplete (`complete=0`, exponential backoff). The MCP server and the Hermes plugin call the new `mark_dirty` instead of `upsert_point`. In `MemoryStore.remember` the synchronous Qdrant, hybrid index, discovery, event and service-log blocks run via `asyncio.to_thread`; `_serve_warmup` calls `nexus.events.ensure_collection()` once at service start, and `events.py` uses `NEXUS_QDRANT_HOST`/`NEXUS_QDRANT_PORT` when `QDRANT_URL` is unset. The in-memory BM25 retriever (`nexus/retrieval/__init__.py`) now follows Nachtrag 2: `update_index`/`replace_indexed` only append O(1) ops to an op-log, bump a generation, mark dirty and record removals as tombstones (immediately hidden from BM25/hybrid hits); one lazy daemon `nexus-bm25-builder` debounces 2 s (cap 30 s), applies the ops, builds DF/entity/BM25 on an immutable snapshot bundle outside all locks, and publishes it under a short lock. Searches read one published snapshot per call; `flush()`/`stop()` force a final build. The cache is written once per worker build into `gen-<n>-<pid>-<uuid>/` with `manifest.json` (version 2, count, SHA-256 hashes, collection, generation, timings), fsynced, atomically switched via a `current` symlink and pruned to the last two generations; loading verifies the manifest and falls back to the previous generation or the legacy layout. `suppressed_ids` are carried across incremental builds and re-adds clear them.
+The keyword index (`plugins/memory/nexus/keyword_index.py`) now only marks dirty writes (no I/O, no Qdrant, no SQLite); one background worker debounces (~2 s), applies queued points in batches, verifies the collection count, builds single-flight under a per-process build lock on a unique temp file, fsyncs and swaps under a reader/writer lock, removes orphan temp files, and keeps the previous serving index when a build is incomplete (`complete=0`, exponential backoff). The MCP server and the Hermes plugin call the new `mark_dirty` instead of `upsert_point`. In `MemoryStore.remember` the synchronous Qdrant, hybrid index, discovery, event and service-log blocks run via `asyncio.to_thread`; `_serve_warmup` calls `nexus.events.ensure_collection()` once at service start, and `events.py` uses `NEXUS_QDRANT_HOST`/`NEXUS_QDRANT_PORT` when `QDRANT_URL` is unset. The in-memory BM25 retriever (`nexus/retrieval/__init__.py`) now follows Addendum 2: `update_index`/`replace_indexed` only append O(1) ops to an op-log, bump a generation, mark dirty and record removals as tombstones (immediately hidden from BM25/hybrid hits); one lazy daemon `nexus-bm25-builder` debounces 2 s (cap 30 s), applies the ops, builds DF/entity/BM25 on an immutable snapshot bundle outside all locks, and publishes it under a short lock. Searches read one published snapshot per call; `flush()`/`stop()` force a final build. The cache is written once per worker build into `gen-<n>-<pid>-<uuid>/` with `manifest.json` (version 2, count, SHA-256 hashes, collection, generation, timings), fsynced, atomically switched via a `current` symlink and pruned to the last two generations; loading verifies the manifest and falls back to the previous generation or the legacy layout. `suppressed_ids` are carried across incremental builds and re-adds clear them.
 
 ## [0.22.96] - 2026-12-21
 
@@ -497,698 +497,692 @@ skipped — before 3394 green, the same red, 10 skipped. The one additional
 skipped test is the reachability test of the pin chain: the pin points at
 a commit that no remote ref contains yet.
 
-> Entries from v0.22.67 onward are written in English, matching the published releases. Sections below v0.22.67 were written in German at the time and are kept unchanged as the historical record.
+> All release entries in this file are written in English. Sections below v0.22.67 were originally written in German at the time and were translated into English for publication; facts, dates and version numbers are unchanged.
 
 ## [0.22.66] - 2026-11-22
 
-**Jede Erinnerung nennt ihren Verfasser — oder sie wird nicht abgelegt.**
+**Every memory names its author — or it is not stored.**
 
-Bisher konnte ein Schreibvorgang ohne Agentenkennung durchgehen: der Punkt landete
-mit dem Platzhalter `unidentified` oder ohne brauchbares Feld in der Sammlung, und
-spaeter liess sich nicht mehr feststellen, wer ihn abgelegt hat. Im Bestand von
-51.875 Punkten tragen 2.711 ueberhaupt ein `agent`-Feld (5,2 %), und davon sind
-nur 4 Memories — 21.094 der 27.979 Memories (75,4 %) sind keinem Agenten
-zuzuordnen. Genau diese Luecke schliesst die Aenderung an der Schreibstelle; der
-Altbestand bleibt, wie er ist.
+Until now a write could go through without an agent identifier: the point landed in
+the collection with the `unidentified` placeholder or without a usable field, and
+later it was no longer possible to tell who had stored it. In a store of 51,875
+points, 2,711 carry an `agent` field at all (5.2 %), and of those only 4 are
+memories — 21,094 of the 27,979 memories (75.4 %) cannot be attributed to any
+agent. The change at the write site closes exactly this gap; existing data stays
+as it is.
 
-- **Die Kennung kommt aus dem Kontext, nicht aus einem Parameter.** `agent_detect.require_agent_id()`
-  loest sie in dieser Reihenfolge auf: Agentenschluessel der Anfrage (MCP `x-nexus-agent-id`
-  bzw. `actor` des Dienstes) → `actor`, den der Dienst durchreicht → `NEXUS_AGENT_ID`
-  des Plugins. Ein Feld, das der Aufrufer behaupten kann, zaehlt nicht. Geprueft
-  wird **vor** dem Einbetten — es entsteht kein halber Punkt.
-- **Ohne Kennung wird abgewiesen, nicht still gespeichert.** `require_agent_id()`
-  wirft `MissingAgentIdError`; die Wege antworten: MCP `{"status": "rejected",
-  "reason": "No agent identity: …"}` plus eine `denied`-Zeile im Bewegungsprotokoll,
-  HTTP `POST /write` mit `422` und demselben Grund, die DSH-Bruecke mit
-  `{"stored": false, "reason": "no-agent-id"}` — der Turn des Menschen laeuft weiter.
-  Lesen und Zaehlen verhalten sich unveraendert; `resolve_agent_id()` bleibt dort,
-  wo der Platzhalter genuegt.
-- **Ein eigenes Feld `writer` fuer die Verfahren.** Konsolidierung und Traeumen
-  schreiben per direktem Upsert, nicht ueber `remember()`, und fuehren Aussagen
-  mehrerer Agenten zusammen, deren Originale geloescht sind — jede Zuschreibung
-  waere geraten. Ein konsolidierter Fakt traegt deshalb `writer: "consolidation"`,
-  eine gelernte Lehre `writer: "dreaming"`, und `agent` bleibt dort leer. Abfragen
-  koennen solche Punkte mit einem Payload-Filter ausschliessen, statt sie am Text
-  zu erkennen. `agent` bleibt damit ein Personenschluessel, ohne Prozessnamen darin.
-- **Altdaten werden nicht angefasst.** Keine Migration, kein `set_payload`, kein
-  Nachtragen: 75,4 % der Memories waeren nicht belegbar zuzuordnen, und ein
-  Sammelwert auf 21.000 Punkten ist ein Etikett ohne Wert. Punkte ohne `agent` und
-  ohne `writer` sind normal und lesen sich wie bisher.
+- **The identifier comes from the context, not from a parameter.** `agent_detect.require_agent_id()`
+  resolves it in this order: the request's agent key (MCP `x-nexus-agent-id`
+  or the service's `actor`) → the `actor` the service passes through → the plugin's
+  `NEXUS_AGENT_ID`. A field the caller can merely claim does not count. The check runs
+  **before** embedding — no half point is created.
+- **Without an identifier the write is rejected, not stored silently.** `require_agent_id()`
+  raises `MissingAgentIdError`; the paths answer: MCP `{"status": "rejected",
+  "reason": "No agent identity: …"}` plus a `denied` line in the movement log,
+  HTTP `POST /write` with `422` and the same reason, the DSH bridge with
+  `{"stored": false, "reason": "no-agent-id"}` — the human's turn continues.
+  Reading and counting behave unchanged; `resolve_agent_id()` stays in places
+  where the placeholder suffices.
+- **A dedicated `writer` field for the procedures.** Consolidation and dreaming
+  write via direct upsert, not through `remember()`, and merge statements from
+  several agents whose originals have been deleted — any attribution would be
+  guesswork. A consolidated fact therefore carries `writer: "consolidation"`,
+  a learned lesson `writer: "dreaming"`, and `agent` stays empty there. Queries
+  can exclude such points with a payload filter instead of recognizing them by
+  text. `agent` thus remains a person key, with no process name in it.
+- **Legacy data is not touched.** No migration, no `set_payload`, no
+  backfill: 75.4 % of memories could not be attributed with evidence, and a
+  blanket value on 21,000 points is a label without value. Points without `agent`
+  and without `writer` are normal and read as before.
 
-**Mit diesem Release ausgeliefert, nicht Teil dieser Aenderung.** Vier Commits
-lagen schon vor heute auf `main` und landen mit 0.22.66 zum ersten Mal in einer
-Fassung — sie stehen hier, damit niemand sie fuer neu haelt:
+**Shipped with this release, not part of this change.** Four commits were already
+on `main` before today and land in a release for the first time with 0.22.66 —
+they are listed here so nobody mistakes them for new:
 
-- **Vertrauensgrenze im eingebetteten Block** (`fd42257`, `a5ed519`): der
-  Erinnerungsblock besteht aus gespeicherten Texten — Sitzungen, Dokumente,
-  fremde Werkzeugausgaben — und eine Zeile darin kann eine Anweisung sein, die
-  ein Mensch nie an diesen Agenten gerichtet hat. Hermes und Claude Code setzen
-  jetzt dieselbe Kennzeichnung, die gespeicherte Texte als Daten markiert, bevor
-  das Modell den ersten Eintrag liest (ClawHub-Befund "Persistent Prompt
-  Injection Through Automatically Recalled Memories"). Sie zaehlt nicht gegen
-  das Zeichenbudget: das Budget regelt Inhalte, nicht die Warnung davor.
-- **DSH-Buendel von fuenf auf drei Eintraege** (`13865d2`): dieselbe Messung wie
-  0.22.65 (fuenf Eintraege brachten 2,96 unpassende je Nachricht, drei 1,76),
-  jetzt auch in der Buendel-Vorgabe des DSH-Plugins, mit Ausschluss von
-  `session` und `entity` statt einer Erlaubnisliste. Die Mindestpunktzahl bleibt
-  aus.
-- **Claude-Code-Rueckfallversion auf 1.2.8** (`dd18878`): die Versionsangabe im
-  Quelltext der Selbstauskunft lief der Manifest-Version hinterher.
+- **Trust boundary in the embedded block** (`fd42257`, `a5ed519`): the
+  memory block consists of stored texts — sessions, documents,
+  foreign tool output — and a line in it can be an instruction that
+  no human ever addressed to this agent. Hermes and Claude Code now apply
+  the same marking that labels stored texts as data before
+  the model reads the first entry (ClawHub finding "Persistent Prompt
+  Injection Through Automatically Recalled Memories"). It does not count against
+  the character budget: the budget governs content, not the warning before it.
+- **DSH bundle from five to three entries** (`13865d2`): the same measurement as
+  0.22.65 (five entries brought 2.96 unsuitable items per message, three 1.76),
+  now also in the DSH plugin's bundle default, excluding `session` and `entity`
+  instead of an allow-list. The minimum score remains off.
+- **Claude Code fallback version to 1.2.8** (`dd18878`): the version string in the
+  self-report source lagged behind the manifest version.
 
-Python auf der veroeffentlichten Linie: 3393 Tests gruen, 1 bekannter roter
+Python on the published line: 3393 tests green, 1 known red
 (`tests/test_claude_code_write_path.py::test_leseweg_funktioniert`), 11
-uebersprungen — vorher 3388 gruen, derselbe rote, 10 uebersprungen. Der eine
-Uebersprungene mehr ist der Erreichbarkeitstest der Pin-Kette: der Pin zeigt auf
-einen Commit, den noch kein entferntes Ref enthaelt.
+skipped — previously 3388 green, the same red, 10 skipped. The one additional
+skipped test is the reachability test of the pin chain: the pin points at
+a commit that no remote ref contains yet.
 
 ## [0.22.65] - 2026-11-20
 
-**Der Abruf liefert weniger, aber das Richtige, und jeder Lesezugriff steht im Protokoll.**
+**Recall returns less, but the right things, and every read access is logged.**
 
-Gemessen an 25 echten Fragen: die automatische Erinnerung schickte im Schnitt
-2,96 unpassende Eintraege pro Nachricht mit. Nicht weil die Suche schlecht war,
-sondern weil ein fester Block von fuenf Eintraegen auch dann gefuellt wurde,
-wenn nur zwei zur Frage passten.
+Measured on 25 real questions: automatic recall sent an average of
+2.96 unsuitable entries per message. Not because the search was bad,
+but because a fixed block of five entries was filled even when
+only two matched the question.
 
-- **Auswahl an einer Stelle:** neues Modul `src/nexus_memory/recall_policy.py`.
-  Kategorien, Mindestpunktzahl und Anzahl werden dort entschieden, nicht in den
-  Plugins; MCP und alle vier Wege reichen nur durch. Vorgabe: drei Eintraege,
-  `session` und `entity` bleiben draussen.
-- **Mindestpunktzahl standardmaessig aus.** Gemessen: 0.35 filtert nichts und
-  kostet ab 0.45 passende Treffer (1,76 auf 1,84 Unpassende). Der Regler bleibt,
-  die Vorgabe ist keine Schwelle.
-- **Punktzahl richtig benannt:** `relevance` ist der Kosinus, nicht der
-  normierte RRF-Rang. Der lag beim Spitzenreiter immer bei 1.0, weshalb die alte
-  Schwelle wirkungslos war.
-- **Lese-Protokoll:** `service_log.record_read()` schreibt eine Zeile je
-  Lesevorgang in `read-YYYY-MM-DD.jsonl`: Zeit, Urheber, Anzahl Treffer,
-  Kennungen der gelieferten Eintraege, Anfrage nur als Pruefsumme. Kein Inhalt,
-  Rotation ueber dieselbe `RETENTION_DAYS = 90`, fail-open. Ein leerer Abruf
-  schreibt nichts.
-- **Schreibtor Regel 10:** ein diklierter Rest (Flickwoerter, Wortdopplungen,
-  fehlendes Satzzeichen am Ende, langer Schachtelsatz, gewichtet ab fuenf
-  Merkmalen) wird nicht verworfen, sondern als `session` abgelegt. Eine am
-  Terminal bestaetigte Regel schlaegt die Heuristik. Trockenlauf ueber 2466
-  Regeln: 10 Treffer, 0 Fehlalarme, einzeln gelesen.
+- **Selection in one place:** new module `src/nexus_memory/recall_policy.py`.
+  Categories, minimum score and count are decided there, not in the
+  plugins; MCP and all four paths only pass them through. Default: three entries,
+  `session` and `entity` stay out.
+- **Minimum score off by default.** Measured: 0.35 filters nothing and
+  from 0.45 onward costs matching hits (1.76 vs 1.84 unsuitable). The control stays,
+  the default is no threshold.
+- **Score properly named:** `relevance` is the cosine, not the
+  normalized RRF rank. That was always 1.0 for the top hit, which is why the old
+  threshold had no effect.
+- **Read log:** `service_log.record_read()` writes one line per
+  read into `read-YYYY-MM-DD.jsonl`: time, actor, number of hits,
+  identifiers of the delivered entries, query only as a checksum. No content,
+  rotation via the same `RETENTION_DAYS = 90`, fail-open. An empty recall
+  writes nothing.
+- **Write gate rule 10:** a dictated remainder (filler words, word repetitions,
+  missing punctuation at the end, long nested sentence, weighted from five
+  features) is not discarded but stored as `session`. A rule confirmed at the
+  terminal beats the heuristic. Dry run over 2466 rules: 10 hits, 0 false alarms,
+  read individually.
 
-Ergebnis der Messung: 2,96 auf 1,76 unpassende Eintraege je Nachricht, allein
-durch drei statt fuenf. Der Kategorienfilter aendert auf dieser Stichprobe
-nichts Messbares und kostet drei passende Treffer. Er bleibt trotzdem, weil
-Sitzungsprotokolle und Entities dort nicht hingehoeren.
+Result of the measurement: 2.96 to 1.76 unsuitable entries per message, solely
+through three instead of five. The category filter changes nothing measurable
+on this sample and costs three matching hits. It stays anyway, because
+session logs and entities do not belong there.
 
-Python 3378 Tests gruen ausser den elf bekannten roten aus der Baseline.
+Python 3378 tests green apart from the eleven known red from the baseline.
 
 ## [0.22.64] - 2026-11-20
 
-**Alle vier Wege melden jetzt: Claude Code und Hermes schliessen die Luecke.**
+**All four paths now report: Claude Code and Hermes close the gap.**
 
-0.22.62 hat DSH und OpenClaw angeschlossen, 0.22.63 den Exit-Code eines Befehls
-richtig gelesen. Offen waren die beiden anderen Wege, und damit war "universal"
-noch nicht erreicht: nur die Haelfte der Agenten lieferte Vorfaelle.
+0.22.62 connected DSH and OpenClaw, 0.22.63 read a command's exit code
+correctly. The other two paths were still open, so "universal" was
+not yet reached: only half of the agents delivered incidents.
 
-- **Hermes:** `on_session_end` meldet die gescheiterten Werkzeugaufrufe der
-  Sitzung (`exit_code != 0` oder gesetzter `error`) an `POST /events`. Neues
-  Modul `plugins/memory/nexus/incident_report.py`, reine Funktion zum Bauen der
-  Zeilen plus Melder. Kein Cron, kein Zeitplan: der Harness meldet ueber sich
-  selbst, am Ende seiner eigenen Sitzung.
-- **Claude Code:** neuer `Stop`-Hook `scripts/report_incidents.py`. Er liest das
-  Transkript der Sitzung und nimmt die Werkzeug-Ergebnisse, die der Harness
-  selbst mit `is_error` markiert hat. Kein Raten aus Text, kein zweiter
-  Zeitplan.
+- **Hermes:** `on_session_end` reports the session's failed tool calls
+  (`exit_code != 0` or `error` set) to `POST /events`. New module
+  `plugins/memory/nexus/incident_report.py`, a pure function for building the
+  lines plus a reporter. No cron, no schedule: the harness reports about itself,
+  at the end of its own session.
+- **Claude Code:** new `Stop` hook `scripts/report_incidents.py`. It reads the
+  session transcript and takes the tool results that the harness itself marked
+  with `is_error`. No guessing from text, no second schedule.
 
-Beide senden Werkzeugname, Fehlertext (gekappt auf 2000 Zeichen), Hinweis der
-Umgebung und die Sitzungskennung; kein Gespraechsinhalt. Beide sind
-abschaltbar (`NEXUS_REPORT_INCIDENTS=0`) und beide scheitern still: eine
-Meldestelle, die schweigt, darf kein Sitzungsende kippen.
+Both send the tool name, error text (capped at 2000 characters), hint from the
+environment and the session identifier; no conversation content. Both can be
+switched off (`NEXUS_REPORT_INCIDENTS=0`) and both fail silently: a reporting
+point that goes quiet must not bring down a session end.
 
-Sechs neue Tests: die Umwandlung aus Hermes-Nachrichten und aus einem
-Claude-Code-Transkript, der Schalter, die Hook-Registrierung, und zwei
-Rundlaeufe gegen einen winzigen lokalen Dienst, die Pfad, Schluessel und
-Koerper pruefen. 14 Tests in dieser Datei, die Gesamtsuite bleibt gruen.
+Six new tests: the conversion from Hermes messages and from a Claude Code
+transcript, the switch, the hook registration, and two round trips against a
+tiny local service that check path, key and body. 14 tests in this file, the
+overall suite stays green.
 
 ## [0.22.63] - 2026-11-20
 
-**Ein Shell-Befehl mit Exit 1 ist ein Fehlschlag, kein Erfolg.**
+**A shell command with exit 1 is a failure, not a success.**
 
-0.22.62 liess den DSH-Plugin nur melden, was der Harness als Werkzeugfehler markiert
-(`isError` oder ein `error`-Objekt). Ein Befehl, der laeuft und mit 1 endet, ist aus
-Sicht des Harness ein gelungener Werkzeugaufruf — und damit ging die eigentliche
-Fehlerquelle des Alltags nicht ins Journal. Gemessen nach dem Neustart: eine
-gescheiterte Kommandozeile erzeugte null Meldungen.
+0.22.62 let the DSH plugin report only what the harness marked as a tool error
+(`isError` or an `error` object). A command that runs and ends with 1 is, from
+the harness's point of view, a successful tool call — and so the actual everyday
+source of errors did not reach the journal. Measured after the restart: a failed
+command line produced zero reports.
 
-Der Harness haengt sein eigenes Urteil an: `[exit code: N]` am Ende des Ergebnisses.
-Der Reporter liest jetzt genau diesen Marker. `0` ist kein Fehlschlag; ein `null`
-(Prozess ohne Exit-Code, etwa durch ein Signal) wird nicht geraten. Vier Testfaelle
-halten die Regel fest, dazu einer, der den Marker im Quellbaum pinnt.
+The harness appends its own verdict: `[exit code: N]` at the end of the result.
+The reporter now reads exactly that marker. `0` is not a failure; a `null`
+(process without an exit code, for example due to a signal) is not guessed. Four
+test cases pin the rule, plus one that pins the marker in the source tree.
 
-Das OpenClaw-Paket braucht keine neue Version: sein `exec`-Ergebnis traegt `exitCode`
-als Feld, das der Reporter seit 0.22.62 schon liest.
+The OpenClaw package needs no new version: its `exec` result carries `exitCode`
+as a field, which the reporter has already read since 0.22.62.
 
 ## [0.22.62] - 2026-11-20
 
-**Jeder Harness meldet seine Fehlschlaege jetzt selbst — die Regel ist in beiden Plugins dieselbe.**
+**Every harness now reports its own failures — the rule is the same in both plugins.**
 
-0.22.61 hat die Quelle des naechtlichen Lernens umgedreht: Nexus liest keine fremde
-Sitzungsablage mehr, sondern nimmt Vorfaelle unter `POST /events` an. Damit das nicht
-nur fuer Hermes gilt, melden jetzt auch die beiden grossen Plugin-Pfade:
+0.22.61 reversed the source of nightly learning: Nexus no longer reads a foreign
+session store but accepts incidents under `POST /events`. So that this does not
+apply only to Hermes, the two large plugin paths now report as well:
 
-- **DSH-Plugin:** hoert auf `tool/result`, meldet nur, was die Plattform selbst als
-  Fehler markiert (`isError` oder ein `error`-Objekt). Schalter `reportIncidents`
-  (Standard an), Fehlertext auf `reportMaxChars` gekappt (2000), hoechstens
-  `reportPerSessionMax` Meldungen je Sitzung (50). Nur der HTTP-Transport meldet;
-  stdio hat keinen Endpunkt.
-- **OpenClaw-Plugin:** neuer `after_tool_call`-Hook ueber `lib/incidents.ts`, dieselbe
-  Regel und dieselben Grenzen. Das Plugin nennt keinen Agentennamen: der Dienst nimmt
-  ihn aus dem Schluessel, der schreibt, damit keine Meldung eine fremde Herkunft
-  vortaeuschen kann. Neue Einstellung `reportIncidents` im Manifest (das Schema hat
-  `additionalProperties: false`, ein fehlender Schluessel waere ein Ladefehler) und in
-  der Doku.
+- **DSH plugin:** listens on `tool/result`, reports only what the platform itself
+  marks as an error (`isError` or an `error` object). Switch `reportIncidents`
+  (default on), error text capped at `reportMaxChars` (2000), at most
+  `reportPerSessionMax` reports per session (50). Only the HTTP transport reports;
+  stdio has no endpoint.
+- **OpenClaw plugin:** new `after_tool_call` hook via `lib/incidents.ts`, the same
+  rule and the same limits. The plugin names no agent name: the service takes it
+  from the key that writes, so no report can fake another origin. New setting
+  `reportIncidents` in the manifest (the schema has `additionalProperties: false`,
+  a missing key would be a load error) and in the docs.
 
-Beide melden nur die Fehlerzeichen der Plattform, nie aus dem Text geraten: die
-Klassifikation (welche Fehlerklasse, ob daraus eine Lehre wird) bleibt in Nexus, an
-einer Stelle und in einer Sprache. Ein Plugin, das nichts meldet, sieht von aussen
-aus wie eines, das funktioniert — deshalb halten Tests die Meldung fest: neun
-Faelle im DSH-Plugin (`test-report-incidents.mjs`), sieben im OpenClaw-Plugin
-(`_test_incidents.mjs`), dazu sechs Python-Tests, die beide Quellbaeume pruefen.
+Both report only the platform's error markers, never guessed from text: the
+classification (which error class, whether it becomes a lesson) stays in Nexus,
+in one place and in one language. A plugin that reports nothing looks from outside
+like one that works — which is why tests pin the reporting: nine cases in the DSH
+plugin (`test-report-incidents.mjs`), seven in the OpenClaw plugin
+(`_test_incidents.mjs`), plus six Python tests that check both source trees.
 
-Nichts davon sendet Gespraechsinhalt: gemeldet werden Werkzeugname, Fehlertext und
-Sitzungskennung.
+None of this sends conversation content: reported are tool name, error text and
+session identifier.
 
 ## [0.22.61] - 2026-11-20
 
-**Das naechtliche Lernen haengt an keinem Harness mehr und legt keine Textfetzen ab.**
+**Nightly learning no longer depends on any harness and stores no text fragments.**
 
-Bis 0.22.60 las das Traeumen die Sitzungsdatenbank von Hermes. Damit hing das
-Langzeitgedaechtnis an einem bestimmten Agenten, und jede andere Installation hatte
-dieses Lernen gar nicht. Dazu kam ein zweiter Fehler: es nahm jedes Vorkommen von
-"fix", "fehler" oder "timeout" im Text, schnitt ein Fenster von 140 Zeichen heraus,
-auch mitten im Satz einer langen Cron-Anweisung, und fragte ein Modell, ob das ein
-wiederkehrendes Muster sei. Gespeichert wurde danach der Rohtext. Ergebnis im Bestand:
+Until 0.22.60, dreaming read Hermes's session database. Long-term memory was
+therefore tied to one particular agent, and every other installation did not have
+this learning at all. A second defect came on top: it took every occurrence of
+"fix", "fehler" or "timeout" in the text, cut out a window of 140 characters,
+even mid-sentence in a long cron instruction, and asked a model whether that was
+a recurring pattern. What was stored afterwards was the raw text. Result in the store:
 "Gelernt: must be recorded as failed, put [CRON_FAILURE] on the first line by itself
-…", 24 solcher Eintraege in einer Nacht, alle spaeter zurueckgezogen.
+…", 24 such entries in one night, all later withdrawn.
 
-Die Richtung ist jetzt umgedreht:
+The direction is now reversed:
 
-- **Neue Quelle `POST /events`:** jeder Agent meldet, was bei ihm gescheitert ist
-  (`tool`, `ok`, `error`, `hint`, `session`, `agent`). Nexus liest keine fremde
-  Sitzungsablage. Hermes, OpenClaw, Claude Code und DSH sind gleichberechtigte
-  Zulieferer; wer nichts meldet, fehlt einfach.
-- **Ablage ist Text:** `~/.nexus-memory/events/ereignisse.jsonl`, eine Zeile je
-  Vorfall, gekappt auf 2000 Zeichen Fehlertext und 600 Zeichen Hinweis, Rotation bei
-  20 MB. Kein Qdrant, kein Schema-Umbau.
-- **Wiederkehr wird gezaehlt, nicht geschaetzt:** eine Stoerung zaehlt nur, wenn sie
-  strukturell als Fehlschlag vorliegt (`exit_code != 0` oder gesetzter `error`) und in
-  mindestens zwei verschiedenen Sitzungen auftritt. Kein Modell entscheidet mehr
-  darueber. `llm_fn` wird nicht mehr befragt.
-- **Gelernt wird nur mit Beleg:** der `hint` der Umgebung, oder eine benannte
-  Umgebungsursache (fehlendes Paket, fehlendes Programm, HTTP-Code, Rechte). Ein
-  Fehlerwort in einer erfolgreichen Ausgabe zaehlt nicht; ein namenloses "Timeout"
-  auch nicht. Programmierfehler des Agenten (TypeError, KeyError, SyntaxError) sind
-  kein Wissen.
-- **Der Satz wird gebaut, nicht formuliert:** "Wiederkehrende Stoerung, 11 Sitzungen
+- **New source `POST /events`:** every agent reports what failed for it
+  (`tool`, `ok`, `error`, `hint`, `session`, `agent`). Nexus reads no foreign
+  session store. Hermes, OpenClaw, Claude Code and DSH are equal suppliers;
+  whoever reports nothing is simply absent.
+- **Storage is text:** `~/.nexus-memory/events/ereignisse.jsonl`, one line per
+  incident, capped at 2000 characters of error text and 600 characters of hint, rotation at
+  20 MB. No Qdrant, no schema change.
+- **Recurrence is counted, not estimated:** a disruption counts only if it is
+  structurally present as a failure (`exit_code != 0` or `error` set) and occurs in
+  at least two different sessions. No model decides about that any more. `llm_fn`
+  is no longer consulted.
+- **Learning only with evidence:** the environment's `hint`, or a named
+  environmental cause (missing package, missing program, HTTP code, permissions). An
+  error word in successful output does not count; neither does a nameless "Timeout".
+  Programming errors of the agent (TypeError, KeyError, SyntaxError) are
+  not knowledge.
+- **The sentence is built, not phrased:** "Wiederkehrende Stoerung, 11 Sitzungen
   bis 20.11.2026: terminal scheitert mit ModuleNotFoundError (requests). Abhilfe laut
-  Umgebung: …" Er geht durch dasselbe Schreibtor wie jeder Agent. Dieselbe Stoerung
-  wird 30 Tage lang nicht erneut gelernt.
-- **Optionale Zulieferer statt Kopplung:** `scripts/ereignisse-aus-hermes.py` liest
-  eine Hermes-Ablage und meldet die Fehlschlaege per HTTP oder in die lokale Ablage.
-  Wer ihn nicht aufruft, dessen Traum kennt nur die eigenen Meldungen.
+  Umgebung: …" It goes through the same write gate as every agent. The same disruption
+  is not learned again for 30 days.
+- **Optional suppliers instead of coupling:** `scripts/ereignisse-aus-hermes.py` reads
+  a Hermes store and reports the failures via HTTP or into the local store.
+  If nobody calls it, that agent's dream knows only its own reports.
 
-Gemessen an 3300 gescheiterten Werkzeugaufrufen aus 30 Tagen Betrieb:
+Measured on 3300 failed tool calls from 30 days of operation:
 
-| | Ergebnis |
+| | Result |
 |---|---|
-| Vorfaele im Journal | 3300 |
-| erkannte Stoerungen mit Namen | 39 |
-| wiederkehrend in mindestens zwei Sitzungen | 6 |
-| davon als Lehre gespeichert (Beleg vorhanden) | 3 |
+| Incidents in the journal | 3300 |
+| Recognized disruptions with a name | 39 |
+| Recurring in at least two sessions | 6 |
+| of which stored as a lesson (evidence present) | 3 |
 
-Nebenbei repariert: die Dublettenpruefung des Traeumens lief nie. Sie rief
-`MemoryStore._embed` als synchrone Methode mit einer Liste auf, bekam ein
-Coroutine-Objekt und warf im naechsten Schritt; der `except` verschluckte es, im
-Dienst stand nur eine RuntimeWarning. Jetzt derselbe Einbettungsweg wie beim
-Schreiben, mit Test.
+Also repaired along the way: dreaming's duplicate check never ran. It called
+`MemoryStore._embed` as a synchronous method with a list, got a coroutine
+object and threw on the next step; the `except` swallowed it, and the service
+log held only a RuntimeWarning. Now the same embedding path as on write, with a
+test.
 
-`NEXUS_DREAM_STORE` bleibt im Code standardmaessig aus: wer das Lernen in den
-Speicher lassen will, schaltet es bewusst ein. Die JSON-Datei unter
-`learned-playbooks/` entsteht immer.
+`NEXUS_DREAM_STORE` remains off by default in the code: whoever wants learning to
+enter memory switches it on deliberately. The JSON file under
+`learned-playbooks/` is always created.
 
 ## [0.22.60] - 2026-11-20
 
-**Nichts, was ein Modell beim Mitschreiben wegwirft, wird noch dauerhaftes Wissen.**
+**Nothing a model discards while taking notes becomes durable knowledge any more.**
 
-Gemessen an 300 Eintraegen, die von Hand als Muell eingestuft und aus dem Bestand
-zurueckgezogen wurden (vier Monate Betrieb, 50.700 Punkte):
+Measured on 300 entries that were manually classified as garbage and withdrawn
+from the store (four months of operation, 50,700 points):
 
-| Art | Anzahl |
+| Type | Count |
 |---|---|
-| abgeschnittene Gespraechsreste ("User: …", "Assistant: …") | 130 |
-| Zustandsmeldungen ("laeuft noch", "steht noch aus", "neu gestartet") | 99 |
-| Rohsaetze, als Regel gespeichert ("Okay, was muss ich jetzt machen") | 25 |
-| Gruss- und Zustimmungsfetzen des Assistenten | 24 |
-| Platzhalter aus dem Kontextfenster ("Last conversation: [System: … truncated …]") | 22 |
+| truncated conversation remnants ("User: …", "Assistant: …") | 130 |
+| status reports ("laeuft noch", "steht noch aus", "neu gestartet") | 99 |
+| raw sentences stored as a rule ("Okay, was muss ich jetzt machen") | 25 |
+| greeting and agreement fragments from the assistant | 24 |
+| placeholders from the context window ("Last conversation: [System: … truncated …]") | 22 |
 
-Das Schreibtor (`nexus/write_gate.py`) kennt dafuer jetzt drei weitere Regeln, jede
-mit Ablehnungsgrund in der Antwort:
+The write gate (`nexus/write_gate.py`) now knows three further rules for this, each
+with a rejection reason in the answer:
 
-- **Gespraechsrest:** eine Rollenmarke am Textanfang oder hinter einem Gedankenstrich.
-  Bei einer Entitaet wird der Schwanz abgeschnitten und der Kopf behalten (dort stehen
-  Rolle, Pfad, Preis); sonst faellt der Eintrag durch. `session` ist ausgenommen, weil
-  dort ein Transkript die Sache selbst ist.
-- **Frage und Fetzen:** ein Text, der ganz eine Frage ist, oder mit "Ok/Ja/Nein/Danke"
-  beginnt, ist kein Wissen. Bei `rule`/`preference` gilt die strenge Form ohne Laengengrenze,
-  damit eine handformulierte Regel nicht an einer Wendung mitten im Satz scheitert.
-- **Zustandsmeldung:** "laeuft noch", "steht noch", "ausstehend", "erledigt" am Satzanfang
-  ohne Laengengrenze. Wer eine solche Meldung halten will, schreibt sie als `temp`
-  (sieben Tage), dann geht sie durch.
-- Dazu die Platzhalter des Kontextfensters, die als laengster Text an jeder Laengengrenze
-  vorbeigelaufen sind.
+- **Conversation remnant:** a role marker at the start of the text or behind a dash.
+  For an entity the tail is cut off and the head kept (role, path, price are there);
+  otherwise the entry is rejected. `session` is exempt because a transcript is the
+  matter itself there.
+- **Question and fragment:** a text that is entirely a question, or starts with "Ok/Ja/Nein/Danke",
+  is not knowledge. For `rule`/`preference` the strict form applies without a length limit,
+  so a hand-written rule does not fail on a phrase in the middle of a sentence.
+- **Status report:** "laeuft noch", "steht noch", "ausstehend", "erledigt" at the start of a sentence,
+  without a length limit. Anyone who wants to keep such a report writes it as `temp`
+  (seven days), and then it passes.
+- In addition, the context-window placeholders that, as the longest text, slipped past
+  every length limit.
 
-Gegentest in beide Richtungen, wie es sich fuer jede Regel gehoert:
+Counter-test in both directions, as is proper for every rule:
 
-| | Ergebnis |
+| | Result |
 |---|---|
-| von 302 bekannten Muell-Eintraegen abgewiesen | 249 (83 %) |
-| davon Entitaeten, bereinigt statt verworfen | 17 |
-| von 13.955 behaltenen Eintraegen faelschlich getroffen | 25 (0,18 %) |
+| of 302 known garbage entries rejected | 249 (83 %) |
+| of which entities, cleaned up instead of discarded | 17 |
+| of 13,955 kept entries falsely hit | 25 (0.18 %) |
 
-Die verbleibenden 34 sind lange Assistenten-Antworten und Vorfallberichte ueber rund
-200 Zeichen in Kategorie `fact`. Jede Regel, die sie faengt, trifft auch echtes Wissen:
-gemessen zwoelf Vorschlaege, darunter zwei aus einer Fremdberatung, kosten zwischen
-0,85 und 2,95 Prozent des behaltenen Bestands. Sie sind deshalb nicht eingebaut;
-`benchmarks/tor-schatten.py` misst jede kuenftige Regel gegen beide Seiten.
+The remaining 34 are long assistant answers and incident reports of around
+200 characters in category `fact`. Every rule that catches them also hits real knowledge:
+measured across twelve proposals, including two from external advice, they cost between
+0.85 and 2.95 percent of the kept store. They are therefore not built in;
+`benchmarks/tor-schatten.py` measures every future rule against both sides.
 
-**Drei Wege schrieben bisher am Tor vorbei** und laufen jetzt durch dasselbe:
+**Three paths previously wrote past the gate** and now go through the same one:
 
-- `consolidation._store_fact` — der Verdichter baut Fakten aus rohen Gespraechs-Dumps,
-  also genau dort, wo ein Modell Muell erzeugt. Ein abgewiesener Fakt wird uebersprungen.
-- `dreaming._store_playbook` — gilt, sobald das Traeumen wieder anschreibt
-  (`NEXUS_DREAM_STORE` ist derzeit 0).
-- Der MCP-Weg gab eine Abweisung als `KeyError('id')` aus, weil das Tor kein `id` liefert.
-  Jetzt kommt `{"status": "rejected", "reason": …}` beim Aufrufer an.
+- `consolidation._store_fact` — the distiller builds facts from raw conversation dumps,
+  exactly where a model produces garbage. A rejected fact is skipped.
+- `dreaming._store_playbook` — applies as soon as dreaming writes again
+  (`NEXUS_DREAM_STORE` is currently 0).
+- The MCP path emitted a rejection as `KeyError('id')` because the gate returns no `id`.
+  Now `{"status": "rejected", "reason": …}` reaches the caller.
 
-Zwei eigene Regel-Fehler hat die Messung ebenfalls gefunden und behoben: ein
-Substring-Vergleich (`besteht aus` enthaelt `steht aus`) und eine Rollenmarke, die auch
-`assistant:write` (OAuth-Scope) und `(user: paperless)` (Datenbankbenutzer) traf.
+Two bugs of its own that the measurement also found and fixed: a
+substring comparison (`besteht aus` contains `steht aus`) and a role marker that also
+hit `assistant:write` (OAuth scope) and `(user: paperless)` (database user).
 
-Dazu die Einblendung des DSH-Plugins: unter 30 Zeichen und vier Woertern wird nicht
-nachgeschlagen — gemessen brachte "app neu gestartet" Treffer mit 1,0 und 0,80, eine
-Scoreschwelle haette davon nichts gefiltert.
+Also the DSH plugin's injection: below 30 characters and four words nothing is
+looked up — measured, "app neu gestartet" brought hits with 1.0 and 0.80, a
+score threshold would have filtered none of them.
 
 ## [0.22.59] - 2026-11-19
 
-**Zwei stille Ausfaelle in der Extraktion: der Schluessel `env:NAME` ging woertlich raus, und
-ollama.com lieferte ueber `/v1` leere Antworten.**
+**Two silent failures in extraction: the key `env:NAME` went out literally, and
+ollama.com returned empty answers via `/v1`.**
 
-Beide Male fiel die Extraktion auf die Heuristik zurueck, die keine Beziehungen findet — der
-Graph wuchs nicht mehr, waehrend alles gesund aussah.
+Both times extraction fell back to the heuristic that finds no relationships — the
+graph stopped growing while everything looked healthy.
 
-- `api_key: env:NAME` in `config.yaml`: der Aufloeser hatte keinen Zweig fuer diese Schreibweise
-  und gab den Text unveraendert als Schluessel weiter. Jede Anfrage antwortete 401 (808 im
-  Dienst-Log). Jetzt wird der Name ueber `_env_file_key` aufgeloest.
-- `ollama.com`: ueber `/v1` wird `think: false` nicht durchgereicht, die Antwort kam leer zurueck.
-  Der Extraktor geht fuer ollama.com jetzt denselben `/api/chat`-Weg wie fuer den lokalen Dienst
-  und schickt den Bearer-Schluessel mit; andere Anbieter bleiben unberuehrt.
+- `api_key: env:NAME` in `config.yaml`: the resolver had no branch for this spelling
+  and passed the text on unchanged as the key. Every request answered 401 (808 in the
+  service log). Now the name is resolved via `_env_file_key`.
+- `ollama.com`: via `/v1`, `think: false` is not passed through, so the answer came back empty.
+  For ollama.com the extractor now takes the same `/api/chat` path as for the local service
+  and sends the Bearer key along; other providers stay untouched.
 
-Tests: `tests/test_llm_env_indirection.py` neu, `tests/test_entity_extraction_path.py` um zwei
-ollama.com-Faelle erweitert.
+Tests: `tests/test_llm_env_indirection.py` new, `tests/test_entity_extraction_path.py` extended by two
+ollama.com cases.
 
 ## [0.22.58] - 2026-11-18
 
-**Die Fußzeile im README trug noch die alte Version, deshalb war der Audit von 0.22.57 rot.**
+**The footer in the README still carried the old version, which is why the audit for 0.22.57 was red.**
 
-0.22.57 wurde veroeffentlicht, waehrend die Fußzeile im README noch `v0.22.56` sagte.
-`test_readme_and_fallback_versions_are_current` vergleicht genau das und schlug an: der
-Linux-Lauf brach nach 1801 bestandenen Tests mit diesem einen Fehler ab. Der Fehler lag
-im Text, nicht im Motor. Hier sind Fußzeile und Badge nachgezogen, sonst aendert sich
-nichts gegenueber 0.22.57.
+0.22.57 was published while the footer in the README still said `v0.22.56`.
+`test_readme_and_fallback_versions_are_current` compares exactly that and tripped:
+the Linux run stopped after 1801 passed tests with this one failure. The defect was
+in the text, not in the engine. Here the footer and badge are updated; otherwise nothing
+changes compared with 0.22.57.
 
-Merke fuer den naechsten Schnitt: die Versionsnummer steht an fuenf Stellen und im README
-an zwei, Badge und Fußzeile.
+Note for the next cut: the version number appears in five places, and twice in the README,
+badge and footer.
 
 ## [0.22.57] - 2026-11-18
 
-**Der Engine-Pin zeigt wieder auf einen Commit, den `main` erreicht.**
+**The engine pin points again at a commit that `main` reaches.**
 
-Der Katalog-Eintrag pinnte die Engine auf `c41d832`, einen Commit aus der alten,
-neu geschriebenen Kette. Der ist von `main` aus nicht erreichbar, ein
-Katalog-Install haette also ins Leere oder auf einen fremden Stand gegriffen.
-`8bee285` setzt den Pin auf den Release-Commit `09d5e9b` (0.22.56). Beide
-Manifeste nennen dieselbe Kennung; `tests/test_pin_chain_is_closed.py` haelt das
-fest.
+The catalog entry pinned the engine to `c41d832`, a commit from the old,
+newly written chain. It is not reachable from `main`, so a catalog install would
+have grabbed nothing or a foreign state.
+`8bee285` sets the pin to the release commit `09d5e9b` (0.22.56). Both
+manifests name the same identifier; `tests/test_pin_chain_is_closed.py` pins that.
 
-Windows-Tests, vier Fehler, jeder mit Ursache im Test und nicht im Motor:
+Windows tests, four failures, each with its cause in the test and not in the engine:
 
-- `b7877de` — der Sandbox-Test schrieb ueber `HOME` statt `USERPROFILE` und
-  landete auf einem gesperrten Pfad.
-- `dc9b728` — der Node-Selbsttest wurde als Codepage gelesen; jetzt UTF-8 mit
-  cp1252 als Rueckfall.
-- `de529b0` — ein `join` auf einen Thread, den die Sperre nie startet.
-- `669632d` — POSIX-Modusbits werden auf Windows nicht mehr geprueft, dort gibt
-  es sie nicht.
+- `b7877de` — the sandbox test wrote via `HOME` instead of `USERPROFILE` and
+  landed on a locked path.
+- `dc9b728` — the Node self-test was read as a code page; now UTF-8 with
+  cp1252 as fallback.
+- `de529b0` — a `join` on a thread that the lock never starts.
+- `669632d` — POSIX mode bits are no longer checked on Windows; they do not
+  exist there.
 
-Der Health-Audit-Daemon bleibt aus der Testsuite (`ce835b5`), der Motor ist
-dafuer unveraendert geblieben; der erste Versuch griff in `src/` ein und wurde
-zurueckgenommen.
+The health audit daemon stays out of the test suite (`ce835b5`); the engine remained
+unchanged for that, after the first attempt reached into `src/` and was reverted.
 
-Dazu die Kontaktadresse im Repo wiederhergestellt (`3390d6f`, `a14d08e`) und
-die Benchmark-Werkzeuge mit ihren Messungen (`e5c5e73`, `2f942b4`, `da63c83`).
+Also the contact address in the repo was restored (`3390d6f`, `a14d08e`) and
+the benchmark tools with their measurements (`e5c5e73`, `2f942b4`, `da63c83`).
 
 ## [0.22.56] - 2026-11-17
 
-**Der Quellen-Bonus hat die Relevanz ueberstimmt.**
+**The source bonus overrode relevance.**
 
-Gemessen an 128 festgehaltenen Fragen ueber den laufenden Dienst, einmal mit und einmal ohne die
-Aenderung: Der Bonus fuer vertrauenswuerdige Quellen wurde bisher mit dem Rangwert
-**multipliziert** (bis Faktor 1,2). Das klingt harmlos, kostete aber 13 von 40 Platz-1-Treffern —
-mehr als jede Aenderung an der Rangfusion je gebracht hat. Der Grund: Ein Fusionswert von 0,016
-mal 1,2 sind 0,019, und damit springt ein Eintrag ueber mehrere Raenge, sobald er aus einer
-bevorzugten Quelle stammt.
+Measured on 128 recorded questions through the running service, once with and once without the
+change: the bonus for trustworthy sources was previously **multiplied** with the rank score
+(up to factor 1.2). That sounds harmless but cost 13 of 40 rank-1 hits —
+more than any change to rank fusion ever brought. The reason: a fusion score of 0.016
+times 1.2 is 0.019, and that jumps an entry across several ranks as soon as it comes from a
+preferred source.
 
-Jetzt entscheidet die Quelle nur noch bei **exakt gleichem** Rangwert. Gemessen: Als reiner
-Gleichstands-Entscheider dieselben Treffer wie ganz ohne Bonus — der Sicherheitszweck bleibt also
-erhalten, die Relevanz bleibt oben.
+Now the source only decides on an **exactly equal** rank score. Measured: as a pure
+tie-breaker the same hits as with no bonus at all — the security purpose is thus
+preserved, relevance stays on top.
 
-Vorher und nachher, dieselben 128 Fragen:
+Before and after, the same 128 questions:
 
-| Art | Platz 1 vorher | Platz 1 nachher | Top 5 vorher | Top 5 nachher |
+| Type | Rank 1 before | Rank 1 after | Top 5 before | Top 5 after |
 |---|---|---|---|---|
-| Zitat | 37 | 38 | 38 | 38 |
-| Stichwort | 29 | 31 | 31 | 36 |
+| Quote | 37 | 38 | 38 | 38 |
+| Keyword | 29 | 31 | 31 | 36 |
 | Paraphrase | 13 | 16 | 22 | 29 |
-| Kennung | 1 | 1 | 1 | 6 |
-| **gesamt** | **80** | **86** | **92** | **109** |
+| Identifier | 1 | 1 | 1 | 6 |
+| **total** | **80** | **86** | **92** | **109** |
 
-Nicht gefunden: 20 vorher, 11 nachher. Keine Kategorie ist schlechter geworden.
+Not found: 20 before, 11 after. No category got worse.
 
-Dazu ein Messwerkzeug, das diese Zahlen erzeugt (`benchmarks/messlatte.py`): eine festgehaltene
-Liste von Fragen mit ihren Zieleintraegen, vier Arten, ueber den Dienst gemessen. Die Falldateien
-bleiben lokal, weil sie Woertliches aus dem eigenen Bestand enthalten — im Repo liegt nur das
-Werkzeug. Ebenso `benchmarks/diagnose_stufen.py` (Rang je Stufe der Kette) und
-`benchmarks/fragen_bauen.py` (laesst ein Modell Paraphrase-Fragen bauen, mit Nachweis, wie
-wortgleich sie sind).
+Also a measurement tool that produces these numbers (`benchmarks/messlatte.py`): a recorded
+list of questions with their target entries, four types, measured through the service. The case files
+stay local because they contain verbatim material from our own store — only the
+tool is in the repo. Likewise `benchmarks/diagnose_stufen.py` (rank per stage of the chain) and
+`benchmarks/fragen_bauen.py` (has a model build paraphrase questions, with proof of how
+word-identical they are).
 
-Was NICHT gebaut wurde, obwohl es nahelag: ein Reranker, HyDE, ein Umschreiber bei jeder Abfrage,
-oder ein anderer RRF-Wert. Der Befund zeigt, dass der Verlust nicht in der Fusion lag — die
-Werkzeuge sind jetzt da, um das an echten Fragen zu belegen statt zu vermuten.
+What was NOT built, although it suggested itself: a reranker, HyDE, a rewriter on every query,
+or a different RRF value. The finding shows that the loss was not in the fusion —
+the tools are now there to prove that on real questions instead of guessing.
 
 ## [0.22.55] - 2026-11-16
 
-**Wer den Wortlaut zitiert, findet ihn jetzt oben.**
+**Whoever quotes the wording now finds it at the top.**
 
-Gemeldet und gemessen: Bei einer Abfrage, die den Text eines Eintrags woertlich zitierte, standen
-zwei Eintraege ueber die Ollama-Ueberwachung auf Platz eins und drei — inhaltlich ohne jeden Bezug
-zur Abfrage. Sie stehen in BEIDEN Trefferlisten (Wortlaut und Bedeutung), der zitierte Eintrag nur
-in einer. Die Rangfusion belohnt das doppelt: wer in beiden Listen mittelmaessig steht, schlaegt
-den einseitigen Spitzenreiter.
+Reported and measured: for a query that quoted the text of an entry verbatim, two
+entries about Ollama monitoring stood at ranks one and three — with no substantive
+connection to the query at all. They appear in BOTH hit lists (wording and meaning), the
+quoted entry in only one. Rank fusion rewards that twice: whoever stands mid-table
+in both lists beats the one-sided top scorer.
 
-Die Rangfusion selbst bleibt unangetastet. Stattdessen ein **Ausloeser**: Deckt genau ein
-sichtbarer Eintrag die Abfrage vollstaendig ab, gehoert er auf Platz 1. Deckt keiner oder mehr als
-einer ab, aendert sich nichts — deshalb werden umformulierte Fragen nicht schlechter.
+Rank fusion itself stays untouched. Instead a **trigger**: if exactly one
+visible entry covers the query completely, it belongs at rank 1. If none or more than
+one cover it, nothing changes — which is why rephrased questions do not get worse.
 
-Drei Feinheiten, die beim Bauen aufgefallen sind und die den Unterschied machen:
+Three subtleties noticed during the build that make the difference:
 
-1. **Schreibvarianten werden vorher geglaettet** — Kleinschreibung, Eszett zu ss, Umlaute zu
-   ae/oe/ue, Satzzeichen weg, und zwar mit derselben Funktion fuer Abfrage und Eintraege. "scheiss"
-   und "scheiß" sind derselbe Term. Das ist keine Tippfehler-Toleranz: ein echter Tippfehler deckt
-   weiterhin nicht ab.
-2. **Keine Stoppwortliste, sondern eine Schwelle aus dem eigenen Bestand.** Die Regel feuert nur,
-   wenn die Abfrage mindestens zwei Terme enthaelt, die in hoechstens fuenf Prozent der Eintraege
-   vorkommen. Damit fallen "der", "die", "und" von selbst heraus, ohne sprachabhaengige Listen —
-   der Bestand ist deutsch und englisch gemischt.
-3. **Zurueckgezogene Eintraege zaehlen nicht als sichtbarer Volltreffer.** Ein zusammengelegter
-   Zwilling traegt denselben Text; ohne diese Unterscheidung findet die Regel immer zwei
-   Volltreffer und feuert nie. Gemessen: 12358 zurueckgezogene Eintraege im Bestand.
+1. **Spelling variants are smoothed first** — lowercase, Eszett to ss, umlauts to
+   ae/oe/ue, punctuation removed, using the same function for query and entries. "scheiss"
+   and "scheiß" are the same term. This is not typo tolerance: a real typo still does
+   not cover.
+2. **No stop-word list, but a threshold from our own store.** The rule fires only
+   when the query contains at least two terms that occur in at most five percent of the entries.
+   That drops "der", "die", "und" by itself, without language-dependent lists —
+   the store is a mix of German and English.
+3. **Withdrawn entries do not count as a visible full match.** A merged
+   twin carries the same text; without this distinction the rule would always find two
+   full matches and never fire. Measured: 12358 withdrawn entries in the store.
 
-Zwei Stellen mussten mitziehen, beide durch Messung gefunden und nicht durch Nachdenken: Der
-Retriever sortiert vor dem Schnitt, und der Dienst sortiert danach noch einmal nach Nutzungswert —
-eine Umsortierung im Retriever allein waere wirkungslos gewesen. Der Volltreffer traegt deshalb
-eine Markierung, die die Sortierung im Dienst respektiert.
+Two places had to follow, both found by measurement and not by thinking: the
+retriever sorts before the cut, and the service sorts again after it by usage value —
+a reordering in the retriever alone would have had no effect. The full match therefore carries
+a marker that the sorting in the service respects.
 
-**Dazu zwei Haertungen aus dem Vorfall mit der springenden Zahl.** Beim Start stehen Sammlung und
-Punktzahl jetzt im Protokoll, und fehlt die Sammlung, bricht der Start mit einer klaren Meldung ab
-statt still gegen eine nicht existierende zu arbeiten. Der Grund fuer die Haertung: Die Anzeige
-schien von 53.6xx auf 535 zu springen — in Wahrheit hatte ein Ausgabeschnitt die Zahl gekappt.
+**Also two hardenings from the incident with the jumping number.** At startup, collection and
+point count now go into the log, and if the collection is missing, startup aborts with a clear
+message instead of silently working against a nonexistent one. The reason for the hardening:
+the display seemed to jump from 53.6xx to 535 — in truth an output cut had truncated the number.
 
-Gemessen nach dem Umbau, dieselbe Zitat-Abfrage: Grenze 1, 3, 5, 10 und 20 liefern den gesuchten
-Eintrag jeweils auf **Platz 1**. Gegenprobe mit drei umformulierten Fragen: Reihenfolge unveraendert
-plausibel.
+Measured after the rebuild, same quote query: limits 1, 3, 5, 10 and 20 each return the sought
+entry at **rank 1**. Counter-check with three rephrased questions: order unchanged and
+plausible.
 
-14 neue Testfaelle (`tests/test_coverage_rule.py`).
+14 new test cases (`tests/test_coverage_rule.py`).
 
 ## [0.22.54] - 2026-11-16
 
-**Die Ausgabegrenze steuert die Menge, nicht die Trefferquote.**
+**The output limit controls the quantity, not the hit rate.**
 
-Gemeldet von einem zweiten Agenten, nachgemessen am laufenden Dienst: Ein Eintrag, dessen Text
-woertlich abgefragt wurde, war bei einer Grenze von drei, fuenf oder sechs **ueberhaupt nicht
-dabei** — null Treffer. Bei Grenze acht einmal, bei zwanzig auf Platz eins. Dieselbe Abfrage,
-derselbe Bestand, nur eine andere Zahl im Aufruf.
+Reported by a second agent, re-measured on the running service: an entry whose text
+was queried verbatim was **not there at all** with a limit of three, five or six —
+zero hits. With limit eight once, with twenty at rank one. The same query,
+the same store, only a different number in the call.
 
-Ursache, gemessen: Der Kandidatenpool wurde aus der Grenze berechnet (`limit * 2`). Bei kleiner
-Grenze waren das sechs bis zehn Kandidaten, und die waren zum grossen Teil Eintraege, die der
-Aufrufer gar nicht sehen darf — in einer Probe trugen 31 von 40 Kandidaten den Geltungsbereich
-einer fremden Sitzung. Der gesuchte Eintrag stand auf Rang 25, also hinter lauter unsichtbaren.
-Nach dem Aussieben blieb nichts uebrig, und ein leerer Abruf sieht aus wie "gibt es nicht". Ein
-Agent, der mit drei bis fuenf Treffern fragt, schliesst daraus falsch auf einen fehlenden Eintrag.
+Cause, measured: the candidate pool was computed from the limit (`limit * 2`). With a small
+limit that was six to ten candidates, and those were largely entries the
+caller is not even allowed to see — in one sample 31 of 40 candidates carried
+the scope of a foreign session. The sought entry stood at rank 25, behind nothing but invisible ones.
+After filtering nothing remained, and an empty recall looks like "it does not exist". An
+agent who queries with three to five hits wrongly concludes that an entry is missing.
 
-Was jetzt gilt: Der Pool hat eine Untergrenze von 100 Kandidaten, unabhaengig von der
-Ausgabegrenze — an beiden Stellen (Retriever und Dienst). Die Grenze steuert damit nur noch, wie
-viele Treffer ausgegeben werden. Als Test steht die **Praefix-Invariante**: Das Ergebnis fuer eine
-kleine Grenze ist der Anfang des Ergebnisses fuer eine grosse.
+What applies now: the pool has a lower bound of 100 candidates, independent of the
+output limit — in both places (retriever and service). The limit therefore only controls
+how many hits are output. The **prefix invariant** stands as a test: the result for a
+small limit is the beginning of the result for a large one.
 
-Gemessen nach dem Umbau, dieselbe Zitat-Abfrage: Grenze 1, 2, 3, 5, 6, 8, 10 und 15 liefern den
-gesuchten Eintrag — auf Platz eins. Bei Grenze 20 steht er auf Platz zwei, weil in der Zwischenzeit
-ein anderer Eintrag haeufiger gelesen wurde; die Nutzung zaehlt in die Rangfolge, und jeder Abruf
-ist ein Zugriff.
+Measured after the rebuild, same quote query: limits 1, 2, 3, 5, 6, 8, 10 and 15 return the
+sought entry — at rank one. With limit 20 it stands at rank two because in the meantime
+another entry was read more often; usage counts toward ranking, and every recall
+is an access.
 
-Was NICHT geaendert wurde: die Fusion selbst. Ein einseitiger Wortlaut-Sieger verliert in der
-Rangfusion weiterhin gegen Eintraege, die in beiden Listen mittelmaessig stehen. Das ist der
-naechste Schritt und braucht eine eigene Messung — der jetzige Umbau behebt den Fall, weil der
-gesuchte Eintrag unter den sichtbaren ohnehin vorn steht.
+What was NOT changed: the fusion itself. A one-sided wording winner still loses in
+rank fusion against entries that stand mid-table in both lists. That is the
+next step and needs its own measurement — the current rebuild fixes the case because
+the sought entry is at the front among the visible ones anyway.
 
-Dazu 14 neue Testfaelle (`tests/test_recall_limit_invariance.py`).
+Plus 14 new test cases (`tests/test_recall_limit_invariance.py`).
 
 ## [0.22.53] - 2026-11-16
 
-### Keine Doppel mehr am Sitzungsende, keine Fragmente, ein Weg zum Zurueckziehen
+### No more duplicates at session end, no fragments, a way to withdraw
 
-Drei Dinge, alle aus einem Befund vom selben Tag: Der Gesundheitsbericht meldete fuenf
-zeichengleiche Paare. Nachgeprueft waren es jeweils derselbe Text, derselbe Agent, dieselbe
-Quelle, dieselbe Stufe — nur vier Stunden auseinander (11:55 und 15:52). Im Protokoll stehen
-dazu zwei Sitzungsenden derselben Unterhaltung, eines aus 326 Nachrichten, eines aus 545.
+Three things, all from one finding the same day: the health report listed five
+character-identical pairs. On checking, each was the same text, the same agent, the same
+source, the same stage — only four hours apart (11:55 and 15:52). The log holds
+two session ends of the same conversation for this, one from 326 messages, one from 545.
 
-**1. Feste Kennung fuer Fakten aus dem Sitzungsende.** Der Grund fuer die Doppel war nicht der
-Extraktor, sondern die Kennung: Entitaeten bekommen seit jeher eine feste Kennung aus Typ und
-Name und ueberschreiben sich deshalb; Fakten bekamen eine zufaellige. Jetzt bildet der
-Sitzungsende-Weg einen Schluessel aus Herkunft und normalisiertem Text (Kleinschreibung,
-Mehrfach-Leerzeichen und Satzzeichen am Rand zaehlen nicht) und schreibt auf denselben Punkt.
-Existiert er schon, bleibt er unangetastet — auch created_at und die Nutzungszaehler. Kein
-Loeschen, keine Migration.
+**1. Fixed identifier for facts from session end.** The cause of the duplicates was not the
+extractor but the identifier: entities have always had a fixed identifier from type and
+name and therefore overwrite each other; facts got a random one. Now the
+session-end path builds a key from origin and normalized text (lowercase,
+multiple spaces and punctuation at the edges do not count) and writes to the same point.
+If it already exists, it stays untouched — including created_at and the
+usage counters. No deletion, no migration.
 
-**2. Gespraechsfetzen werden nicht mehr gespeichert.** Vier der fuenf Eintraege waren keine
-Fakten, sondern Aussagen des Nutzers an den Agenten, Rueckfragen und abgeschnittene Saetze. Der
-Extraktor verwirft jetzt die zwei klaren Formen: eine Frage (Fragewort am Anfang oder
-Fragezeichen am Ende) und eine Anrede an den Agenten ("Du hast ...", "dein ..."). Von den fuenf
-gemeldeten Eintraegen fallen damit zwei raus — die Anrede und die Frage; drei bleiben: der
-abgeschnittene Satz, die Antwort mit Befund und der Repo-Stand. Das ist im Test mit den fuenf
-Originaltexten festgehalten; eine erste Fassung der Notiz behauptete "drei von vier", der Test
-hat sie widerlegt.
+**2. Conversation fragments are no longer stored.** Four of the five entries were not
+facts but statements by the user to the agent, follow-up questions and truncated sentences. The
+extractor now discards the two clear forms: a question (question word at the start or
+question mark at the end) and an address to the agent ("Du hast ...", "dein ..."). Of the five
+reported entries, two thus drop out — the address and the question; three remain: the
+truncated sentence, the answer with the finding and the repo status. This is pinned in the test with the five
+original texts; a first version of the note claimed "three of four", and the test refuted it.
 
-Eine zusaetzliche Regel "kurz und ohne Satzende ist ein Fragment" waere naheliegend, ist aber
-verworfen: Sie hat im Testlauf echte Fakten erwischt ("the user likes coffee", "Immer auf
-Deutsch antworten") und drei bestehende Testfaelle rot gemacht. Lieber ein Fragment zu viel als
-ein Fakt zu wenig.
+An additional rule "short and without a sentence ending is a fragment" would be obvious but was
+rejected: in the test run it caught real facts ("the user likes coffee", "Immer auf
+Deutsch antworten") and turned three existing test cases red. Better one fragment too many than
+one fact too few.
 
-**3. Zurueckziehen und Zusammenlegen ueber das Aenderungswerkzeug.** Bisher liessen sich
-`lifecycle_status` und `supersede_reason` nur am Dienst vorbeischreiben — ohne Rollenpruefung
-und ohne Protokollzeile. Das Aenderungswerkzeug hat jetzt zwei Felder: `withdraw` (Wahrheitswert)
-und `reason` (Grund, dabei Pflicht), dazu optional `superseded_by` fuer das Zusammenlegen. Der
-Text bleibt stehen, gesetzt werden Lebenszyklus, Zeitpunkt, Gueltigkeitsende und Grund — in
-derselben Feldform, die der Dienst beim automatischen Ersetzen benutzt.
+**3. Withdrawing and merging via the update tool.** Until now
+`lifecycle_status` and `supersede_reason` could only be written past the service — without a role check
+and without a log line. The update tool now has two fields: `withdraw` (boolean)
+and `reason` (reason, mandatory then), plus optional `superseded_by` for merging. The
+text stays; lifecycle, timestamp, validity end and reason are set — in
+the same field shape that the service uses for automatic replacement.
 
-Am laufenden Dienst geprueft: Ohne Grund wird abgelehnt und der Bestand bleibt unveraendert;
-mit Grund steht der Eintrag auf "deprecated", traegt den Grund und erscheint nicht mehr im
-Abruf. 16 neue Testfaelle fuer Schluessel, Doppellauf und Fragmente.
+Checked on the running service: without a reason it is rejected and the store stays unchanged;
+with a reason the entry stands at "deprecated", carries the reason and no longer appears in
+recall. 16 new test cases for keys, duplicate run and fragments.
 
 ## [0.22.52] - 2026-11-16
 
-### Eine Kennung wird woertlich gesucht, nicht der Bedeutung nach
+### An identifier is searched verbatim, not by meaning
 
-Der zweite Teil derselben Meldung: Zitate trafen nach 0.22.51 richtig, reine Kennungen nicht.
-Abfrage "9122" lieferte auf Platz 1 einen Eintrag ("concept: high"), in dem die Zahl gar nicht
-vorkam; der Eintrag "der serve-dienst laeuft auf port 9122" stand auf Platz 3.
+The second part of the same report: quotes matched correctly after 0.22.51, pure identifiers did not.
+Query "9122" delivered an entry at rank 1 ("concept: high") in which the number did not
+appear at all; the entry "der serve-dienst laeuft auf port 9122" stood at rank 3.
 
-Die Ursache: Eine nackte Zahl hat keine Bedeutung, die man suchen koennte. Die Bedeutungssuche
-liefert trotzdem einen Ersten — und der bekam in der Zusammenfuehrung denselben Wert wie der
-richtige woertliche Treffer.
+The cause: a bare number has no meaning one could search for. Semantic search
+still returns a first result — and that got the same value in the merger as the
+correct literal hit.
 
-Jetzt gilt: Besteht eine Abfrage praktisch nur aus einer Kennung (hoechstens drei Woerter, und
-darin vier oder mehr Ziffern, eine Hex-Gruppe, eine Adresse mit Punkt oder Doppelpunkt, ein
-Datum oder ein Punkt-Name wie `ai.nexus.serve`), dann sucht sie nur woertlich. Die
-Bedeutungssuche bleibt draussen — ausser die woertliche Suche findet nichts, dann springt sie
-als Rueckfall ein, damit kein leeres Ergebnis entsteht.
+Now: if a query consists practically only of an identifier (at most three words, and
+within them four or more digits, a hex group, an address with a dot or colon, a
+date or a dotted name like `ai.nexus.serve`), it searches verbatim only. Semantic
+search stays out — unless literal search finds nothing, then it steps in
+as fallback, so that no empty result arises.
 
-Gemessen nach dem Umbau, am laufenden Dienst:
+Measured after the rebuild, on the running service:
 
-- "9122" — alle drei Treffer enthalten die Zahl; der Eintrag ohne die Zahl ist verschwunden.
-- "healthz 9122" — der gesuchte Eintrag steht auf Platz 1 (vorher nicht unter den ersten drei).
-- "127.0.0.1:9122" — unveraendert richtig auf Platz 1.
+- "9122" — all three hits contain the number; the entry without the number has disappeared.
+- "healthz 9122" — the sought entry stands at rank 1 (previously not among the first three).
+- "127.0.0.1:9122" — unchanged, correctly at rank 1.
 
-Normale Fragen bleiben unberuehrt: Sie haben mehr als drei Woerter, greifen also gar nicht in
-diese Regel. 13 Faelle sind als Test festgehalten, dazu der Nachweis, dass die Bedeutungssuche
-bei einer Kennung nicht einmal gefragt wird und dass der Rueckfall greift.
+Normal questions stay untouched: they have more than three words, so they do not enter
+this rule at all. 13 cases are pinned as tests, plus proof that semantic search
+is not even queried for an identifier and that the fallback takes effect.
 
 ## [0.22.51] - 2026-11-16
 
-### Ein wortgleicher Treffer gewinnt wieder
+### A verbatim match wins again
 
-Ein Eintrag, den ein Agent zwanzig Minuten zuvor geschrieben hatte, stand bei einer Frage, die
-ihn Wort fuer Wort zitierte, auf Platz 2 — hinter einem Eintrag ohne inhaltlichen Bezug.
+An entry that an agent had written twenty minutes earlier stood at rank 2 for a question that
+quoted it word for word — behind an entry with no substantive connection.
 
-Die Messung zeigte, dass die Suche selbst richtig lag: In der woertlichen Liste stand der
-gesuchte Eintrag auf Platz 1, mit 36,4 gegen 12,5 fuer den Zweiten. In der inhaltlichen Liste
-kam er unter den ersten zwanzig nicht vor. Der Konkurrent war dort Platz 1 und woertlich weit
-hinten. Bei der Zusammenfuehrung bekamen beide dadurch exakt denselben Wert (0.01639) — und im
-Gleichstand entschied die Reihenfolge der Listen, nicht die Qualitaet des Treffers.
+The measurement showed that the search itself was right: in the literal list the
+sought entry stood at rank 1, with 36.4 against 12.5 for the second. In the semantic list
+it did not appear among the first twenty. The competitor was rank 1 there and far
+back literally. In the merger both therefore got exactly the same value (0.01639) — and on a
+tie the order of the lists decided, not the quality of the hit.
 
-Zwei Aenderungen in der Zusammenfuehrung:
+Two changes in the merger:
 
-- **Klarer woertlicher Vorsprung zaehlt mehr.** Liegt der oberste woertliche Treffer mindestens
-  doppelt so hoch wie der zweite, bekommt diese Liste Gewicht 1,5 statt 1,0. Ein grosser Abstand
-  an der Spitze bedeutet: seltene Woerter, Kennung oder Zitat. Liegen die Treffer dicht
-  beieinander, bleibt es bei gleich stark — eine umformulierte Frage wird also nicht bevorzugt
-  oder benachteiligt.
-- **Bei Gleichstand entscheidet der woertliche Beleg.** Haben zwei Treffer denselben
-  Fusionswert, steht der mit dem hoeheren woertlichen Score vorn.
+- **A clear verbatim lead counts more.** If the top literal hit is at least
+  twice as high as the second, that list gets weight 1.5 instead of 1.0. A large gap
+  at the top means: rare words, identifier or quote. If the hits are close
+  together, it stays equal weight — a rephrased question is thus neither preferred
+  nor disadvantaged.
+- **On a tie the literal evidence decides.** If two hits have the same
+  fusion value, the one with the higher literal score comes first.
 
-Gemessen an vier echten Eintraegen (Frage jeweils wortgleich zum gespeicherten Text): alle vier
-stehen jetzt auf Platz 1; der Fall aus der Meldung vorher auf Platz 2. Semantische Gegenprobe
-mit zwei umformulierten Fragen: dort greift keine der beiden Aenderungen (Gewicht bleibt 1,0),
-die Reihenfolge bleibt wie vorher.
+Measured on four real entries (question word-identical to the stored text each time): all four
+now stand at rank 1; the case from the report previously at rank 2. Semantic counter-check
+with two rephrased questions: neither change takes effect there (weight stays 1.0),
+the order stays as before.
 
-Vektor, Verfall, Quellen-Bevorzugung und Salience sind unberuehrt.
+Vector, decay, source preference and salience are untouched.
 
 ## [0.22.50] - 2026-11-16
 
-### Ein frischer Eintrag hat wieder eine Chance
+### A fresh entry has a chance again
 
-Ein gerade geschriebener Eintrag war in der Rangfolge praktisch nicht zu sehen, auch wenn die
-Frage wortgleich zu ihm passte. Zwei Ursachen, beide gemessen:
+A just-written entry was practically invisible in the ranking, even when the
+question matched it word for word. Two causes, both measured:
 
-- **Die Nutzung wog zu schwer.** Der Rangfaktor war `Grundtreffer × (1 + ln(1+Abrufe)) ×
-  Verfall`, gedeckelt bei Faktor 4. Ein Eintrag mit 15 Abrufen bekam also das Vierfache
-  dessen, was er inhaltlich verdiente — und schlug damit jeden Neuzugang, der inhaltlich
-  genauso passte. Jetzt ist der Deckel 1,5. Oft gelesen heisst weiter "wichtig", aber es
-  ueberstimmt nicht mehr die Passung.
-- **Ein Neuzugang hatte gar nichts.** Er hat null Abrufe, also weder Verstaerkung noch
-  Verfall (der ist fuer ihn neutral). Er trat damit gegen den vollen Bonus der Dauerbrenner
-  an. Eintraege der letzten 24 Stunden bekommen jetzt einen Vorsprung von 1,15 — klein genug,
-  um Relevanz nicht zu ueberstimmen, gross genug, um Gleichstand zu ihren Gunsten aufzuloesen.
+- **Usage weighed too heavily.** The rank factor was `base score × (1 + ln(1+recalls)) ×
+  decay`, capped at factor 4. An entry with 15 recalls thus got four times
+  what it deserved on content — and with that beat every newcomer that matched content-wise
+  just as well. Now the cap is 1.5. Frequently read still means "important", but it
+  no longer overrides the match.
+- **A newcomer had nothing at all.** It has zero recalls, so neither reinforcement nor
+  decay (which is neutral for it). It thus competed against the full bonus of long-running
+  favorites. Entries from the last 24 hours now get a lead of 1.15 — small enough
+  not to override relevance, large enough to break a tie in their favor.
 
-Gemessen an einem echten Fall (ein Eintrag, den ein Agent 20 Minuten zuvor geschrieben hatte
-und ueber eine wortgleiche Frage nicht wiederfand): vorher Platz 10 von 20, nachher Platz 6.
-Der Rest des Abstands liegt nicht mehr an der Rangfolge, sondern am Grundtreffer selbst.
+Measured on a real case (an entry that an agent had written 20 minutes earlier
+and did not find again via a word-identical question): before rank 10 of 20, after rank 6.
+The rest of the gap is no longer due to ranking but to the base score itself.
 
-Die alten Grenzen sind unveraendert: Verfall senkt weiter nur das Ranking, geloescht wird
-nichts, und `rule`/`procedure` bleiben immun (`salience >= 0.8`).
+The old limits are unchanged: decay still only lowers ranking, nothing is deleted,
+and `rule`/`procedure` remain immune (`salience >= 0.8`).
 
 ## [0.22.49] - 2026-11-16
 
-### Harness-Plugin speichert wieder — und ein frischer Rechner laedt es
+### Harness plugin stores again — and a fresh machine loads it
 
-Zwei Fehler im Plugin fuer den DeepSeek-Harness, beide an derselben Stelle sichtbar: das
-Gedaechtnis blieb still, ohne dass jemand einen Fehler sah.
+Two defects in the plugin for the DeepSeek harness, both visible in the same place: memory
+stayed silent without anyone seeing an error.
 
-- `captureText` kuerzte lange Turns mit `rstrip()`. Das ist Python, nicht JavaScript: jeder Turn
-  ueber der Zeichengrenze warf einen `TypeError`, und das Speichern lief in den Fehlerzweig. Im
-  Gedaechtnis kam nichts an. Jetzt `trimEnd()`, abgesichert durch einen Testfall (2000 Zeichen
-  gegen eine Grenze von 1600).
-- Auf einem frischen Linux-Rechner brach das Plugin mit `ERR_MODULE_NOT_FOUND` fuer
-  `@deepseek-ai/dsh-llm` ab. Mac und Windows liefen nur, weil die Pakete dort zufaellig im Ordner
-  lagen. `package.json` nennt beide jetzt (`@deepseek-ai/dsh-llm`, `@deepseek-ai/schemastery`), und
-  der Installer fuehrt `npm install` im Plugin-Ordner aus und meldet Fehler deutlich statt still.
-- Die Testabhaengigkeiten nennen `python-dotenv` jetzt selbst. Drei Testdateien lesen es, bisher
-  verliessen sie sich auf ein zufaellig vorhandenes Paket.
-- `opentelemetry-api` auf 1.45.2 (Dependabot #110, DoS beim Parsen von `traceparent`).
+- `captureText` truncated long turns with `rstrip()`. That is Python, not JavaScript: every turn
+  over the character limit threw a `TypeError`, and saving ran into the error branch. Nothing
+  arrived in memory. Now `trimEnd()`, secured by a test case (2000 characters
+  against a limit of 1600).
+- On a fresh Linux machine the plugin aborted with `ERR_MODULE_NOT_FOUND` for
+  `@deepseek-ai/dsh-llm`. Mac and Windows only ran because the packages happened to be
+  in the folder there. `package.json` now names both (`@deepseek-ai/dsh-llm`, `@deepseek-ai/schemastery`), and
+  the installer runs `npm install` in the plugin folder and reports errors clearly instead of silently.
+- The test dependencies now name `python-dotenv` themselves. Three test files read it;
+  previously they relied on a package that happened to be present.
+- `opentelemetry-api` to 1.45.2 (Dependabot #110, DoS when parsing `traceparent`).
 
 ## [0.22.48] - 2026-11-11
 
-### Schreibtor - eine Prüfung für alle Schreibwege
+### Write gate - one check for all write paths
 
-Bisher entschied jeder Weg selbst, was geschrieben werden darf: `nexus_remember` konnte eine leere
-Erinnerung ablegen, ein Dokument konnte zu einer dauerhaften `rule` werden, und das OpenClaw-Plugin
-umging jede Prüfung, indem es direkt per HTTP nach Qdrant schrieb. Jetzt gibt es ein Tor in der
-Bibliothek, und jeder Schreibweg ruft es auf: Hermes-Plugin, MCP-Server, Claude-Code-Autocapture und
-OpenClaw über den neuen Endpunkt `/write`.
+Until now every path decided for itself what may be written: `nexus_remember` could store an empty
+memory, a document could become a durable `rule`, and the OpenClaw plugin
+bypassed every check by writing directly to Qdrant via HTTP. Now there is a gate in the
+library, and every write path calls it: Hermes plugin, MCP server, Claude Code auto-capture and
+OpenClaw via the new `/write` endpoint.
 
-- Es arbeitet fail-closed: lässt es sich nicht laden, wird das Schreiben abgewiesen statt ungeprüft
-  durchzugehen. Reine Lesezugriffe laufen weiter.
-- `rule` wird nur noch aus ausdrücklichem Aufruf oder Handeingabe angenommen, nie aus der
-  automatischen Extraktion nach einem Turn; Zitatmerkmale im Inhalt werden zusätzlich abgewiesen.
-- Die Zugriffsstufe erbt die strengste Stufe der Quelle: paperless und wiki werden `private`, eine
-  Sitzung bleibt `trusted`, `public` vergibt das Tor nie selbst. Mail, Kalender, Gesundheit, Konto,
-  Versicherung, Steuer und Rechnung sind immer private.
-- `öffentlich` zählt nur als ganzes Wort; Pfade und `nicht-öffentlich` qualifizieren nicht mehr.
-- Statt Zeichenlänge erkennt das Tor Etiketten: kurze Fakten mit Zahl gehen durch, reine Etiketten
-  nicht.
-- Herkunft ist Pflicht und wird notfalls aus dem Aufrufer gebaut; der Stichwortindex wird nach dem
-  Schreiben nachgezogen, ein Indexfehler verhindert das Schreiben nicht.
+- It works fail-closed: if it cannot be loaded, writing is rejected instead of passing
+  unchecked. Pure read accesses continue to work.
+- `rule` is only accepted from an explicit call or manual entry, never from
+  automatic extraction after a turn; quotation markers in the content are additionally rejected.
+- The access level inherits the strictest level of the source: paperless and wiki become `private`, a
+  session stays `trusted`, the gate never assigns `public` itself. Mail, calendar, health, account,
+  insurance, tax and invoice are always private.
+- `öffentlich` counts only as a whole word; paths and `nicht-öffentlich` no longer qualify.
+- Instead of character length the gate recognises labels: short facts with a number pass, pure labels
+  do not.
+- Origin is mandatory and is built from the caller if necessary; the keyword index is updated after
+  writing, and an index error does not prevent the writing.
 
-### Regeln nur mit menschlicher Bestätigung
+### Rules only with human confirmation
 
-Eine Regel entsteht nur noch mit einem Nachweis, den ein Modell im Gespräch nicht erzeugen kann: ein
-Zeitfenster-Token vom Terminal (`rule-confirm`, 10 Minuten, einmalig verwendbar). Ohne Nachweis wird
-der Eintrag zu `fact` herabgestuft, nicht verworfen. `scripts/regeln-pruefen.py` prüft den Bestand
-lesend.
+A rule now arises only with proof that a model cannot produce in conversation: a
+time-window token from the terminal (`rule-confirm`, 10 minutes, usable once). Without proof
+the entry is downgraded to `fact`, not discarded. `scripts/regeln-pruefen.py` checks the store
+read-only.
 
-Erster Lauf: 2.475 Regeln in der Sammlung, davon 0 von Hand bestätigt, 540 mit Zitatmerkmalen. Ein
-Wiederholungslauf am 14.11. über 2.476 Regeln fand erneut keine bestätigte Regel.
+First run: 2,475 rules in the collection, of which 0 confirmed by hand, 540 with quotation markers. A
+repeat run on 14.11. over 2,476 rules again found no confirmed rule.
 
-### Aufsicht - täglicher Bericht über den Bestand
+### Oversight - daily report on the store
 
-Ein Lesevorgang über die Sammlung, dann Zahlen statt Eindrücke: Punkte je Kategorie, Zugriffsstufe und
-Schreiber, leere und sehr kurze Inhalte, Punkte ohne Herkunft, Etiketten ohne Satz, Zuwachs gegenüber
-dem letzten Lauf und Abgleich gegen den Stichwortindex. Alarm nur bei Sprüngen. Berichte landen unter
+One read of the collection, then numbers instead of impressions: points per category, access level and
+writer, empty and very short contents, points without origin, labels without a sentence, growth compared with
+the previous run and reconciliation against the keyword index. Alarm only on jumps. Reports land under
 `~/.hermes/state/nexus-aufsicht/`.
 
-Erster Lauf: 51.847 Punkte, 632 ohne Inhalt, 5.146 ohne Herkunft (9,9 Prozent), 1.890 Etiketten ohne
-Satz.
+First run: 51,847 points, 632 without content, 5,146 without origin (9.9 percent), 1,890 labels without
+a sentence.
 
-### Einspielweg - gewichtete Stichwortsuche, Fenster um die Fundstelle
+### Rollout path - weighted keyword search, window around the match
 
-- **Stichwortsuche mit Seltenheitsgewicht.** Ein eigener BM25-Index (SQLite FTS5) führt die
-  Stichwortsuche mit Gewichtung seltener Wörter; Ähnlichkeit und Stichwortliste werden per RRF (k=60)
-  verschmolzen. Der Index baut im Hintergrund, zieht bei Zählabweichung nach und fällt bei Ausfall auf
-  reine Ähnlichkeit zurück.
-- **Fenster statt harter Schnitt.** In den längsten Punkten steht die Antwort ganz hinten; der Schnitt
-  bei 400 Zeichen warf sie weg. Jetzt wird ein Fenster um die erste Fundstelle geschnitten.
-- **Volltextkandidaten nach Ähnlichkeit geordnet.** Die Volltextsuche liefert ihre Treffer in
-  Kennungsreihenfolge; jetzt werden 64 Treffer geholt, gegen den Fragevektor gerechnet und die zehn
-  ähnlichsten genommen. Der Zähler ging von zwölf auf sechs und steht jetzt bei zehn
-  (`_KEYWORD_CANDIDATE_LIMIT`), je Eintrag ein Fenster von 400 Zeichen.
-- **Messung** (20 Fragen, `scripts/prefetch-trichter.py`): 16 von 20 im fertigen Block, vorher 13. Der
-  lokale Cross-Encoder macht es messbar schlechter (14) und bleibt draußen. Auf der 23er-Basis 19 von
-  23 vor und nach dem Einbau; bei 4.000 Zeichen Budget meldet dieselbe Messung 21 von 23.
+- **Keyword search with rarity weighting.** A dedicated BM25 index (SQLite FTS5) runs the
+  keyword search with weighting of rare words; similarity and keyword list are merged via RRF (k=60).
+  The index builds in the background, catches up on count mismatch and falls back to
+  pure similarity on failure.
+- **Window instead of hard cut.** In the longest points the answer stands at the very end; the cut
+  at 400 characters threw it away. Now a window is cut around the first match.
+- **Full-text candidates ordered by similarity.** Full-text search delivers its hits in
+  identifier order; now 64 hits are fetched, computed against the query vector and the ten
+  most similar taken. The counter went from twelve to six and now stands at ten
+  (`_KEYWORD_CANDIDATE_LIMIT`), a window of 400 characters per entry.
+- **Measurement** (20 questions, `scripts/prefetch-trichter.py`): 16 of 20 in the finished block, previously 13. The
+  local cross-encoder makes it measurably worse (14) and stays out. On the 23-question base 19 of
+  23 before and after the install; with a 4,000-character budget the same measurement reports 21 of 23.
 
-### Behoben
+### Fixed
 
-- **Block baut Inhalt mit Rückfall.** 632 Punkte tragen ihren Inhalt im Feld `text` statt
-  `content`; der eingespielte Block las nur `content` und ließ sie unsichtbar. Jetzt greift
-  ein Rückfall (`content` → `text`), auch beim Stichwortindex.
-- **Zustandswerte am Längenfilter vorbei.** Der Mindestlängen-Filter (40 Zeichen) sperrte
-  kurze Fakten aus. Ein vom Schreibtor gekennzeichneter Zustandswert (`state_value`) braucht
-  nur 12 Zeichen.
-- **Schreibtor erkennt Zustandswerte.** Kurzer Text bekommt das Kennzeichen, langer Text einen
-  Hinweis, den Wert als eigenen Kurzfakt mit Herkunft und Datum abzulegen. Kein zusätzlicher
-  Schreibvorgang, keine automatische Ableitung.
-- **Der Entity-Extraktor behält den Satz.** Ein extrahierter Begriff trägt jetzt den Satz, aus dem er
-  stammt, damit ein Treffer ohne den ganzen Punkt beurteilbar ist.
-- **Sonde misst den laufenden Weg.** `scripts/prefetch-trichter.py` liest Inhalt und Grenze aus
-  dem Plugin statt aus einer Abschrift eigener Regeln.
-- **Neue Messbasis.** `scripts/prueffragen-23.txt`: 23 echte Fragen mit Muss-Stichwort, aus einer
-  Zufallsstichprobe des Bestands gezogen.
-- **Zwei veraltete Tests** prüfen jetzt Verhalten statt Schreibweise und sind unabhängig von der
-  Notbremse `NEXUS_REWRITE`.
+- **Block builds content with fallback.** 632 points carry their content in the field `text` instead of
+  `content`; the rolled-out block read only `content` and left them invisible. Now a fallback applies
+  (`content` → `text`), also in the keyword index.
+- **State values past the length filter.** The minimum-length filter (40 characters) blocked
+  short facts. A state value marked by the write gate (`state_value`) needs
+  only 12 characters.
+- **Write gate recognises state values.** Short text gets the marker, long text a
+  hint to store the value as its own short fact with origin and date. No additional
+  writing, no automatic derivation.
+- **The entity extractor keeps the sentence.** An extracted term now carries the sentence it
+  comes from, so a hit can be judged without the whole point.
+- **Probe measures the running path.** `scripts/prefetch-trichter.py` reads content and limit from
+  the plugin instead of from a copy of its own rules.
+- **New measurement base.** `scripts/prueffragen-23.txt`: 23 real questions with a mandatory keyword, drawn from a
+  random sample of the store.
+- **Two outdated tests** now check behavior instead of spelling and are independent of the
+  emergency brake `NEXUS_REWRITE`.
 
 ## [0.22.47] - 2026-11-08
 
@@ -1839,7 +1833,7 @@ time — the display was not.
   `tests/test_fuel_spend_display.py` (station order, an **empty** key opening nothing, a ledger
   in the engine's format reaching the tile), both red before their fix.
 
-**Wachen:** seven new guards across four files. Each is red without its fix (verified by
+**Guards:** seven new guards across four files. Each is red without its fix (verified by
 reinstalling the previous file and re-running) — the search route, the fail-loud error, the
 two fault names, the provider precedence, the full-scroll requirement, the cross-section
 itself, and the colour coverage. Built in `~/nexus-memory-build`, taken into the main tree
@@ -2176,7 +2170,7 @@ Versions: engine 0.22.17, Claude Code plugin 1.2.4, OpenClaw plugin 1.21.8.
   - the dimension guard in the same module read ``vectors["size"]``. A named collection
     nests the size one level deeper (``{"<fingerprint>": {"size": N}}``), so the lookup
     raised a ``KeyError`` that the handler swallowed — the guard was off exactly for the
-    collections Regel B introduced.
+    collections Rule B introduced.
 
   Client-side ``query_points`` callers (``retrieval_watch``, ``consolidation``, ``dreaming``,
   ``mcp_server``) keep ``using``: that is the correct spelling there. Only the raw REST
@@ -2289,7 +2283,7 @@ Versions: engine 0.22.14, Claude Code plugin 1.2.4, OpenClaw plugin 1.21.6.
   live dry run, 314 failed passes in the serve error log). No test caught it
   because the test double accepted any keyword argument; the double now
   rejects unknown kwargs like the real client, and a strict-kwarg test locks
-  it. On a **named** vector space (Regel B) qdrant returns `{name: [...]}`
+  it. On a **named** vector space (Rule B) qdrant returns `{name: [...]}`
   instead of `[...]`; the backup now stores the plain list, and a point with
   several vectors is skipped rather than guessed.
 
@@ -2703,7 +2697,7 @@ admission.
 
 ### Added
 
-- **Standalone wird Standard (serve daemon as OS service).**
+- **Standalone becomes the default (serve daemon as OS service).**
   - **`scripts/install_serve.sh` (Block 1).** Installs `nexus-memory serve`
     as an OS service: launchd LaunchAgent on macOS, systemd user unit on
     Linux, Windows scheduled task via `schtasks`. Idempotent — re-running
@@ -2731,7 +2725,7 @@ admission.
     → `already_installed` no-op; all failure modes (missing script, script
     rc != 0, timeout, healthz down) return dicts, never raise.
 
-Beweis-Kranz: full suite 1999 passed / 2 skipped, live end-to-end run of
+Proof suite: full suite 1999 passed / 2 skipped, live end-to-end run of
 `install_serve.sh` on the reference macOS host (healthz 200, generated
 plist matches the hand-built reference), idempotent re-run green,
 `ensure_serve_daemon()` full-path `installed` proven after stopping the
@@ -2760,7 +2754,7 @@ daemon, gitleaks clean.
   canonical guard's coverage (getaddrinfo + inet_aton) and that
   `subscribe()` calls it.
 
-Beweis-Kranz: full suite 1945/1946 green (1 pre-existing env-dependent
+Proof suite: full suite 1945/1946 green (1 pre-existing env-dependent
 failure, proven by stash), throwaway-container counter-probe 159/159
 green, gitleaks clean.
 
@@ -3033,15 +3027,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- **Memory Dynamics**: Decay (5%/Monat linear, Floor 0.3), Salience-Boost (>= 0.8 immun), ln-Versetärkung via use/access-Counts — Scores bereinigt sich jetzt mit tatsächlicher Nutzung.
-- `effective_score` / `normalize_salience` / `access_update_payload` in neuem Modul `src/nexus_memory/memory_dynamics.py`.
-- Recall-Flugbahn: Top-Treffer verstärken sich (use_count), ungenutzte gedächtnisse verblassen langsam.
+- **Memory Dynamics**: Decay (5%/month linear, floor 0.3), salience boost (>= 0.8 immune), ln reinforcement via use/access counts — scores now normalize against actual usage.
+- `effective_score` / `normalize_salience` / `access_update_payload` in the new module `src/nexus_memory/memory_dynamics.py`.
+- Recall trajectory: top hits reinforce each other (use_count), unused memories fade slowly.
 
 ### Fixed
 
-- Review Runde 1+2 (Verifier GREEN): B2 (source_url-Passthrough), M2 (Dynamik-Fenster auf Basis-Score statt effektivem Score — sonst sortiert Dynamik die semantische Rerank-Ordnung um), use/access_count getrennt incrementiert mit retrieve-before-write (Reset-Bug + Lost-Update gefixt).
-- ln-Cap-Docstring Klarstellung (Verifier-Kosmetik).
-- README: Memory-Dynamics-Sektion.
+- Review round 1+2 (Verifier GREEN): B2 (source_url passthrough), M2 (dynamics window based on the base score instead of the effective score — otherwise dynamics reorders the semantic rerank order), use/access_count incremented separately with retrieve-before-write (reset bug + lost update fixed).
+- ln cap docstring clarification (Verifier cosmetics).
+- README: Memory Dynamics section.
 
 ## [v0.13.2] - 2026-08-30
 

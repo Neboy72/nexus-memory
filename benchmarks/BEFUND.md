@@ -1,156 +1,156 @@
-# Messlatte: der Abruf mit vielen Fragen statt einer
+# Yardstick: retrieval with many questions instead of one
 
-Stand 17.11.2026, Nexus 0.22.56. Aufruf:
+As of 17.11.2026, Nexus 0.22.56. Invocation:
 
     env -u PYTHONPATH .venv/bin/python benchmarks/messlatte.py
 
-Die Fragen werden EINMAL gezogen und in `messlatte-faelle.json` festgehalten (lokal, nicht im
-Repo — sie enthalten Woertliches aus dem Bestand). Danach laeuft jeder Vergleich auf denselben
-Fragen, und ein Eingriff ist paarweise messbar. Ohne diesen Schritt war kein Vorher/Nachher
-moeglich: die Zahl der Kennungs-Faelle schwankte zwischen 8 und 36.
+The questions are drawn ONCE and recorded in `messlatte-faelle.json` (local, not in the
+repo — they contain verbatim text from the corpus). After that, every comparison runs on the same
+questions, and an intervention is measurable pairwise. Without this step no before/after was
+possible: the number of identifier cases fluctuated between 8 and 36.
 
-## Ergebnis (128 feste Fragen)
+## Result (128 fixed questions)
 
-| Art | Faelle | Platz 1 | Top 5 | nicht dabei |
+| Type | Cases | Rank 1 | Top 5 | not included |
 |---|---|---|---|---|
-| Zitat (Text woertlich) | 40 | 38 (95 %) | 38 | 0 |
-| Stichwort (2-4 Woerter) | 40 | 31 (78 %) | 35 | 4 |
-| Paraphrase (umformuliert) | 40 | 16 (40 %) | 27 | 6 |
-| Kennung (Adresse, Hex, Domain) | 8 | 1 (13 %) | 4 | 2 |
-| **gesamt** | **128** | **86 (67 %)** | **104 (81 %)** | **12** |
+| Quote (text verbatim) | 40 | 38 (95 %) | 38 | 0 |
+| Keyword (2-4 words) | 40 | 31 (78 %) | 35 | 4 |
+| Paraphrase (reworded) | 40 | 16 (40 %) | 27 | 6 |
+| Identifier (address, hex, domain) | 8 | 1 (13 %) | 4 | 2 |
+| **total** | **128** | **86 (67 %)** | **104 (81 %)** | **12** |
 
-## Was 0.22.56 gebracht hat (dieselben 128 Fragen, mit und ohne Aenderung)
+## What 0.22.56 contributed (same 128 questions, with and without the change)
 
-| Art | Platz 1 vorher | Platz 1 nachher | Top 5 vorher | Top 5 nachher |
+| Type | Rank 1 before | Rank 1 after | Top 5 before | Top 5 after |
 |---|---|---|---|---|
-| Zitat | 37 | 38 | 38 | 38 |
-| Stichwort | 29 | 31 | 31 | 36 |
+| Quote | 37 | 38 | 38 | 38 |
+| Keyword | 29 | 31 | 31 | 36 |
 | Paraphrase | 13 | 16 | 22 | 29 |
-| Kennung | 1 | 1 | 1 | 6 |
-| **gesamt** | **80** | **86** | **92** | **109** |
+| Identifier | 1 | 1 | 1 | 6 |
+| **total** | **80** | **86** | **92** | **109** |
 
-Nicht gefunden: 20 vorher, 11 nachher. Keine Kategorie schlechter.
-(Der Nachher-Lauf nach dem Release ergab 104 statt 109 in den Top 5 — die Differenz ist
-Nutzungsdrift zwischen zwei Laeufen, kein Rueckschritt: jeder Abruf zaehlt als Zugriff und
-veraendert die Rangfolge leicht.)
+Not found: 20 before, 11 after. No category worse.
+(The after-run following the release yielded 104 instead of 109 in the Top 5 — the difference is
+usage drift between two runs, not a regression: every retrieval counts as an access and
+slightly changes the ranking.)
 
-## Was die Zahlen sagen
+## What the numbers say
 
-**Zitate sind geloest.** 95 Prozent auf Platz 1, kein Fall ohne Treffer. Das ist die
-Abdeckungsregel aus 0.22.55, und sie haelt ueber vierzig verschiedene Eintraege.
+**Quotes are solved.** 95 percent at rank 1, no case without a hit. That is the
+coverage rule from 0.22.55, and it holds across more than forty different entries.
 
-**Stichwoerter sind brauchbar.** Drei Viertel auf Platz 1.
+**Keywords are usable.** Three quarters at rank 1.
 
-**Paraphrasen sind die offene Flaeche.** Ein Viertel bis zwei Fuenftel auf Platz 1, zwei Drittel
-in den Top 5. Der Befund der Stufendiagnose: BM25 hat 31 von 40 Paraphrasen auf Platz 1, der
-Vektor nur 6 — die Bedeutungssuche ist hier schwaecher als der Wortlaut, und die Fusion zieht das
-Ergebnis von 31 auf 18 herunter.
+**Paraphrases are the open area.** One quarter to two fifths at rank 1, two thirds
+in the Top 5. The finding of the staged diagnosis: BM25 has 31 of 40 paraphrases at rank 1, the
+vector only 6 — semantic search is weaker here than the wording, and fusion pulls the
+result down from 31 to 18.
 
-**Kennungen bleiben duenn.** Acht Faelle tragen eine echte Kennung; einer auf Platz 1. Zu wenig
-fuer ein Urteil — hier braucht es gezielte Faelle statt Zufall.
+**Identifiers remain thin.** Eight cases carry a real identifier; one at rank 1. Too little
+for a verdict — targeted cases are needed here instead of chance.
 
-## Zwei Verdachte, geprueft und verworfen
+## Two suspects, tested and discarded
 
-Beide waeren teuer geworden, wenn ich sie gebaut haette:
+Both would have become expensive if I had built them:
 
-1. **Qwen3-Instruktions-Praefix auf der Frageseite.** Fehlt im sentence-transformers-Zweig, wird
-   nur im Ollama-Zweig gesetzt. Gemessen an 25 Faellen: mit Praefix 9 schlechter, 3 besser.
-   Also nicht die Ursache.
-2. **Die Schluss-Sortierung im Dienst nach Nutzungswert.** Drei Varianten gemessen (Nutzung
-   zuerst, Relevanz zuerst, Relevanz mit Nutzungsbonus): identische Zahlen. Also nicht die
-   Ursache.
+1. **Qwen3 instruction prefix on the question side.** Missing in the sentence-transformers branch, is
+   set only in the Ollama branch. Measured on 25 cases: with prefix 9 worse, 3 better.
+   So not the cause.
+2. **The final sorting in the service by usage value.** Three variants measured (usage
+   first, relevance first, relevance with usage bonus): identical numbers. So not the
+   cause.
 
-## Drei Messfehler in frueheren Laeufen
+## Three measurement errors in earlier runs
 
-Alle drei waren in der Messung, nicht im Produkt:
+All three were in the measurement, not in the product:
 
-1. **Zurueckgezogene Eintraege wurden mitgeprueft**, obwohl der Abruf sie absichtlich ausblendet.
-   Der erste Lauf zaehlte 8 von 40 Zitaten als "nicht dabei", die unsichtbar sein SOLLEN.
-2. **"Kennung" war zu weit gefasst** — jede Zahl, auch "2026" und "1.1.0". Jetzt nur Adressen mit
-   Port, Hex ab acht Zeichen, Domains, Pfade.
-3. **Die Stichprobe war nicht stabil**, also war kein Vorher/Nachher moeglich. Jetzt festgehalten.
+1. **Retracted entries were checked too**, although retrieval deliberately hides them.
+   The first run counted 8 of 40 quotes as "not included" that are SUPPOSED to be invisible.
+2. **"Identifier" was defined too broadly** — every number, including "2026" and "1.1.0". Now only addresses with
+   port, hex from eight characters, domains, paths.
+3. **The sample was not stable**, so no before/after was possible. Now recorded.
 
-## Womit weiterzumessen waere
+## What could be measured further with
 
-- Paraphrasen: `benchmarks/fragen_bauen.py` laesst ein Modell Fragen bauen und weist je Frage den
-  Anteil wortgleicher Woerter aus. Sechzig Stueck liegen in `paraphrase-faelle.json` (lokal).
-- Kennungen: zwanzig Faelle von Hand, sonst bleibt die Zahl bedeutungslos.
-- Vor und nach jedem Eingriff dieselbe Liste — sonst misst man den Zufall.
+- Paraphrases: `benchmarks/fragen_bauen.py` has a model build questions and reports, per question, the
+  share of verbatim words. Sixty of them are in `paraphrase-faelle.json` (local).
+- Identifiers: twenty cases by hand, otherwise the number remains meaningless.
+- The same list before and after every intervention — otherwise one measures chance.
 
-## Datenschutz
+## Privacy
 
-Stichprobe aus dem Suchkorpus, Punkte mit `doc_id` (gescannte Rechnungen, Arztbriefe)
-ausgeschlossen. Die erzeugten Falldateien stehen in `.gitignore`, weil sie Woertliches aus dem
-privaten Bestand enthalten. In Ausgaben erscheinen nur kurze Textanfragen.
+Sample from the search corpus, items with `doc_id` (scanned invoices, medical letters)
+excluded. The generated case files are in `.gitignore` because they contain verbatim text from the
+private corpus. Outputs show only short text queries.
 
-## Paraphrasen mit echten Umformulierungen (17.11.2026)
+## Paraphrases with real rewordings (17.11.2026)
 
-Die Paraphrase-Zeile der Messlatte war bisher schwach gebaut: "was steht zu <drei Woerter aus dem
-Eintrag> im bestand" wiederholt den Wortlaut und misst nichts. `benchmarks/fragen_bauen.py` laesst
-deshalb ein Modell je eine Frage formulieren, die dasselbe wissen will, und weist je Frage den
-Anteil wortgleicher Woerter aus. 60 Fragen, davon 51 unter 50 Prozent wortgleich.
+The paraphrase row of the yardstick was built weakly so far: "was steht zu <drei Woerter aus dem
+Eintrag> im bestand" repeats the wording and measures nothing. `benchmarks/fragen_bauen.py` therefore has
+a model formulate one question each that wants to know the same thing, and reports per question the
+share of verbatim words. 60 questions, of which 51 are under 50 percent verbatim.
 
-Ergebnis ueber den Dienst, nach Ausschluss der Faelle, deren Zieleintrag der Aufrufer nicht sehen
-darf (25 der 60 tragen einen privaten Eintrag — das ist kein Suchfehler, das ist eine
-Zugriffsgrenze):
+Result via the service, after excluding cases whose target entry the caller may not see
+(25 of 60 carry a private entry — that is not a search error, that is an
+access boundary):
 
-| Kennzahl | Wert |
+| Metric | Value |
 |---|---|
-| Faelle (fair, public-Ziel) | 35 |
-| Platz 1 | 12 (34 %) |
+| Cases (fair, public target) | 35 |
+| Rank 1 | 12 (34 %) |
 | Top 5 | 22 (63 %) |
-| nicht gefunden | 8 (23 %) |
+| not found | 8 (23 %) |
 
-Vor dem Ausschluss sahen dieselben Fragen wie 8 von 60 aus (13 % Platz 1, 55 % nicht gefunden).
-Diese Zahl war falsch: Sie mass die Zugriffsgrenze, nicht die Suche. Deshalb prueft die Messlatte
-seit diesem Lauf vorab die Payloads der Ziele und schliesst aus, was der Aufrufer nicht sehen darf
-— zurueckgezogen, privat, fremder Geltungsbereich.
+Before the exclusion the same questions looked like 8 of 60 (13 % rank 1, 55 % not found).
+This number was wrong: it measured the access boundary, not the search. Therefore the yardstick,
+since this run, checks the payloads of the targets beforehand and excludes what the caller may not see
+— retracted, private, foreign scope.
 
-Damit ist die Paraphrase-Leistung ehrlich beziffert: rund ein Drittel oben, zwei Drittel in den
-Top 5, ein Fuenftel gar nicht. Die Stufendiagnose sagt auch warum: Von 40 Paraphrasen hat BM25
-31 auf Platz 1, der Vektor nur 6.
+This honestly quantifies paraphrase performance: around one third at the top, two thirds in the
+Top 5, one fifth not at all. The staged diagnosis also says why: of 40 paraphrases BM25 has
+31 at rank 1, the vector only 6.
 
-## Der Umsortierer: gemessen und verworfen (17.11.2026)
+## The reranker: measured and discarded (17.11.2026)
 
-Der naheliegende naechste Schritt war ein Cross-Encoder, der die Kandidaten nachsortiert. Das
-Modell liegt lokal (`BAAI/bge-reranker-v2-m3`, mehrsprachig), der Code existiert im Projekt
-(`src/nexus_memory/reranker.py`), es war also kein Neubau noetig — nur eine Messung.
+The obvious next step was a cross-encoder that re-sorts the candidates. The
+model is available locally (`BAAI/bge-reranker-v2-m3`, multilingual), the code exists in the project
+(`src/nexus_memory/reranker.py`), so no new build was needed — only a measurement.
 
-Aufbau: Kandidatenvereinigung aus BM25-Top-40 und Vektor-Top-40 (rund 78 Paare je Anfrage), dann
-der Cross-Encoder ueber alle Paare, Rang des Ziels vorher und nachher verglichen. 83 der 128
-festen Fragen sind fair (die uebrigen 45 tragen einen Eintrag, den ein public-Aufrufer nicht
-sehen darf). Geraet: Grafikeinheit, nachdem aufgefallen war, dass sentence-transformers die CPU
-waehlt, wenn man das Geraet nicht nennt.
+Setup: candidate union from BM25 top 40 and vector top 40 (around 78 pairs per query), then
+the cross-encoder over all pairs, rank of the target before and after compared. 83 of the 128
+fixed questions are fair (the remaining 45 carry an entry that a public caller may not
+see). Device: GPU, after it was noticed that sentence-transformers chooses the CPU
+when the device is not specified.
 
-| Kennzahl | ohne Umsortierer | mit Umsortierer |
+| Metric | without reranker | with reranker |
 |---|---|---|
-| Platz 1 | 61 von 83 (73 %) | 56 von 83 (67 %) |
-| Top 5 | 77 von 83 (93 %) | 74 von 83 (89 %) |
-| verbessert / verschlechtert | — | 12 / 16 |
-| Laufzeit je Anfrage | — | 1838 ms |
+| Rank 1 | 61 of 83 (73 %) | 56 of 83 (67 %) |
+| Top 5 | 77 of 83 (93 %) | 74 of 83 (89 %) |
+| improved / worsened | — | 12 / 16 |
+| runtime per query | — | 1838 ms |
 
-Je Frageart: Zitat 24 → 23 erste Plaetze, Stichwort 19 → 16, Paraphrase 17 → 16, Kennung 1 → 1.
-Der Umsortierer verliert ueberall ausser bei echten Umformulierungen, wo er in einer frueheren
-Messung (35 Modell-Paraphrasen) von 12 auf 21 erste Plaetze half — dieser Gewinn wiegt die
-Verluste in den anderen drei Arten nicht auf.
+Per question type: quote 24 → 23 first places, keyword 19 → 16, paraphrase 17 → 16, identifier 1 → 1.
+The reranker loses everywhere except for real rewordings, where in an earlier
+measurement (35 model paraphrases) it helped from 12 to 21 first places — this gain does not outweigh the
+losses in the other three types.
 
-**Der Grund steht in derselben Messung:** Der Fusionsrang der richtigen Treffer hat den Median 1,
-und 90 Prozent liegen unter den ersten vier. Es gibt nichts zu retten, der Umsortierer kann nur
-zerstoeren. Die Rangfusion ist besser als ihr Ruf — die schwachen Zahlen der Paraphrase-Zeile
-kommen daher, dass der richtige Eintrag bei manchen Fragen gar nicht im Kandidatenvorrat liegt,
-nicht daher, dass er falsch einsortiert wird.
+**The reason is in the same measurement:** The fusion rank of the correct hits has median 1,
+and 90 percent are among the first four. There is nothing to save; the reranker can only
+destroy. Rank fusion is better than its reputation — the weak numbers of the paraphrase row
+come from the fact that for some questions the correct entry is not in the candidate pool at all,
+not from it being sorted incorrectly.
 
-**Die vorgeschlagene Bedingung** (nur umsortieren, wenn BM25 und Vektor sich auf Platz 1 uneinig
-sind, statt eine abgelesene Schwelle zu erfinden): Von den 83 fairen Fragen sind sich beide
-Listen in 38 Faellen einig, und davon ist der Treffer in 35 Faellen richtig. Die Bedingung spart
-also in knapp der Haelfte der Faelle die Laufzeit — aber sie rettet die Verluste in der anderen
-Haelfte nicht, wie die Gesamtzahlen zeigen.
+**The proposed condition** (only re-sort when BM25 and the vector disagree on rank 1,
+instead of inventing a threshold read off the data): Of the 83 fair questions, both
+lists agree in 38 cases, and of those the hit is correct in 35 cases. The condition thus saves
+runtime in just under half of the cases — but it does not rescue the losses in the other
+half, as the overall numbers show.
 
-**Entscheidung: nicht gebaut.** Wer diesen Umbau spaeter nochmal erwägt, soll diese Zahlen zuerst
-lesen. Der Hebel liegt nicht in der Sortierung.
+**Decision: not built.** Whoever considers this rebuild again later should
+read these numbers first. The lever is not in the sorting.
 
-Was stattdessen gemessen wurde und wo die Kandidaten wirklich fehlen: Die Recall-Kurve auf den
-35 fairen Modell-Paraphrasen zeigt, wie viele Ziele in den Top k der jeweiligen Liste liegen —
-BM25 15/17/21/25, Vektor 26/29/31/32, Vereinigung 17/21/25/33 fuer k = 10/20/50/100. Bei 100
-Kandidaten je Liste sind 33 von 35 erreichbar, bei 40 deutlich weniger. Der Vorrat, nicht die
-Reihenfolge, ist die Grenze.
+What was measured instead, and where the candidates are really missing: The recall curve on the
+35 fair model paraphrases shows how many targets are in the Top k of the respective list —
+BM25 15/17/21/25, vector 26/29/31/32, union 17/21/25/33 for k = 10/20/50/100. With 100
+candidates per list, 33 of 35 are reachable, with 40 significantly fewer. The pool, not the
+order, is the limit.

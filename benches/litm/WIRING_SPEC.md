@@ -1,21 +1,21 @@
-# Wiring-Spec: query_rewrite einhaengen (Test-Repo, env-gated)
+# Wiring Spec: hooking in query_rewrite (test repo, env-gated)
 
-Aufgabe: Rekonstruierte Datei src/nexus_memory/query_rewrite.py (liegt fertig, 24/24 Tests PASS in tests/test_query_rewrite_recon.py) in den Recall-Pfad des Plugins einhaengen.
+Task: hook the reconstructed file src/nexus_memory/query_rewrite.py (ready, 24/24 tests PASS in tests/test_query_rewrite_recon.py) into the plugin's recall path.
 
-## Wo
-1. plugins/memory/nexus/__init__.py — _recall() (Zeile ~506): VOR dem Embedding den Query rewriten.
-2. plugins/memory/nexus/__init__.py — _do_prefetch() (Zeile ~374): gleicher Rewrite fuer den Auto-Prefetch-Query.
+## Where
+1. plugins/memory/nexus/__init__.py — _recall() (line ~506): rewrite the query BEFORE the embedding.
+2. plugins/memory/nexus/__init__.py — _do_prefetch() (line ~374): same rewrite for the auto-prefetch query.
 
-## Wie (chirurgisch)
-- Import lazy im Funktionskoerper: from nexus_memory.query_rewrite import rewrite_query
-- generate_fn: from nexus_memory.fuel_chain import get_fuel; fn = get_fuel(OLLAMA_BASE, OLLAMA_MODEL, _ollama_generate) — OLLAMA_BASE/MODEL wie in consolidation.py (env NEXUS_OLLAMA_BASE, NEXUS_CONSOLIDATION_MODEL). get_fuel(None-Kette) -> None -> rewrite_query gibt Original zurueck (fail-open).
-- generate_fn NUR aufbauen wenn query_rewrite.enabled() (sonst KEIN fuel-chain-Call, null Kosten).
-- rewrite_query(query, fn) ersetzt query in beiden Faellen. as_of bleibt unveraendert.
-- KEINE weiteren Aenderungen, KEINE neue Abhaengigkeit, kein Logging-Spam (rewrite loggt selbst via nexus.query_rewrite logger).
+## How (surgical)
+- Lazy import in the function body: from nexus_memory.query_rewrite import rewrite_query
+- generate_fn: from nexus_memory.fuel_chain import get_fuel; fn = get_fuel(OLLAMA_BASE, OLLAMA_MODEL, _ollama_generate) — OLLAMA_BASE/MODEL as in consolidation.py (env NEXUS_OLLAMA_BASE, NEXUS_CONSOLIDATION_MODEL). get_fuel(None chain) -> None -> rewrite_query returns the original (fail-open).
+- Build generate_fn ONLY when query_rewrite.enabled() (otherwise NO fuel-chain call, zero cost).
+- rewrite_query(query, fn) replaces query in both cases. as_of remains unchanged.
+- NO further changes, NO new dependency, no logging spam (rewrite logs itself via nexus.query_rewrite logger).
 
 ## Test
-- Neue tests/test_query_rewrite_wiring.py: 6 Faelle (recall-rewrite via monkeypatched rewrite_query, prefetch-rewrite, disabled-passthrough, fuel-fail-open, as_of intact, kein-Call-wenn-disabled via counter).
-- pytest tests/test_query_rewrite_recon.py tests/test_query_rewrite_wiring.py muss GRUEN sein.
+- New tests/test_query_rewrite_wiring.py: 6 cases (recall rewrite via monkeypatched rewrite_query, prefetch rewrite, disabled passthrough, fuel fail-open, as_of intact, no call when disabled via counter).
+- pytest tests/test_query_rewrite_recon.py tests/test_query_rewrite_wiring.py must be GREEN.
 
-## Verboten
-- Nichts im Prod-Repo ~/nexus-memory anfassen. Kein Netz-Call in Tests (generate_fn immer gemockt). Keine Aenderung an query_rewrite.py selbst.
+## Forbidden
+- Do not touch anything in the prod repo ~/nexus-memory. No network call in tests (generate_fn always mocked). No change to query_rewrite.py itself.

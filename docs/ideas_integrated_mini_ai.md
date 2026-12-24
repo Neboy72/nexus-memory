@@ -1,51 +1,51 @@
-# IDEE: Eingebaute Mini-KI für Konsolidierung (Nexus-brain)
+# IDEA: Built-in Mini AI for Consolidation (Nexus-brain)
 
-Stand: 09.09.2026 — Status: IDEENSAMMLUNG, NICHT gebaut. Wird gemeinsam entschieden.
+As of: 09.09.2026 — Status: COLLECTION OF IDEAS, NOT built. To be decided together.
 
-## Die Vision (Nebos Bild)
-Nexus Memory bringt sein eigenes kleines Gehirn mit. Sortieren/fassen funktioniert
-KOMPLETT autark — egal ob User Cloud-Keys hat oder nicht. Kein "Mitfahren" bei
-fremden Modellen nötig für die Grundfunktion.
+## The Vision (Nebo's picture)
+Nexus Memory brings its own small brain. Sorting/condensing works
+COMPLETELY self-contained — whether or not the user has cloud keys. No "piggybacking" on
+external models needed for the basic function.
 
-## Was die Konsolidierung technisch braucht
-- Dubletten erkennen (2 Erinnerungen = gleicher Inhalt?)
-- Kurzfassung schreiben (mehrere Zeilen → 1 Zeile)
-- Konflikt-Urteil (neue Info ersetzt alte? ergänzt sie?)
-→ kurze Texte, klare Aufgabe = EINFACHSTE Kategorie von KI-Aufgaben
+## What consolidation technically needs
+- Detect duplicates (2 memories = same content?)
+- Write a summary (several lines → 1 line)
+- Conflict judgment (new info replaces old? supplements it?)
+→ short texts, clear task = SIMPLEST category of AI tasks
 
-## Option A: Bündeln (ggf. mit installer)
-+ 100% autark ab Installation, 0 $ Kosten, 0 Datenabfluss, Fables Opt-in-Kritik
-  erledigt sich von selbst (nichts geht raus)
-+ Einheitliches Erlebnis für ALLE Nutzer ("es funktioniert einfach")
-- 2-4 GB Download beim Setup (Installationsgröße wächst deutlich)
-- Qualität: schwächer als GPT-6/Fable-Klasse bei Haarspaltereien
-  (Folge: konservativer = lässt gelegentlich eine Erinnerung unsortiert,
-   KEIN Datenverlust)
-- Wartung: wir binden ein konkretes Modell (z.B. Qwen2.5-3B / Llama-3.2-3B /
-  Phi-3-mini), das altern mit der Zeit → Update-Pflicht
-- RAM: braucht 2-4 GB im Hintergrund wenn Daemon läuft (8GB-Rechner eng,
+## Option A: Bundle (possibly with installer)
++ 100% self-contained from installation, $0 cost, 0 data outflow, Fable's opt-in criticism
+  resolves itself (nothing goes out)
++ Uniform experience for ALL users ("it just works")
+- 2-4 GB download at setup (installation size grows significantly)
+- Quality: weaker than GPT-6/Fable class on nitpicking
+  (consequence: more conservative = occasionally leaves a memory unsorted,
+   NO data loss)
+- Maintenance: we bind a specific model (e.g. Qwen2.5-3B / Llama-3.2-3B /
+  Phi-3-mini) that ages over time → update obligation
+- RAM: needs 2-4 GB in the background when daemon runs (8GB machines tight,
   16GB okay — MAC MINI M4 16GB = okay, Windows 32GB = okay)
 
-## Option B: Nutzer-Ollama mitfahren (IST HEUTE SCHON SO — fuel_chain Stufe 1)
-+ 0 MB extra, 0 $, privat
-- Voraussetzung: User muss Ollama HABEN (nicht alle haben das)
-- Nebos Punkt: "Wer KI nutzt, hat schon eine" — teils wahr (Claude-Desktop-
-  Nutzer ohne Ollama sind real)
+## Option B: Piggyback on user Ollama (ALREADY THE CASE TODAY — fuel_chain level 1)
++ 0 MB extra, $0, private
+- Prerequisite: user must HAVE Ollama (not everyone does)
+- Nebo's point: "Whoever uses AI already has one" — partly true (Claude Desktop
+  users without Ollama are real)
 
-## Option C: Hybrid-Stufen (Empfehlung zur Diskussion)
-Stufe 1: eingebautes Mini-Modell (Option A) = DEFAULT, autark
-Stufe 2: wenn User-Ollama da → das nutzen (oft besser als Mini)
-Stufe 3: wenn User Cloud-Keys da + Dashboard-Schalter AN → Cloud-Boost (Cap 5 $)
-→ Jeder Nutzer hat GARANTIE auf Sortierung (Stufe 1), Boost optional.
+## Option C: Hybrid Levels (recommendation for discussion)
+Level 1: built-in mini model (Option A) = DEFAULT, self-contained
+Level 2: if user Ollama present → use that (often better than mini)
+Level 3: if user cloud keys present + dashboard switch ON → cloud boost (cap $5)
+→ Every user has a GUARANTEE of sorting (level 1), boost optional.
 
-## Offene Fragen fürs Gespräch
-1. Ist 2-4 GB Installationsgröße akzeptabel für unser Zielpublikum?
-2. Bündeln wir ins Installationspaket (pip size!) oder Nachladen bei Erststart?
-3. Welches Modell (Lizenz! Qwen/Llama/Phi haben unterschiedliche)?
-4. Mac Mini M4 16GB als Referenz: Mini-Modell + Qdrant + Agent gleichzeitig = RAM-Check
-5. Re-Embedding-Story analog (bge-m3 "in Minuten gratis") — gleiche UX fürs Brain?
+## Open Questions for Discussion
+1. Is 2-4 GB installation size acceptable for our target audience?
+2. Bundle into the installation package (pip size!) or download later on first start?
+3. Which model (license! Qwen/Llama/Phi differ)?
+4. Mac Mini M4 16GB as reference: mini model + Qdrant + agent simultaneously = RAM check
+5. Re-embedding story analogously (bge-m3 "free in minutes") — same UX for the brain?
 
-## Verwandt (schon gebaut)
-- fuel_chain.py: Stufenlogik Ollama→OpenRouter→OpenAI/Nous existiert bereits
-- NEXUS_FUEL_BUDGET_USD = 5,00 $/Monat Standard (File-Lock, fail-closed)
-- Dashboard-Toggles existieren (MCP-Toggle-Muster vom Agent-Karten-UI)
+## Related (already built)
+- fuel_chain.py: level logic Ollama→OpenRouter→OpenAI/Nous already exists
+- NEXUS_FUEL_BUDGET_USD = $5.00/month default (file lock, fail-closed)
+- Dashboard toggles exist (MCP toggle pattern from the agent card UI)
