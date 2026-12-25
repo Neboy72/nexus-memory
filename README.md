@@ -280,7 +280,7 @@ or `public` is a deliberate step in the dashboard — and it applies immediately
 
 ## ✨ What it does
 
-**Auto-recall & auto-capture 🔄** — The native plugins inject relevant memories before every turn and extract new facts after every turn; the MCP server offers the same as explicit `recall` / `remember`. The injected block is capped at `NEXUS_PREFETCH_CHARS` (default **2400**, ~600 tokens, up to 10 hits). That matters: the block is stamped into the turn it arrived on and is **replayed with every later turn**, so on a metered API you pay for it again on each request. Raise the budget when *correct* facts get cut off — not when the wrong ones show up (that is a filing problem, not a budget problem). The prefetch is a head start, not a guarantee; an explicit `recall` is never budget-capped.
+**Auto-recall & auto-capture 🔄** — The native plugins inject relevant memories before every turn and extract new facts after every turn; the MCP server offers the same as explicit `recall` / `remember`. The injected block is capped at `NEXUS_PREFETCH_CHARS` (default **1400** characters, up to 15 hits). That matters: the block is stamped into the turn it arrived on and is **replayed with every later turn**, so on a metered API you pay for it again on each request. Raise the budget when *correct* facts get cut off — not when the wrong ones show up (that is a filing problem, not a budget problem). The prefetch is a head start, not a guarantee; an explicit `recall` is never budget-capped.
 
 **Retrieval 🛡️** — Hybrid search blends **BM25 + vector + Reciprocal Rank Fusion**, so adversarial text that ranks high semantically but contains garbage cannot take over. With `nexus-memory.rerank: true` the candidate pool is re-ordered; `nexus-memory.reranker` picks who does it — `llm` (the default) sends the pool (`nexus-memory.rerank_pool`, each candidate cut to 300 characters) to a chat model, `cross-encoder` keeps the local model. The chat model's endpoint comes from `NEXUS_RERANK_LLM_BASE_URL` and `NEXUS_RERANK_LLM_API_KEY`, its name from `NEXUS_RERANK_LLM_MODEL`. When an answer is unusable the request is repeated once; if it stays unusable the reranker returns nothing and the caller keeps the vector-ordered list unchanged. Sloppy queries are rewritten into concrete search terms before embedding (`v0.19.0`, hit rate 67% → 75% on live data, fail-open in every failure mode, `NEXUS_REWRITE=0` as an emergency brake).
 
@@ -290,7 +290,7 @@ or `public` is a deliberate step in the dashboard — and it applies immediately
 
 **Retention & drift 🧹** — Per-category TTLs purge stale entries during SICA runs (`session` and `temp` = 7 days by default); everything else stays forever. Drift detection scores stale entries and old patterns 0–10 (🟢 < 1 healthy, 🟡 1–3 attention, 🔴 > 3 action).
 
-**Knowledge graph 🔗** — Entities and 11 typed relations live alongside the vectors (`category="entity"`), so the agent can ask "what connects to X?" instead of only "what is similar" — and auto-recall fetches 1-hop neighbours of the top hits, tagged `[graph:<relation>]`, all three plugins, access-level filtered, capped at 5. Relations between facts are discovered automatically (no manual edges), with hub scores, isolation scores and knowledge gaps on top.
+**Knowledge graph 🔗** — Entities and 11 typed relations live alongside the vectors (`category="entity"`), so the agent can ask "what connects to X?" instead of only "what is similar" — and auto-recall fetches 1-hop neighbours of the top hits, tagged `[graph:<relation>]`, in all native plugins, access-level filtered, capped at 5. Relations between facts are discovered automatically (no manual edges), with hub scores, isolation scores and knowledge gaps on top.
 
 **Consolidation 🧬** — A background daemon (part of the server, no cron) distills raw conversation dumps into atomic, self-contained facts with resolved pronouns and anchored dates, and resolves contradictions at write time (supersede, never delete). It hitchhikes on your existing LLM config: it knocks on these doors in this order and takes the first one that opens —
 
@@ -336,7 +336,7 @@ Whichever you pick, **one collection belongs to one model**: the engine stores t
 ## 📦 Release History
 
 <details>
-<summary>Show full release history (84 releases, v0.22.111 to v0.22.28)</summary>
+<summary>Show full release history (158 versions, v0.22.111 to v0.1.0)</summary>
 
 | Version | Date | Highlight |
 |---------|------|-----------|
@@ -424,6 +424,80 @@ Whichever you pick, **one collection belongs to one model**: the engine stores t
 | **v0.22.30** | 2026-10-24 | The two maintenance daemons stay quiet on a fresh install — one INFO line instead of a stack trace and a false quality alarm when the collection does not exist yet; an unusable scroll reply is reported once as a clear warning; the test suite switches both daemons off |
 | **v0.22.29** | 2026-10-24 | Model and endpoint for reranking and consolidation are read from the installation that runs them (nothing built in, no call without configuration); both features can be switched in the dashboard with a monthly cap line; access counting covers every path, unknown agents register themselves, self-checks opt out; dashboard assets carry the release version |
 | **v0.22.28** | 2026-10-24 | Recall can be re-ordered by a chat model instead of the local cross-encoder (`nexus-memory.reranker`); on a fixed 20-question set against a live corpus the top-five hits went from 14 to 17 |
+| **v0.22.27** | 2026-10-24 | The Voyage provider is gone, not just unused. |
+| **v0.22.26** | 2026-10-24 | The knowledge graph no longer answers "nothing there" when the truth is "you may not look" ... |
+| **v0.22.25** | 2026-10-15 | The local embedding model leaves Apple's GPU. |
+| **v0.22.24** | 2026-10-12 | The dashboard told the truth about the store: full counts, a real search, honest names. |
+| **v0.22.23** | 2026-10-11 | The plugin reaches its own venv for every dependency again. |
+| **v0.22.22** | 2026-10-10 | One embedding path, one pinned engine revision. |
+| **v0.22.21** | 2026-10-10 | Five access-level gaps closed. |
+| **v0.22.20** | 2026-10-10 | Conversation history is private. |
+| **v0.22.19** | 2026-10-10 | Two more silent failures in the Claude Code write path fixed. |
+| **v0.22.18** | 2026-10-10 | The Claude Code plugin can write memory again. |
+| **v0.22.17** | 2026-10-10 | The memory provider can embed again. |
+| **v0.22.16** | 2026-10-10 | Named-vector fixes for the root package; capture write path. |
+| **v0.22.15** | 2026-10-10 | Review findings fixed: stricter trust matching, no names in shipped code. |
+| **v0.22.14** | 2026-10-10 | No deployment names in shipped code, two thought-filter defects fixed. |
+| **v0.22.13** | 2026-10-09 | Named collection model, three silent failures fixed. |
+| **v0.22.12** | 2026-10-04 | Local-first embeddings by default. |
+| **v0.22.11** | 2026-10-04 | A catalog install would have shipped a provider without its engine. |
+| **v0.22.10** | 2026-10-04 | The plugin manifest declared the wrong hooks, which would have failed catalog admission. |
+| **v0.22.9** | 2026-10-04 | Plugin self-healing + own venv. |
+| **v0.22.8** | 2026-10-03 | Prefetch budget docs corrected. |
+| **v0.22.7** | 2026-10-02 | A corrected memory leaves the keyword index too. |
+| **v0.22.6** | 2026-09-30 | No false alarm for a brief outage at gateway start. |
+| **v0.22.5** | 2026-09-30 | Shutdown race fixed: the prefetch thread is joined properly on shutdown. |
+| **v0.22.4** | 2026-09-30 | Contract fix: the OpenClaw reasoning filter now works. |
+| **v0.22.3** | 2026-09-30 | Self-Report Parity for Claude Code & OpenClaw. |
+| **v0.22.2** | 2026-09-30 | Self-Report: plugin and server speak up when memory breaks. |
+| **v0.22.1** | 2026-09-25 | Self-kill guard for the serve daemon, plus fixes for dreaming markers and archive reporting. |
+| **v0.22.0** | 2026-09-25 | Sleep Cycle: Dreaming + Archive-Forgetting. |
+| **v0.21.0** | 2026-09-23 | Standalone becomes the default (serve daemon as OS service). |
+| **v0.20.2** | 2026-09-17 | Security Hardening + Standalone Serve. |
+| **v0.20.1** | 2026-09-16 | Post-Scan Security Round. |
+| **v0.20.0** | 2026-09-16 | OCR Review Campaign: All 513 Findings Closed. |
+| **v0.19.1** | 2026-09-13 | Memory Quality Gates. |
+| **v0.19.0** | 2026-09-13 | Query Rewriting. |
+| **v0.18.7** | 2026-09-09 | Update notifications that actually reach long-running servers. |
+| **v0.18.6** | 2026-09-07 | Auto-Scoping Parity: All Three Plugins. |
+| **v0.18.5** | 2026-09-07 | Auto-Scoping: The Memory Organizes Itself. |
+| **v0.18.4** | 2026-09-07 | Scopes: Project/Agent Areas. |
+| **v0.18.3** | 2026-09-06 | Quality Hardening Wave (36 medium fixes). |
+| **v0.18.2** | 2026-09-06 | Security Hardening Wave (40 high-severity fixes). |
+| **v0.18.1** | 2026-09-06 | Consolidation Security Fix. |
+| **v0.18.0** | 2026-09-06 | Consolidation Daemon + Fuel Chain. |
+| **v0.17.0** | 2026-09-04 | Qwen3-embedding as preferred local provider. |
+| **v0.16.0** | 2026-09-03 | Temporal Fact Validity. |
+| **v0.15.0** | 2026-09-03 | Memory Dynamics. |
+| **v0.14.1** | 2026-09-02 | In-process Trust Service & Retrieval Watch. |
+| **v0.14.0** | 2026-09-02 | Self-Maintenance & Setup Wizard. |
+| **v0.13.5** | 2026-09-01 | Health audit daemon (self-monitoring). |
+| **v0.13.4** | 2026-09-01 | HuggingFace direct route + wizard service flow. |
+| **v0.13.3** | 2026-09-01 | BGE-M3 as preferred local embedding provider. |
+| **v0.13.2** | 2026-08-30 | Prefetch slot-replacement race fixed and prefetch capacity doubled. |
+| **v0.13.1** | 2026-08-30 | OpenClaw Update-Check (Notification Parity). |
+| **v0.13.0** | 2026-08-31 | Roadmap Final (Point-in-Time, supersede_reason, skill-health). |
+| **v0.12.0** | 2026-08-30 | Token Efficiency + Autonomous SICA. |
+| **v0.11.0** | 2026-08-29 | Auto Entity Enrichment + Superseded-By Recall Skip. |
+| **v0.10.0** | 2026-08-30 | Reranking, Retention, Reflect Insights, Entity Dedup. |
+| **v0.9.1** | 2026-07-27 | Documentation Overhaul. |
+| **v0.9.0** | 2026-07-27 | Graph-Boosted Auto-Recall + SICA. |
+| **v0.8.0** | 2026-07-25 | Cost-Aware Routing. |
+| **v0.7.0** | 2026-07-25 | Knowledge Graph Layer. |
+| **v0.6.0** | 2026-07-25 | Session→Memory Pipeline. |
+| **v0.5.1** | 2026-07-19 | Auto-supersession: similar facts are deprecated automatically above similarity 0.90. |
+| **v0.5.0** | 2026-07-19 | Active Guardrails. |
+| **v0.4.3** | 2026-06-19 | Confidence Scores + Brain Pages. |
+| **v0.4.2** | 2026-06-19 | Auto TTL/Expiry per Category. |
+| **v0.4.1** | 2026-06-19 | Auto-Backup + Update Notifications. |
+| **v0.4.0** | 2026-06-19 | Core Engine Integration + Time Decay + OpenClaw Plugin. |
+| **v0.3.0** | 2026-06-18 | Hermes Native Plugin + Embedding Wizard. |
+| **v0.2.5** | 2026-06-13 | Bugfix: is_success() + CI Audit + Webhooks. |
+| **v0.2.4** | 2026-06-12 | Web UI with live graph and drift status lights. |
+| **v0.2.3** | 2026-06-08 | Auto-Update: check_update + do_update. |
+| **v0.2.2** | 2026-06-08 | Justification Check (Rung 2) + Score Fixes. |
+| **v0.2.0** | 2026-06-07 | Full v2.8.0 Feature Parity. |
+| **v0.1.0** | 2026-06-07 | Initial Release: Universal Memory Layer for AI Agents. |
 
 </details>
 

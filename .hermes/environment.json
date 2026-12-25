@@ -10,9 +10,9 @@
     "port": null,
     "readinessPath": null,
     "evidence": [
-      "Manifest override (2026-08-30): Detection erkannte fastapi (installiert in der Test-Umgebung) durch den Dashboard-Import. FastAPI/uvicorn kommen nicht aus einem 'webui'-Extra, sondern aus dem Extra `all` (pulls fastapi/uvicorn, pyproject.toml, seit v0.18.7).",
-      "Nexus Memory ist keine standalone-App - dashboard/server.py laeuft getrennt auf Port 9121.",
-      "Library-Verify = bootstrap + pytest, kein Start/Readiness."
+      "Manifest override (2026-08-30): detection saw fastapi (installed in the test environment) through the dashboard import. FastAPI/uvicorn come from the `all` extra, not a 'webui' extra (pulls fastapi/uvicorn, pyproject.toml, since v0.18.7).",
+      "Nexus Memory is not a standalone app - dashboard/server.py runs separately on port 9121.",
+      "Library verify = bootstrap + pytest, no start/readiness."
     ]
   }
 }

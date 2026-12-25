@@ -34,9 +34,9 @@
         # Only needed if no nexus-memory service is running, but the Python package
         # is installed. Paths are examples, please adapt them to your own system.
         # transport: stdio
-        # python: '/pfad/zu/python3'
-        # nexusHome: '/pfad/zu/nexus-memory'
-        # pythonPath: '/pfad/zu/nexus-memory/src:/pfad/zu/pylibs'
+        # python: '/path/to/python3'
+        # nexusHome: '/path/to/nexus-memory'
+        # pythonPath: '/path/to/nexus-memory/src:/path/to/pylibs'
         # qdrantHost: 127.0.0.1
         # qdrantPort: 6333
         # embeddingProvider: ollama

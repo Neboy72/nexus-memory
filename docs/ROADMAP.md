@@ -45,12 +45,11 @@ These Nexus features Tencent does not have (as of 20.09.2026) — this remains o
 - Source tier boost in RRF ranking
 - Webhook subscriptions
 
-## 5. Nexus in the Hermes Plugin Catalog (GO granted 20.09., execution waits for Nebo's go-ahead)
+## 5. Nexus in the Hermes Plugin Catalog
 
-- **Source:** `hermes plugins` system (catalog + install path) in Hermes v0.21.3; plugin passes `hermes plugins validate` completely green (checked 20.09.).
-- **What:** Packaging, no rebuild: (1) test install via `hermes plugins install neboy72/nexus-memory` and adjust the repo layout if necessary, (2) write catalog YAML entry (pinned to the exact 40-character commit, category `memory`), (3) add logo from raw.githubusercontent.com, (4) PR to NousResearch/hermes-agent.
-- **Effort:** 2-4 hours on our side; then review by Nous (days to weeks, outside our control). Before catalog inclusion, repo shorthand install already works.
-- **Status:** GO granted, start as soon as requested (tomorrow/day after) — fresh session for that.
+- **Source:** `hermes plugins` system of Hermes Agent; plugin passes `hermes plugins validate`.
+- **What:** Catalog entry `plugin-catalog/nexus.yaml` in `NousResearch/hermes-agent`, pinned to the exact commit and category `memory`, with logo and README.
+- **Status:** Listed. Initial catalog entry merged on 2026-10-07 (PR #132795). Update PR #173557 pins `v0.22.111` and is open, awaiting maintainer review; the catalog currently still pins an older release.
 
 ## 6. Dashboard Access: First Start, Change, Reset (set 24.10., execution open)
 
@@ -61,15 +60,11 @@ These Nexus features Tencent does not have (as of 20.09.2026) — this remains o
 - **Status:** At request (24.10.) NOT today — parked here.
 - **Next step:** Prove the fallback path first (legacy password takeover), then first start + change + reset in one go with tests.
 
-## 7. Plugin for DSH (DeepSeek Harness) — automatic injection instead of MCP query (set 03.11., execution open)
+## 7. Plugin for DSH (DeepSeek Harness) — automatic injection instead of MCP query
 
-- **Source:** `plastic-labs/dsh-honcho` (Honcho ships a ready-made memory plugin for DSH, docs `honcho.dev/docs/v3/guides/integrations/deepseek-harness`); alongside it `kingcharleslzy-ai/dsh-honcho-memory`. Both repos queried on 04.11. and present; a GitHub search for DSH memory plugins returns around two dozen more. There is thus already a small market of DSH memory plugins.
-- **What:** A package for DSH that **automatically** injects Nexus' memory into the run and writes turns back, instead of the agent having to query it itself via MCP. DSH is explicitly "everything is a plugin" (Cordis): package with `name`, `inject`, `Config`, `apply(ctx, config)`; tools and hooks are registered there.
-- **Why for Nexus:** Nexus would then have four integrations (Hermes plugin, OpenClaw plugin, Claude Code plugin, DSH plugin) and thus cover the second major terminal shell alongside Claude Code. The difference is qualitative: MCP requires the agent to query on its own; a plugin always injects. That was exactly Nebo's point on 03.11.
-- **Effort (estimate, unverified):** 1 to 2 focused days including tests, provided the Cordis interface holds what the docs promise. Before any number: read the plugin docs (`deepseek-harness.github.io/deepseek-harness/en/develop/`) and `dsh-honcho`.
-- **Honesty:** A DSH plugin is a publication for strangers. The GitHub rule applies: only what is covered by code and tests goes public.
-- **Status:** Parked at Nebo's request (03.11.2026), not started.
-- **Next step:** Read the interface and the Honcho plugin, present a solid effort estimate, then GO or rejection by Nebo.
+- **Source:** `plastic-labs/dsh-honcho` (Honcho ships a ready-made memory plugin for DSH) and `kingcharleslzy-ai/dsh-honcho-memory` served as earlier evaluation references.
+- **What:** A package for DSH that **automatically** injects Nexus' memory into the run and writes turns back, instead of the agent having to query it itself via MCP.
+- **Status:** Shipped. The plugin lives in `plugins/dsh/`, is installed with `node scripts/install_dsh_plugin.mjs` (Node 22+), enrols this harness with its own agent key, and reports failed tool calls to the Nexus service.
 
 ## Review Rules for Adaptation Candidates
 

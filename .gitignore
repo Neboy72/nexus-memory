@@ -48,9 +48,9 @@ plugins/openclaw/reports/
 .claude/
 plugins/dsh/node_modules/
 
-# Messlatte: erzeugte Falldateien (enthalten Woertliches aus dem eigenen Bestand,
-# Fragen und Textanfaenge). Der Code liegt im Repo, die Daten bleiben lokal —
-# dasselbe Prinzip wie bei Zugangsdaten.
+# Yardstick: generated case files (contain verbatim text from the local store,
+# questions and text snippets). The code stays in the repo, the data stays local,
+# the same principle as for credentials.
 benchmarks/messlatte-faelle.json
 benchmarks/paraphrase-faelle.json
 benchmarks/.messdaten/

@@ -1,8 +1,8 @@
-# Gitleaks: erlaubte Ausnahmen (nur Dummy-Keys in Tests)
+# Gitleaks: allowed exceptions (only dummy keys in tests)
 title = "nexus-memory gitleaks"
 
 [allowlist]
-  description = "Test-Fixtures mit offensichtlichen Dummy-Keys"
+  description = "Test fixtures with obvious dummy keys"
   regexes = [
     '''sk-w19\.\.\.lder''',
     '''sk-validkey''',
