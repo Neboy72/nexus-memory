@@ -80,8 +80,8 @@ search, saving and recall work without an AI model, because embeddings run local
 
 **Optional:** a chat model — only if you want search results re-ordered and old memories
 sorted automatically. Without one both features stay quiet and nothing breaks. To connect
-it: open the dashboard → **Connect model** → address (pre-filled for local Ollama), key
-(empty is fine for Ollama), model name → **Test connection** → **Save**. The form writes
+it: open the dashboard → **Connect model** → address (pre-filled for a local Ollama if you
+run one; Ollama is optional, not required), key (empty is fine for Ollama), model name → **Test connection** → **Save**. The form writes
 only Nexus' own `~/.nexus-memory/config.json` (mode 600): `rerank.llm` for search ordering
 and — unless you untick "Also sort old memories" — `fuel` for memory AI, which the Memory
 AI tile reads at call time (no restart). It never edits Hermes' `config.yaml`; to choose
@@ -272,9 +272,10 @@ Every MCP-compatible agent uses the same stdio config — only the file differs:
 
 Enforced at the MCP tool level. (Store real credentials in a secret manager, not in memory.) A missing or unknown level is always read as the **most** restrictive one, never as `public`.
 
-**Default: `private`.** An entry is stored closed unless a level is named at save time, and every agent
-you connect yourself is registered as `private` (the owner level). Narrowing an agent down to `trusted`
-or `public` is a deliberate step in the dashboard — and it applies immediately, to old and new memories alike.
+**Default: `private`.** An entry is stored closed unless a level is named at save time. The first agent
+in an empty registry becomes the owner (`private` access and the `admin` role); every additional agent
+starts as `trusted` with the `know` role. Changing an agent's level or role in the dashboard is a
+deliberate step — and it applies immediately, to old and new memories alike.
 
 ---
 
@@ -308,7 +309,7 @@ Only local Ollama is probed up front; a keyed door stays "ready" until the call 
 
 **SICA self-improvement 🔄** — Automatic memory hygiene: detects stale temp memories (> 7 days), low-confidence entries (< 0.5) and contradiction groups, deletes what is disposable, and turns the rest into suggestions — duplicate entities become merge reviews (oldest wins, nothing auto-deleted), contradictions become one deterministic insight each. Harness-independent: any plugin can call `run_sica()`. Skill export turns clustered canonical facts into a ready `SKILL.md`.
 
-**Operations 💾** — Automatic backup every 6 hours (payload + vectors, last 7 kept), a safety backup before every update, opt-in update notifications in chat (`NEXUS_UPDATE_CHECK=1` — the service itself no longer polls or updates itself), and a self-report layer that notices a broken agent (missing dependency, silence from a plugin that used to call back) and shouts through a webhook or a macOS notification instead of failing quietly. `health` reports the full status; the open `GET /healthz` deliberately answers only liveness (`status`, `qdrant`) so an unauthenticated caller learns nothing beyond "it is up".
+**Operations 💾** — Automatic backup every 6 hours (payloads only; a restore re-embeds from the text, newest four kept), a safety backup before every update, opt-in update notifications in chat (`NEXUS_UPDATE_CHECK=1` — the service itself no longer polls or updates itself), and a self-report layer that notices a broken agent (missing dependency, silence from a plugin that used to call back) and shouts through a webhook or a macOS notification instead of failing quietly. `health` reports the full status; the open `GET /healthz` deliberately answers only liveness (`status`, `qdrant`) so an unauthenticated caller learns nothing beyond "it is up".
 
 **Token & cost hygiene ⚡** — Repeated queries are served from an embedding cache (L0), prefetch has an env-tunable token budget, and cost-aware routing sends premium categories to high-quality providers and ephemeral ones to local embeddings when both are configured.
 

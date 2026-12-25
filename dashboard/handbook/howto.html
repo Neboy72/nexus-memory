@@ -30,9 +30,11 @@ footer .star a{color:var(--cyan)}
 
 <h2>Connect a model</h2>
 <p>Only needed if you want search results re-ordered and old memories sorted. Everything else
-works without it. In the dashboard, press <b>Connect model</b> on either card:</p>
+works without it, including memory, search and saving. Local embeddings default to Hugging Face
+<code>Qwen/Qwen3-Embedding-0.6B</code> and need no Ollama. In the dashboard, press
+<b>Connect model</b> on either card:</p>
 <ol>
-<li>Leave the address as it is if you run Ollama locally. Otherwise enter your provider's
+<li>Leave the address as it is if you run Ollama locally (Ollama is optional). Otherwise enter your provider's
 OpenAI-compatible address (ending in <code>/v1</code>).</li>
 <li>Leave the key empty for local Ollama. For a cloud provider, paste your key — it is stored
 in a file only your user can read (permissions 600), never in logs.</li>
@@ -40,7 +42,8 @@ in a file only your user can read (permissions 600), never in logs.</li>
 <li>Press <b>Test connection</b>. A real call goes out: you either get an answer or a plain
 reason. Nothing is saved when the test fails.</li>
 <li>Press <b>Save</b>. Both Nexus cards — Memory AI and Recall Ordering — use it from then on.
-This form saves only Nexus' own settings; it never edits Hermes' configuration.</li>
+This form writes only Nexus' own <code>~/.nexus-memory/config.json</code> (mode 600, with a
+timestamped backup); it never edits Hermes' configuration.</li>
 </ol>
 <p>To choose the model your Hermes agent itself uses, run <code>hermes model</code>. That is
 Hermes' own command; the Nexus dashboard leaves it alone.</p>
@@ -62,7 +65,9 @@ worth keeping. If you want to add something yourself, just tell your agent in pl
 <p>Ask your agent, it calls <code>recall</code> with your question. You can also search the
 Inspector on the dashboard. Search works by meaning, so describe <i>what you want</i>, not exact
 words. Explicit searches see everything; the automatic pre-fetch (before each conversation turn)
-shows only memories your agent is allowed to see.</p>
+shows only memories your agent is allowed to see, up to 15 short entries within 1,400 characters
+by default. In a shared chat room the agent sees only memories at its allowed room level, which
+is public unless Nexus has freshly verified you as the sender there.</p>
 <p><b>Speaking loosely is fine.</b> Before the search even runs, Nexus
 rephrases vague, conversational questions into concrete search terms
 ("what was that thing for the car" becomes "wallbox charging cable rfid").
@@ -84,21 +89,40 @@ from the database by a full reindex (one call, seconds for tens of thousands of 
 
 <h2>Back up everything</h2>
 <p>Click <b>📥 Backup</b> in the dashboard. The backup contains every memory, including private
-ones, in one file with restrictive permissions. Keep it on another disk. Restoring is a
-single import: the backup file is fully self-contained.</p>
-<div class="hint"><b>How often?</b> A weekly backup is plenty for most people.
+ones, in one JSON file with restrictive permissions, saved under <code>~/.nexus-memory/backups/</code>.
+The service also backs up automatically every 6 hours and keeps the newest four files. Backups
+carry payloads only, not vectors: a restore re-embeds each text with your current embedding
+provider (by default the local Hugging Face model), so no API key is needed. Keep a copy on
+another disk.</p>
+<div class="hint"><b>How often?</b> A weekly copy off the machine is plenty for most people.
 Before big experiments or updates: one extra click, zero regrets.</div>
 
 <h2>Update Nexus Memory</h2>
-<p>Updates arrive the same way your agents manage other tools. After an update the dashboard
-opens automatically so you can see the new state ("success moment"). Your memories are never
-touched by an update, the brain survives, only the software around it gets better.</p>
+<p>Updates arrive the same way your agents manage other tools. The service has no built-in
+self-update; install the new version from outside (package manager, wizard or explicit update
+script), and Nexus takes a safety backup first. After an update the dashboard opens so you can
+see the new state. Your memories are never touched by an update, the brain survives, only the
+software around it gets better.</p>
+
+<h2>Housekeeping for self-hosters</h2>
+<p>Two command-line helpers sit in the repository for maintenance; both default to a safe dry run
+and only change data when you add <code>--apply</code>:</p>
+<ul>
+<li><code>python3 scripts/dedupe_content_groups.py</code> removes byte-identical duplicate
+memories without losing their graph connections. The dry run prints the exact plan (keeper,
+rerouted edges, points to delete). <code>--apply</code> requires a snapshot, reroutes every edge
+to the keeper and rescans the whole collection before deleting anything.</li>
+<li><code>python3 scripts/scope_payload_index.py</code> checks the <code>scope</code> payload
+index used by prefetch visibility. <code>--apply</code> snapshots the collection and creates it
+as a keyword index; <code>--recreate</code> rebuilds an index of the wrong type instead of
+warning and exiting successfully.</li>
+</ul>
 
 <h2>Sleep cycle: what Nexus learns and forgets at night</h2>
-<p>Since v0.22.0, Nexus maintains itself like a brain during sleep, automatically, nothing to configure:</p>
+<p>Since v0.22.0 (refined in 0.22.61), Nexus maintains itself like a brain during sleep, automatically, nothing to configure:</p>
 <ul>
-<li><b>Dreaming (learning):</b> Nexus reads your agent's recent session history and learns recurring patterns (fixes, workarounds, lessons). The result is written to <code>~/.nexus-memory/learned-playbooks/</code> as plain-text playbooks. Nothing is ever deleted by dreaming. Turn it off with <code>NEXUS_DREAMING=0</code>.</li>
-<li><b>Forgetting (archiving):</b> old session memories (default: older than 30 days) are first written to a complete local backup file (<code>~/.nexus-memory/backups/dreaming-archive/</code>), and only then removed. Facts, rules, preferences and beliefs are never removed. Turn it off with <code>NEXUS_ARCHIVE_ENABLED=0</code>.</li>
+<li><b>Dreaming (learning):</b> Nexus reads its own event journal (<code>~/.nexus-memory/events/ereignisse.jsonl</code>), filled by agents that report failed tool calls via <code>POST /events</code>; it does not read any foreign session history by default. A disturbance counts as a lesson only when it is a structural failure, recurs in at least two different sessions and carries a concrete clue or named cause. Lessons are written as plain-text playbooks under <code>~/.nexus-memory/learned-playbooks/</code>. No model decides whether something is a pattern, and raw prompts are never stored. By default lessons stay out of memory (<code>NEXUS_DREAM_STORE=0</code>); turn dreaming off with <code>NEXUS_DREAMING=0</code>.</li>
+<li><b>Forgetting (archiving):</b> old session memories (default: older than 30 days) are first written to a complete local backup file (<code>~/.nexus-memory/backups/dreaming-archive/</code>), and only then removed. Facts, rules, preferences, procedures and beliefs are never removed. Turn it off with <code>NEXUS_ARCHIVE_ENABLED=0</code>.</li>
 <li><b>Want the space back?</b> The archive folder is your undo file: every removed session memory is inside, ready to re-import.</li>
 </ul>
 
@@ -106,15 +130,18 @@ touched by an update, the brain survives, only the software around it gets bette
 <ul>
 <li><b>Health dot is yellow/red:</b> click ❤️ Health for the specific part that isn't answering.</li>
 <li><b>Memories count dropped:</b> check whether SICA cleaned expired temp/session entries (normal), then restore from your latest backup if real content is missing.</li>
-<li><b>Agent doesn't remember:</b> check it's connected (🔍 Detect Agents), then search the Inspector directly, if the memory exists, the agent's access level may be the limit.</li>
-<li><b>Nothing is being sorted (Fuel idle):</b> if the Fuel switch is OFF or no station is reachable, that's by design, flip the switch or provide Ollama/a key. Sorting is convenience, never a requirement.</li>
+<li><b>Agent doesn't remember:</b> check it's connected (🔍 Detect Agents), then search the Inspector directly. If the memory exists, the agent's access level may be the limit; in a shared chat room it sees only public unless the room is released and you are freshly verified as the sender.</li>
+<li><b>Writes are rejected or an agent shows as duplicate:</b> every memory must name its author, so an agent without an enrolled key cannot write. See <a href="/handbook/agents.html">Agents and keys</a> for enrolment and the duplicate repair tool.</li>
+<li><b>Nothing is being sorted (Fuel idle):</b> if the Fuel switch is OFF or no chat model is reachable, that's by design. Sorting is optional, never a requirement; connect any configured chat model or optional local Ollama.</li>
 <li><b>Card shows dollars although you are on a flat plan:</b> open <b>Model settings</b> and tick <b>Flat-rate plan</b>; the counter stops and the card reads <b>flat rate</b>.</li>
 </ul>
 
 <h2>Start fresh on a new machine</h2>
-<p>Install Nexus Memory, then import your backup file, everything comes back: memories,
-access levels, private entries. The archive travels; the agents reconnect automatically
-via 🔍 Detect Agents.</p>
+<p>Install Nexus Memory with Qdrant, then import your backup file with the <code>restore</code>
+tool (<code>backup_path</code>; it re-embeds the texts automatically when the file carries no
+vectors, and <code>reembed=true</code> forces that). Everything comes back: memories, access
+levels, private entries. The archive travels; each agent enrols again with its own key via its
+installer or 🔍 Detect Agents. Never copy agent keys between machines.</p>
 
 <nav style="margin-top:3rem"><a href="/handbook/index.html">← Back to the Handbook</a></nav>
 

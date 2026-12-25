@@ -54,7 +54,7 @@ def test_h154_readiness_path_is_null():
 def test_h407_evidence_matches_actual_extras():
     env = _json(ENVIRONMENT)
     evidence = "\n".join(env["recipe"]["evidence"])
-    assert "installiert in der Test-Umgebung" in evidence
+    assert "installed in the test environment" in evidence
     assert "webui extras" not in evidence
     # there really is no webui extra — fastapi lives in `all`
     pyproject = PYPROJECT.read_text(encoding="utf-8")

@@ -1,0 +1,104 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Agents and keys, Handbook</title>
+<style>
+:root{--bg:#050810;--panel:#0a1020;--border:#1c2a45;--text:#DEDDDE;--muted:#8fa3c4;--purple:#954EFF;--cyan:#02C1FF;--grad:linear-gradient(90deg,#02C1FF,#954EFF);--link:#02C1FF}
+*{box-sizing:border-box}
+body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;background:var(--bg);color:var(--text);line-height:1.65}
+.wrap{max-width:820px;margin:0 auto;padding:2rem 1.5rem 4rem}
+a{color:var(--link)}
+nav{margin-bottom:2rem;font-size:.9rem}
+h1{font-size:1.9rem;margin-top:0;background:var(--grad);-webkit-background-clip:text;background-clip:text;-webkit-text-fill-color:transparent}
+h2{color:var(--cyan);margin-top:2.2rem}
+.hint{background:var(--panel);border:1px solid var(--border);border-radius:8px;padding:1rem 1.2rem;margin:1.2rem 0}
+.hint b{color:var(--cyan)}
+.warn{background:#2d1518;border:1px solid #67262c;border-radius:8px;padding:1rem 1.2rem;margin:1.2rem 0}
+table{border-collapse:collapse;width:100%;margin:1rem 0}
+td,th{border:1px solid var(--border);padding:.5rem .7rem;text-align:left}
+th{background:var(--panel)}
+code{background:var(--panel);border:1px solid var(--border);border-radius:4px;padding:.1rem .35rem;font-size:.9em}
+pre{background:var(--panel);border:1px solid var(--border);border-radius:8px;padding:.8rem 1rem;overflow-x:auto;font-size:.88rem}
+footer{margin-top:2.5rem;padding-top:1rem;border-top:1px solid var(--border);color:var(--muted);font-size:.85rem}
+footer .links{margin-top:.4rem}
+footer .links a{color:var(--cyan)}
+footer .star{margin-top:.4rem;color:var(--text)}
+footer .star a{color:var(--cyan)}
+</style>
+</head>
+<body>
+<div class="wrap">
+<nav><a href="/handbook/index.html">← Handbook</a></nav>
+<h1>Agents and keys</h1>
+<p class="muted">How each agent gets its own key, and how to repair a duplicate entry without losing history.</p>
+
+<h2>One agent, one entry, one key</h2>
+<p>Nexus Memory distinguishes an <b>installation key</b> from <b>agent keys</b>. The old single
+shared key is gone: each harness (Hermes, OpenClaw, Claude Code, DeepSeek Harness, OpenCode /
+OpenBot, …) enrols once and receives its own agent key.</p>
+<table>
+<tr><th>Key</th><th>Where it lives</th><th>What it opens</th></tr>
+<tr><td><b>Installation key</b></td><td><code>~/.nexus-memory/service_auth.key</code> (mode 600)</td><td>Only <code>POST /enroll</code>, and only from the same machine. Every data route answers <code>401 plugin update required</code> if this key is sent.</td></tr>
+<tr><td><b>Agent key</b></td><td><code>~/.nexus-memory/agent_keys/&lt;harness&gt;.key</code> (mode 600)</td><td>The data routes for that agent. It is sent in the <code>x-nexus-service-key</code> header and names the agent on every call; an <code>x-nexus-agent-id</code> header carries no authority.</td></tr>
+</table>
+<p>The local service listens on <code>127.0.0.1:9122</code>. <code>/embed</code> and <code>/mcp</code>
+accept only <code>127.0.0.1</code> or <code>localhost</code> hosts. <code>/healthz</code> is the
+only open endpoint and answers liveness only.</p>
+
+<h2>How an agent enrols</h2>
+<p>Normally you do nothing by hand: the plugin installer or <b>🔍 Detect Agents</b> in the dashboard
+enrols the harness, stores its agent key with owner-only permissions, and the plugin uses that key
+from then on. Never copy an agent key from one machine to another: enrol instead, so each
+installation gets its own entry in the register.</p>
+<p>Enrolment is protected against double registration. A lock and an exclusive key file mean a
+second process cannot replace the key that already exists: the existing key wins. Enrolling the
+same harness from a second installation creates a second agent with its own key and id; the first
+entry and its key stay valid. The first entry in an empty registry is the owner
+(<b>private</b> access, <b>admin</b> role); every additional agent starts as <b>trusted</b> with
+the <b>know</b> role.</p>
+
+<h2>Access and role in the dashboard</h2>
+<table>
+<tr><th>Setting</th><th>Values</th><th>What it controls</th></tr>
+<tr><td><b>Access</b></td><td><code>public</code>, <code>trusted</code>, <code>private</code></td><td>How much that agent may read: public, public + trusted, or all three levels.</td></tr>
+<tr><td><b>Role</b></td><td><code>know</code></td><td>Read and write; update or forget only entries this agent wrote itself.</td></tr>
+<tr><td></td><td><code>work</code></td><td>Everything Know may do, plus update or forget entries written by other agents; no administration.</td></tr>
+<tr><td></td><td><code>admin</code></td><td>Everything Work may do, plus backups, restore, webhooks, guardrail overrides and cost reports.</td></tr>
+</table>
+<p>A change takes effect on the agent's next call, without a restart.</p>
+
+<h2>Repairing a duplicate agent</h2>
+<p>Before version 0.22.80 a fast double enrolment could create the same harness twice on one host,
+for example two "Hermes Agent" entries: one with the history and one empty corpse. The plugin
+cannot do that any more, and an old duplicate can be healed without deleting history. The repair
+tool ships in the repository:</p>
+<pre>python3 scripts/fix_duplicate_agent.py            # dry run (default), prints the plan
+python3 scripts/fix_duplicate_agent.py --apply    # write the repair</pre>
+<p>The dry run is the default and writes nothing. <b>--apply</b> does the repair: it keeps the
+entry with the more history (reads + writes; older connection wins a tie), issues a fresh key for
+it, writes that key to <code>agent_keys/&lt;harness&gt;.key</code> with mode 600, and marks the
+other entries as retired (<code>retired_at</code> / <code>retired_into</code>) with their key hash
+removed. The retired entries stay in the register for the record, but get no access and are never
+shown as active agents in the dashboard. Only duplicates on the <b>same machine</b> are grouped:
+the same harness on two computers is intentional and stays separate.</p>
+<div class="hint"><b>Before --apply:</b> copy <code>~/.nexus-memory/agents.json</code> aside and
+restart the keeper agent afterwards so it reads its new key.</div>
+
+<p class="muted">Related: <a href="/handbook/access-levels.html">Who can see what</a> · <a href="/handbook/safety.html">Safety and trust</a></p>
+
+<p>Next: <a href="/handbook/dashboard-guide.html">the Dashboard guide →</a></p>
+
+<footer>
+<div>Nexus Memory Handbook · ships with your installation · no internet needed</div>
+<div class="links">
+<a href="https://github.com/Neboy72/nexus-memory" target="_blank">GitHub</a> ·
+<a href="mailto:neboy72@googlemail.com">Email the author</a> ·
+<a href="https://ko-fi.com/nexusmemory" target="_blank">Buy me a coffee</a> ·
+<a href="https://github.com/sponsors/Neboy72" target="_blank">GitHub Sponsors</a>
+</div>
+<div class="star">⭐️ Found it useful? <a href="https://github.com/Neboy72/nexus-memory/stargazers" target="_blank">Give it a star on GitHub</a>: it helps others find it!</div>
+</footer>
+</div>
+</body>
+</html>

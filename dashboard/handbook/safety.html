@@ -38,7 +38,7 @@ footer .star a{color:var(--cyan)}
 <p><b>The strongest layer is the two-lane search.</b> Nexus never relies on meaning alone. It always runs two searches side by side: one by keyword (exact words, hard to fool), one by meaning (flexible, but easier to mislead). The results are then merged. A poisoned entry would need to be <i>both</i> topically exact and semantically perfect to rise to the top. That is very hard to fake.</p>
 <p><b>Source trust adds another layer.</b> Every memory carries a note of where it came from:</p>
 <table>
-<tr><th>🟢 Your agents and you</th><th>slightly boosted</th></tr>
+<tr><td>🟢 Your agents and you</td><td>slightly boosted</td></tr>
 <tr><td>🟡 Curated external material</td><td>neutral</td></tr>
 <tr><td>🔴 Uncurated, unknown origin</td><td>slightly demoted</td></tr>
 </table>
@@ -63,11 +63,44 @@ footer .star a{color:var(--cyan)}
 <li>Guardrails never accidentally paralyze everyday work: when the memory service itself is unreachable, the check steps aside and lets normal work continue.</li>
 </ul>
 
+<h2>Who wrote it and who read it</h2>
+<p><b>Every stored memory names its author.</b> The <code>agent</code> field is filled from the
+caller's own agent key or request context, never from a field the caller could invent. A write
+without a known identity is refused before anything is stored. Maintenance procedures that write
+directly carry a separate <code>writer</code> field (for example <code>consolidation</code> or
+<code>dreaming</code>) and leave <code>agent</code> empty.</p>
+<p><b>Every read is logged.</b> Nexus keeps a movement log in
+<code>~/.nexus-memory/logs/service-YYYY-MM-DD.jsonl</code>: one line per read with the IDs of the
+delivered entries and a checksum of the query, never the query text or content. Writes, updates
+and forgets carry before/after checksums and the actor; private entries leave even the topic
+blank. Each line links to the previous one, so a changed or removed line breaks the chain.
+Inspect it with <code>python -m nexus_memory.service_log --tail 20</code> or check the chain with
+<code>--verify</code>.</p>
+
+<h2>Learning from failures</h2>
+<p>Agents can report failed tool calls to Nexus (<code>POST /events</code>). A shell command that
+exits with code 1 is a failure, not a success, and HTTP errors, error marks and non-zero exit
+codes are recognized as such. OpenClaw's incident reporting is off by default
+(<code>reportIncidents: false</code>); when enabled, it sends only sanitized metadata — tool name,
+<code>Exit N</code>, <code>HTTP Error N</code> or an error class — never raw output, secrets or
+session IDs. Nightly learning counts a disturbance as a lesson only when it is a structural
+failure, recurs in at least two sessions and carries a concrete clue or named cause. No model
+decides whether something is a pattern, and raw session histories are not read by default.</p>
+
 <h2>What stays private</h2>
-<p>Every memory carries one of three access levels: <b>public</b> (all your agents), <b>trusted</b> (approved agents only), <b>private</b> (you alone). Private entries never leave your machine, and backups of the memory store are written so that only your user account can read them. See the full page: <a href="/handbook/access-levels.html">Who can see what</a>.</p>
+<p>Every memory carries one of three access levels: <b>public</b> (all your agents), <b>trusted</b> (approved agents only), <b>private</b> (you alone). Private entries never leave your machine, and backups of the memory store are written so that only your user account can read them. Shared chat rooms additionally cap reads at public unless Nexus has freshly verified you as the sender; writes above public there are refused rather than silently lowered. See the full page: <a href="/handbook/access-levels.html">Who can see what</a>.</p>
+<p><b>Credential guard.</b> Before a text is embedded or stored, Nexus replaces typical secrets
+(API keys, tokens, private-key blocks, passwords in assignments) with markers such as
+<code>[REDACTED:&lt;type&gt;]</code>. The write still succeeds; the warning names only the type
+and count, never the value. This is a safety net, not a reason to store credentials in memory.</p>
 
 <h2>Self-cleaning</h2>
-<p>Memory needs hygiene. SICA, the built-in caretaker, scans regularly for expired short-term notes, low-confidence entries and contradictions. Expired throw-away notes get removed automatically, everything else is never deleted without review. Contradiction groups can be turned into one clean summary. You can run a check anytime from the dashboard (Health button) or just let it run on its schedule.</p>
+<p>Memory needs hygiene. SICA, the built-in caretaker, scans for expired short-term notes
+(<code>temp</code> and <code>session</code>, 7 days by default), very low-confidence entries older
+than 30 days, contradictions and duplicate entities. Expired throw-away entries get removed
+automatically; everything else becomes a suggestion for review, never a silent deletion of
+durable content. Contradiction groups can be turned into one clean summary. An agent can run a
+SICA cycle with <code>nexus_sica_run</code>.</p>
 
 <p class="muted">Related: <a href="/handbook/concepts.html">The building blocks</a> · <a href="/handbook/howto.html">Everyday recipes</a></p>
 

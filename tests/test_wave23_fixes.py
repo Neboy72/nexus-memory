@@ -34,8 +34,8 @@ class TestNr407EnvironmentEvidence:
     def test_evidence_names_real_extra(self):
         src = _read(".hermes/environment.json")
         # the stale claim "not from a webui extra" must be corrected to name `all`
-        assert "sondern aus dem Extra `all`" in src, "evidence must name the real extra"
-        assert "nicht aus einem 'webui'-Extra" in src, "correction must state the webui claim is wrong"
+        assert "from the `all` extra" in src, "evidence must name the real extra"
+        assert "not a 'webui' extra" in src, "correction must state the webui claim is wrong"
 
     def test_evidence_still_valid_json(self):
         json.loads(_read(".hermes/environment.json"))

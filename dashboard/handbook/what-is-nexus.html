@@ -55,6 +55,10 @@ the meaning</b>. "My dog is called Buddy" and "Buddy is the family dog" produce 
 fingerprints, even though the words differ. When an agent asks a question, Nexus fingerprints the
 question and finds memories with the closest fingerprints. That is why you can ask for
 "the dog's birthday" and still find a memory that only says "Buddy, born in March".</p>
+<p>The fingerprints are made locally by default, with the Hugging Face model
+<code>Qwen/Qwen3-Embedding-0.6B</code> (about 1.2 GB, downloaded once on first use and cached).
+No account or key is needed, and <b>Ollama is optional, never required</b>; you only choose it
+if you already run it.</p>
 
 <h2>Why it feels like the agent "remembers"</h2>
 <p>Most memory tools only answer when explicitly asked. Nexus also <b>pushes</b>: before every
@@ -68,7 +72,7 @@ And the reverse: memories persist even if you re-install an agent. The brain out
 <h2>What it is not</h2>
 <ul>
 <li>It is not a chat program, your agents chat elsewhere; Nexus is their memory.</li>
-<li>It is not a cloud service. No account, no upload, no telemetry. If it can't reach the internet, it still works.</li>
+<li>It is not a cloud service. No account, no upload, no telemetry. Once the local embedding model has been downloaded on first use, it works without internet.</li>
 <li>It is not magic: it only knows what was stored. Garbage stored → garbage found. That's what SICA (cleaning) and Guardrails (protection) are for, see <a href="/handbook/concepts.html">The building blocks</a>.</li>
 </ul>
 

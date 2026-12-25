@@ -44,17 +44,17 @@ the memory count on the dashboard (should grow slowly and steadily).</p>
 <tr><td>rule</td><td>standing instructions ("never delete X")</td><td>forever</td></tr>
 <tr><td>preference</td><td>how you like things ("concise answers")</td><td>forever</td></tr>
 <tr><td>procedure</td><td>how-to knowledge (workflows)</td><td>forever</td></tr>
+<tr><td>belief</td><td>assumptions that may drift or change</td><td>90 days, then reviewed</td></tr>
 <tr><td>session</td><td>what happened in one work session</td><td>7 days, then cleaned</td></tr>
-<tr><td>temp</td><td>scratch notes, pointers</td><td>1 day, then cleaned</td></tr>
+<tr><td>temp</td><td>scratch notes, pointers</td><td>7 days, then cleaned</td></tr>
 </table>
 <p class="muted">Anything not marked disposable stays forever. Missing timestamps are never deleted.</p>
 
 <h2>🔄 SICA, the self-cleaning crew</h2>
-<p>SICA is a routine that periodically walks through all memories and fixes what it can on its own:
-it deletes expired <code>temp</code> and <code>session</code> memories, spots contradictions
-(same thing, two different statements) and merges duplicate entities. Everything else becomes a
-<b>suggestion</b> for you to review, SICA never silently destroys real content.
-You can run it from the dashboard at any time; it also runs on its own schedule.</p>
+<p>SICA is the self-cleaning routine an agent can run with <code>nexus_sica_run</code>. It removes expired <code>temp</code> and <code>session</code>
+entries (7 days by default), purges very low-confidence entries older than 30 days, spots
+contradictions and duplicate entities, and turns everything else into a <b>suggestion</b> for you
+to review. SICA never silently destroys durable content.</p>
 
 <h2>🛡️ Guardrails, the bodyguard</h2>
 <p>Guardrails protect your system <b>from your own agents</b>. Before a destructive action
@@ -70,17 +70,19 @@ they never block normal work by accident. Overrides need a written reason and ar
 <b>which AI does it and what it may cost</b>:</p>
 <table>
 <tr><th>Station</th><th>Cost</th><th>Needs</th></tr>
-<tr><td>1. Local Ollama</td><td>free</td><td>nothing, if you have Ollama running</td></tr>
-<tr><td>2. OpenRouter</td><td>pennies</td><td>your existing OPENROUTER_API_KEY</td></tr>
-<tr><td>3. Other keys</td><td>pennies</td><td>OpenAI / Nous / custom keys you already have</td></tr>
+<tr><td>1. Local Ollama (optional)</td><td>free</td><td>only if you already run Ollama; never required</td></tr>
+<tr><td>2. Your own endpoint (custom)</td><td>pennies, or flat rate</td><td>address, key and model in <b>Model settings</b></td></tr>
+<tr><td>3. OpenRouter / OpenAI / Nous</td><td>pennies</td><td>the matching API key you already have</td></tr>
 </table>
 <p>Nexus tries stations in order (cheapest first) and <b>skips closed ones automatically</b>.
-Nothing to configure if you have any one of these running.</p>
+Sorting is optional: memory, search and saving work without any chat model. The embeddings that
+make search work are separate and run locally by default with Hugging Face
+<code>Qwen/Qwen3-Embedding-0.6B</code>; <b>Ollama is not needed for them</b>.</p>
 <div class="hint"><b>The switch on the dashboard:</b>
 <b>ON</b> = old memories get summarized &amp; sorted automatically. On a pay-per-use provider
 the spend counts against the hard <b>$5/month cap</b> (checked before every single paid call,
 it can never overrun). <b>OFF</b> = nothing leaves your machine, memories stay unsorted;
-everything else still works. <b>When to use OFF:</b> if you have no Ollama and no keys, or you
+everything else still works. <b>When to use OFF:</b> if you have no chat model configured or
 simply want zero external calls. When ON makes sense: you want the auto-sorting and accept a
 few cents a month.</div>
 <p><b>Flat-rate plans count nothing.</b> If your provider charges a flat monthly price instead
@@ -134,13 +136,13 @@ Purely informational, nothing to configure.</p>
 <h2>The quiet helpers</h2>
 <p>A few features work in the background. You never configure them, but you benefit daily:</p>
 <ul>
-<li><b>Question rephrasing.</b> When you speak loosely ("what was that thing for the car"), Nexus quietly translates your question into concrete search terms before looking. Works out of the box, costs nothing with a local Ollama running, and your original question is kept whenever anything interrupts.</li>
-<li><b>Automatic recall and capture.</b> Before your agent answers, fitting memories are laid on the table automatically. After the turn, new facts are saved on their own. You do nothing.</li>
+<li><b>Question rephrasing.</b> When you speak loosely ("what was that thing for the car"), Nexus quietly translates your question into concrete search terms before looking. Works out of the box with the local embedding model, costs nothing, and your original question is kept whenever anything interrupts.</li>
+<li><b>Automatic recall and capture.</b> Before your agent answers, fitting memories are laid on the table automatically: up to 15 short entries within 1,400 characters by default. After the turn, new facts are saved on their own. You do nothing.</li>
 <li><b>Smart ranking.</b> Often-used memories rank a bit higher. Unused ones slowly sink (about 5% per month) but are never deleted. Important memories can be pinned so they never sink.</li>
-<li><b>Cleanup on schedule.</b> Short-term notes expire on their own (a note meant for today is gone tomorrow, a session note after a week). Since v0.22.0, old session memories are also archived and removed on a schedule: Nexus writes a complete local backup first, then forgets. Facts, rules and preferences are never touched.</li>
-<li><b>Sleep cycle (dreaming + forgetting).</b> Like a brain at night, Nexus reviews your agent's session history and learns recurring patterns: fixes, workarounds, lessons. Learned playbooks are kept in <code>~/.nexus-memory/learned-playbooks/</code>. Stale session memories are backed up (complete JSONL with everything inside) before they are removed. Both run automatically, delete nothing without a backup, and can be switched off (<code>NEXUS_DREAMING=0</code>, <code>NEXUS_ARCHIVE_ENABLED=0</code>).</li>
+<li><b>Cleanup on schedule.</b> Short-term notes expire on their own: <code>temp</code> and <code>session</code> entries after 7 days. Since v0.22.0, old session memories (default older than 30 days) are also archived and removed on a schedule: Nexus writes a complete local backup first, then forgets. Facts, rules, preferences, procedures and beliefs are never touched by archiving.</li>
+<li><b>Sleep cycle (dreaming + forgetting).</b> Nightly learning reads Nexus' own event journal, filled by agents reporting failed tool calls (<code>POST /events</code>); no foreign session history is read by default. A disturbance becomes a lesson only when it is a structural failure, recurs in at least two sessions and carries a concrete clue or named cause. Lessons are written as plain text to <code>~/.nexus-memory/learned-playbooks/</code>; they stay out of memory by default (<code>NEXUS_DREAM_STORE=0</code>). No model decides what counts as a pattern. Stale session memories are backed up (complete JSONL with everything inside) before they are removed. Both can be switched off (<code>NEXUS_DREAMING=0</code>, <code>NEXUS_ARCHIVE_ENABLED=0</code>).</li>
 <li><b>Self-connection.</b> Nexus automatically recognizes when two stored facts belong together and links them. Over time this builds a knowledge map you can view in the dashboard's Graph tab.</li>
-<li><b>Origin tracking.</b> Every memory remembers where it came from: which agent, which conversation, which source. So you can always trace why the system believes something.</li>
+<li><b>Origin tracking.</b> Every memory remembers where it came from: which agent wrote it, which conversation, which source. Every read and change is logged in the movement log, see <a href="/handbook/safety.html">Safety and trust</a>.</li>
 <li><b>Project drawers.</b> Memories can be sorted into areas (like "home" or "work"). Agents automatically see the memories of their own area, without you filtering anything.</li>
 </ul>
 <p class="muted">Deep dives: <a href="/handbook/safety.html">Safety and trust</a> (poisoning protection, trust handling, guardrails).</p>

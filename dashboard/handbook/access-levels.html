@@ -59,10 +59,29 @@ its access level as an explicit label. Rules of the road:</p>
 <b>private</b> reads public + trusted + private, <b>trusted</b> reads public + trusted, <b>public</b> reads
 public only.</li>
 </ul>
-<p><b>Every agent you connect yourself starts as the owner level (<em>private</em>)</b> — that is on purpose:
-conversations are stored as private, so an agent that started closed would not see its own memories and
-the first run would look broken. Narrowing an agent down to <b>trusted</b> or <b>public</b> is a deliberate
-step in the dashboard, and it takes effect immediately, for old and new memories alike.</p>
+<p><b>The first agent in an empty installation becomes the owner:</b> <em>private</em> access and the
+<em>admin</em> role. That is on purpose: conversations are stored as private, so the first agent must be
+able to see its own memories. <b>Every additional agent starts as trusted with the know role.</b>
+Changing an agent's access level or role in the dashboard is a deliberate step, and it takes effect
+immediately, for old and new memories alike.</p>
+
+<h2>Shared rooms: group chats and channels</h2>
+<p>In a shared chat room, Nexus cannot assume that only you are reading. If a human other than you
+writes in a room, the room counts as <b>shared</b>; bots never count. The rules are fail-closed:</p>
+<ul>
+<li><b>Reading:</b> above <b>public</b> happens only when Nexus has a fresh confirmation (less than
+two minutes old) that you are the current sender in that exact room, and the room is not shared.
+Group and channel turns also need the room to be explicitly released in the plugin's
+<code>privateRooms</code> list. An unknown, stale or shared room sees <b>public</b> memories only.</li>
+<li><b>Writing:</b> in a provably shared room, <b>public</b> is the upper limit. A write asking for
+<b>trusted</b> or <b>private</b> there is refused with <code>shared-room-write-rejected</code>
+instead of being stored silently as public. A write inside a room whose state cannot be proven is
+refused with <code>room_unknown</code>. Calls outside any room (Hermes, Claude Code, DeepSeek
+Harness, direct service calls) are not affected.</li>
+<li><b>Capturing and forgetting:</b> OpenClaw automatic capture skips groups and captures a direct
+chat only for the freshly verified owner in a non-shared room, keeping the configured level.
+Forgetting in OpenClaw also requires the verified owner.</li>
+</ul>
 
 <h2>Rules that protect you automatically</h2>
 <ul>
@@ -76,14 +95,16 @@ step in the dashboard, and it takes effect immediately, for old and new memories
 looking at your screen, make it <b>private</b>. If it should be shared knowledge among your own
 machines but isn't for outsiders, <b>trusted</b>. Everything else: <b>public</b>.</div>
 <div class="warn"><b>Never</b> store passwords or API keys in Nexus, even as private. Memory is
-for knowledge, not for credentials, use your system's keychain for secrets.</div>
+for knowledge, not for credentials, use your system's keychain for secrets. As a safety net,
+Nexus also redacts common credential patterns in memory texts before storing them and warns
+with the credential type and count, never the value.</div>
 
 <h2>What "public" means, and what it doesn't</h2>
 <p>"Public" does <b>not</b> mean "on the internet". It means: visible to all agents connected to
 <b>your</b> Nexus instance. Nothing is ever sent to Nexus developers or third parties, the levels
 govern access <i>between your own agents</i>, nothing else.</p>
 
-<p>Next: <a href="/handbook/dashboard-guide.html">the Dashboard guide →</a></p>
+<p>Next: <a href="/handbook/agents.html">agents and keys →</a></p>
 
 <footer>
 <div>Nexus Memory Handbook · ships with your installation · no internet needed</div>
