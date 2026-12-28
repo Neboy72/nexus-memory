@@ -1295,7 +1295,7 @@ wheels = [
 
 [[package]]
 name = "nexus-memory"
-version = "0.22.113"
+version = "0.22.114"
 source = { editable = "." }
 dependencies = [
     { name = "bm25s" },

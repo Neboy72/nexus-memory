@@ -1,4 +1,16 @@
-## [0.22.113] - 2026-12-28
+## [0.22.114] - 2026-12-28
+
+**The Hermes keyword index is separated per profile and collection, queued writes keep their submitting collection and profile, deleting a memory removes it from the index immediately, and the non-blocking write hint no longer pays for a failed host import on Windows.**
+
+Review fix requested by `teknium1` on the Hermes catalog PR #173557 for 0.22.112: the default keyword/FTS index path no longer follows the process-wide `HERMES_HOME`, but the profile home bound by the calling Hermes provider or the active Hermes profile context. The index records its owning profile in a `scope` table, and reads, writes, rebuilds and searches refuse an index that belongs to another profile or collection. The background worker and its queued writes are keyed by path, collection and profile: every queued entry carries the collection and profile that submitted it, so a write is applied to its own collection even when another collection is selected in the meantime. Deleting a memory now removes its points from `docs`/`docs_fts` immediately, drops matching queued writes, updates `meta.points` and marks the index dirty; this is wired into Hermes `nexus_forget` and `on_memory_write("remove")` as well as the MCP service `forget` path, so a forgotten memory cannot immediately reappear through the keyword index. **Migration:** index files built before this version have no `scope` table and are rebuilt once in the background; until then keyword search falls back to similarity search. `NEXUS_FTS_DB` remains an explicit single-file override. No database or configuration migration is needed. The OpenClaw plugin stays at `1.22.116`; the Claude Code skill stays at `0.1.22`.
+
+Windows follow-up on the 0.22.113 audit: `mark_dirty` resolved the profile several times and `_active_hermes_home` attempted to import `hermes_constants` on every call, which cost milliseconds when the import failed on Windows and pushed the write hint over its 5 ms budget (6.35 ms in CI). It now resolves the profile home once per call, passes the already resolved profile and home into the state lookup, and reads `hermes_constants` only from `sys.modules`, falling back to `HERMES_HOME` without an import attempt when the host module is not loaded. Profile and collection scoping, queue ownership and deletion invalidation are unchanged.
+
+Tests: new `tests/test_keyword_index_profile_scope.py` (7 cases) covers two profiles interleaving writes on separate paths, collections and queues, a queued write keeping its submitting collection, deletion removing indexed and queued entries, and the Hermes and MCP forget paths; all 7 fail on 0.22.112 and pass here. Two deterministic write-path tests cover the absent-host import check and single profile resolution per `mark_dirty` call, alongside the existing 5 ms/no-SQLite test. Keyword, FTS, prefetch, write-gate, deduplication and scope suites pass (263 tests).
+
+## [0.22.113] - 2026-12-28 (not released)
+
+**Not released: superseded by 0.22.114 before publication. The keyword-index changes below are included in 0.22.114.**
 
 **The Hermes keyword index is separated per profile and collection, queued writes keep their submitting collection and profile, and deleting a memory removes it from the index immediately.**
 
