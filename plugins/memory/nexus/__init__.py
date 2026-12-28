@@ -2162,11 +2162,14 @@ def _log_movement(action: str, result: str, *, text: str = "",
         logger.debug("Bewegungsprotokoll nicht geschrieben: %s", exc)
 
 
-def _index_written_point(payload: Dict[str, Any], collection: str) -> None:
+def _index_written_point(payload: Dict[str, Any], collection: str,
+                         hermes_home: str = "") -> None:
     """Meldet einen erfolgreich geschriebenen Punkt dem Stichwortindex.
 
     Kein Schreiben, kein Qdrant, kein SQLite hier: ``mark_dirty`` setzt nur
     ein Flag und merkt den schlanken Payload fuer den einen Hintergrund-Worker.
+    ``hermes_home`` bindet den Eintrag an das Profil des Providers, damit zwei
+    Profile im selben Prozess getrennte Indexdateien und Warteschlangen nutzen.
     Fehler duerfen das Schreiben nicht verhindern: der Index ist eine Zugabe,
     fehlt der Eintrag, faellt die Einspielung auf die Aehnlichkeitssuche
     zurueck.
@@ -2174,9 +2177,34 @@ def _index_written_point(payload: Dict[str, Any], collection: str) -> None:
     if _keyword_index_mod is None:
         return
     try:
-        _keyword_index_mod.mark_dirty(collection, payload=payload)
+        kwargs: Dict[str, Any] = {"payload": payload}
+        if hermes_home:
+            kwargs["hermes_home"] = hermes_home
+        _keyword_index_mod.mark_dirty(collection, **kwargs)
     except Exception as exc:
         logger.debug("Stichwortindex nicht vorgemerkt: %s", exc)
+
+
+def _index_forgotten_points(point_ids: List[str], collection: str,
+                            hermes_home: str = "", qdrant: Any = None) -> None:
+    """Entwertet geloeschte Punkte sofort im Stichwortindex (fail-open).
+
+    Der Index ist eine Zugabe; ein Fehler hier darf das Loeschen nicht
+    verhindern. Entfernt werden nur Eintraege des eigenen Profils und der
+    eigenen Sammlung; passende wartende Schreibvorgaenge werden mit entfernt.
+    """
+    if _keyword_index_mod is None:
+        return
+    try:
+        remover = getattr(_keyword_index_mod, "remove_points", None)
+        if remover is None:
+            return
+        kwargs: Dict[str, Any] = {"collection": collection, "qdrant": qdrant}
+        if hermes_home:
+            kwargs["hermes_home"] = hermes_home
+        remover(list(point_ids), **kwargs)
+    except Exception as exc:
+        logger.debug("Stichwortindex nicht entwertet: %s", exc)
 
 # Stichwortliste je Einspielung und RRF-Daempfung. Ueber die Umgebung
 # einstellbar, damit Messlaeufe die Werte variieren koennen.
@@ -2199,15 +2227,21 @@ class _KeywordPoint:
 
 
 def _keyword_candidates_from_index(qdrant: Any, collection: str, query: str,
-                                   vector_points: List[Any]) -> List[Any]:
+                                   vector_points: List[Any],
+                                   hermes_home: str = "") -> List[Any]:
     """Stichwortkandidaten aus dem FTS5-Index (BM25, seltene Woerter zuerst).
 
     Punkte, die schon in der Aehnlichkeitsliste stehen, werden mit ihrem
     Originalobjekt zurueckgegeben: es traegt den echten Aehnlichkeitswert.
+    ``hermes_home`` waehlt den Index des eigenen Profils.
     """
     if _keyword_index_mod is None:
         return []
-    index = _keyword_index_mod.ensure_index(qdrant, collection)
+    if hermes_home:
+        index = _keyword_index_mod.ensure_index(
+            qdrant, collection, hermes_home=hermes_home)
+    else:
+        index = _keyword_index_mod.ensure_index(qdrant, collection)
     if index is None:
         return []
     hits = index.search(query, limit=_FTS_CANDIDATE_LIMIT,
@@ -4117,8 +4151,14 @@ class NexusMemoryProvider:
             # tragenden Punkt oft ausserhalb des Kreises. Faellt der Index aus,
             # bleibt es bei der reinen Aehnlichkeitsliste.
             try:
-                keyword_pts = _keyword_candidates_from_index(
-                    self._qdrant, self._collection, query, list(pts))
+                _index_home = str(getattr(self, "_hermes_home", "") or "")
+                if _index_home:
+                    keyword_pts = _keyword_candidates_from_index(
+                        self._qdrant, self._collection, query, list(pts),
+                        _index_home)
+                else:
+                    keyword_pts = _keyword_candidates_from_index(
+                        self._qdrant, self._collection, query, list(pts))
                 if keyword_pts:
                     pts = _rrf_order(list(pts), keyword_pts)
                 else:
@@ -4434,7 +4474,11 @@ class NexusMemoryProvider:
             existing=None if dedup_key else {},
         )
         # Erst nach erfolgreichem Schreiben: der Punkt ist jetzt auffindbar.
-        _index_written_point(payload, self._collection)
+        _written_home = str(getattr(self, "_hermes_home", "") or "")
+        if _written_home:
+            _index_written_point(payload, self._collection, _written_home)
+        else:
+            _index_written_point(payload, self._collection)
         # Bewegungsprotokoll (15.11.2026): das Plugin ist der Hauptschreiber
         # und lief bisher an jeder Protokollzeile vorbei. Genau eine Zeile je
         # erfolgreichem Punkt, mit Pruefsumme des geschriebenen Inhalts.
@@ -4755,6 +4799,9 @@ class NexusMemoryProvider:
             return {"status": "error", "error": "Empty memory_id - graph-boosted entries cannot be deleted"}
         self._qdrant.delete(collection_name=self._collection,
                             points_selector=qmodels.PointIdsList(points=[memory_id]))
+        _index_forgotten_points(
+            [str(memory_id)], self._collection,
+            str(getattr(self, "_hermes_home", "") or ""), qdrant=self._qdrant)
         return {"status": "ok", "id": memory_id}
 
     def _guardrail_check(self, command: str, tool_name: str = "",
@@ -5443,7 +5490,11 @@ class NexusMemoryProvider:
             getattr(self, "vector_name", None),
         )
         # Erst nach erfolgreichem Schreiben: der Punkt ist jetzt auffindbar.
-        _index_written_point(payload, self._collection)
+        _written_home = str(getattr(self, "_hermes_home", "") or "")
+        if _written_home:
+            _index_written_point(payload, self._collection, _written_home)
+        else:
+            _index_written_point(payload, self._collection)
         # Bewegungsprotokoll: auch ein Entity-Punkt ist ein Schreibvorgang —
         # genau eine Zeile, wie jeder andere Weg.
         _log_movement("write", "ok", text=text, access_level=access_level,
@@ -5485,6 +5536,9 @@ class NexusMemoryProvider:
                              "supersede_reason": "hermes-builtin remove"},
                     points=[pid],
                 )
+                _index_forgotten_points(
+                    [pid], self._collection,
+                    str(getattr(self, "_hermes_home", "") or ""), qdrant=self._qdrant)
                 logger.info("on_memory_write remove: Spiegel-Punkt %s ueberholt", pid[:8])
                 return
             if action not in ("add", "replace") or not content:

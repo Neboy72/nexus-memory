@@ -17,6 +17,7 @@ Oeffentliche Schnittstelle:
     build_from_qdrant   Index aus der Sammlung bauen (nur lesend)
     upsert_point        einen Punkt nach einem Schreiben nachziehen
     upsert_points       einen Batch (bis zu 200) in einer Transaktion nachziehen
+    remove_points       geloeschte Punkte sofort entfernen und Index entwerten
     mark_dirty          Schreibhinweis ohne I/O (Worker baut/zieht nach)
     KeywordIndex        Lesen/Suchen, mit Eignungspruefung
     ensure_index        Index liefern, ohne Netz; Worker prueft/aktualisiert
@@ -25,6 +26,7 @@ Oeffentliche Schnittstelle:
 
 from __future__ import annotations
 
+import contextvars
 import json
 import logging
 import os
@@ -75,10 +77,13 @@ _UPSERT_BATCH = 200
 
 # Modulweiter Zustand je Indexdatei und der eine Hintergrund-Worker.
 _STATE_LOCK = threading.RLock()
-_STATES: Dict[str, Dict[str, Any]] = {}
+_STATES: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
 _RW_LOCKS: Dict[str, "_ReadWriteLock"] = {}
 _WORKER_LOCK = threading.Lock()
 _WORKER: Optional[threading.Thread] = None
+# Profil-Home fuer Worker-Threads und verschachtelte Aufrufe ohne Wirts-Kontext.
+_SCOPE_HOME: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar(
+    "nexus_fts_scope_home", default=None)
 
 
 def _env_int(name: str, default: int, lo: int, hi: int) -> int:
@@ -103,12 +108,61 @@ def _env_float(name: str, default: float, lo: float, hi: float) -> float:
         return default
 
 
-def default_db_path() -> Path:
-    """Ablage des Index: ``NEXUS_FTS_DB``, sonst ``$HERMES_HOME/state/nexus-fts.db``."""
+def _active_hermes_home() -> str:
+    """Aktives Hermes-Profil-Home: Kontext-Override des Wirts, sonst Startwert.
+
+    In einem Hermes-Prozess mit mehreren Profilen liefert
+    ``hermes_constants.get_hermes_home()`` das gerade geroutete Profil; der
+    prozessweite ``HERMES_HOME``-Startwert ist nur der Rueckfall ausserhalb
+    von Hermes. Das Plugin reicht sein in ``initialize()`` gebundenes
+    ``hermes_home`` ohnehin ausdruecklich durch.
+    """
+    try:
+        from hermes_constants import get_hermes_home  # type: ignore
+        return str(get_hermes_home())
+    except Exception:
+        home = os.environ.get("HERMES_HOME", "").strip() or "~/.hermes"
+        return os.path.expanduser(home)
+
+
+def _profile_home(hermes_home: Optional[Any] = None) -> str:
+    """Rohes Profil-Home fuer diesen Aufruf (explizit, Kontext oder aktiv)."""
+    if hermes_home is not None and str(hermes_home).strip():
+        return str(hermes_home).strip()
+    ctx = _SCOPE_HOME.get()
+    if ctx:
+        return str(ctx).strip()
+    return _active_hermes_home()
+
+
+def _profile_key(hermes_home: Optional[Any] = None) -> str:
+    """Stabiler Schluessel des besitzenden Profils (normalisierter Pfad)."""
+    raw = os.path.expanduser(_profile_home(hermes_home))
+    return os.path.normpath(os.path.abspath(raw))
+
+
+@contextmanager
+def _bound_profile(hermes_home: Optional[str]) -> Iterator[None]:
+    """Setzt das Profil-Home fuer Aufrufe im Worker-Thread (ohne Wirt-Kontext)."""
+    token = _SCOPE_HOME.set(str(hermes_home) if hermes_home else None)
+    try:
+        yield
+    finally:
+        _SCOPE_HOME.reset(token)
+
+
+def default_db_path(hermes_home: Optional[Any] = None) -> Path:
+    """Ablage des Index: ``NEXUS_FTS_DB``, sonst ``<Profil-Home>/state/nexus-fts.db``.
+
+    Das Profil-Home kommt ausdruecklich vom aufrufenden Provider
+    (``hermes_home``), aus dem aktiven Hermes-Profilkontext oder erst als
+    Rueckfall aus dem prozessweiten ``HERMES_HOME``. Ein gesetztes
+    ``NEXUS_FTS_DB`` bleibt als ausdruecklicher Einzeldateipfad vorrangig.
+    """
     env = os.environ.get("NEXUS_FTS_DB", "").strip()
     if env:
         return Path(os.path.expanduser(env))
-    home = os.environ.get("HERMES_HOME", "").strip() or "~/.hermes"
+    home = _profile_home(hermes_home)
     return Path(os.path.expanduser(home)) / "state" / "nexus-fts.db"
 
 
@@ -289,9 +343,27 @@ def _write_lock(path: Path):
     return _rw_lock(path).write()
 
 
-def _state_for(path: Path) -> Dict[str, Any]:
-    key = str(path)
+def _state_for(path: Path, collection: Optional[str] = None,
+               hermes_home: Optional[str] = None) -> Dict[str, Any]:
+    db_path = Path(path)
+    key_path = str(db_path)
     with _STATE_LOCK:
+        if collection is None:
+            # Rueckwaertskompatibler Test-/Altaufruf ohne Sammlung: der eine
+            # Zustand dieses Pfads, sonst ein neutraler.
+            matches = [st for (p, _c, _pr), st in _STATES.items()
+                       if p == key_path]
+            if len(matches) == 1:
+                return matches[0]
+            if matches:
+                for (p, c, _pr), st in _STATES.items():
+                    if p == key_path and c == "":
+                        return st
+                return matches[0]
+            collection = ""
+        coll = str(collection or "")
+        profile = _profile_key(hermes_home)
+        key = (key_path, coll, profile)
         state = _STATES.get(key)
         if state is None:
             state = {
@@ -302,13 +374,17 @@ def _state_for(path: Path) -> Dict[str, Any]:
                 "next_build_at": None,
                 "next_verify_at": 0.0,
                 "qdrant": None,
-                "collection": "",
+                "collection": coll,
+                "profile": profile,
+                "hermes_home": _profile_home(hermes_home),
                 "attempts": 0,
                 "last_error": "",
                 "expected": None,
                 "tick_lock": threading.Lock(),
             }
             _STATES[key] = state
+        elif hermes_home is not None and str(hermes_home).strip():
+            state["hermes_home"] = str(hermes_home).strip()
         return state
 
 
@@ -457,7 +533,8 @@ def _mark_incomplete(db_path: Path, collection: str) -> None:
 
 
 def _write_index_file(points: Iterable[Any], tmp_path: Path,
-                      collection: str, expected: Optional[int]) -> int:
+                      collection: str, expected: Optional[int],
+                      profile: str = "") -> int:
     """Schreibt einen vollstaendigen FTS5-Index in ``tmp_path`` (ohne Tausch)."""
     started = time.monotonic()
     wanted = int(expected) if expected is not None else None
@@ -469,6 +546,8 @@ def _write_index_file(points: Iterable[Any], tmp_path: Path,
         con.execute("PRAGMA journal_mode=OFF")
         con.execute("PRAGMA synchronous=OFF")
         con.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        # Besitzendes Profil getrennt von meta fuehren, damit meta() schlank bleibt.
+        con.execute("CREATE TABLE scope (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
         con.execute("CREATE TABLE docs (doc_id TEXT PRIMARY KEY, payload TEXT NOT NULL)")
         con.execute(
             "CREATE VIRTUAL TABLE docs_fts USING fts5("
@@ -496,6 +575,10 @@ def _write_index_file(points: Iterable[Any], tmp_path: Path,
             if count == wanted:
                 rows.append(("built_at", _utc_now()))
         con.executemany("INSERT INTO meta (key, value) VALUES (?, ?)", rows)
+        con.execute(
+            "INSERT OR REPLACE INTO scope (key, value) VALUES ('profile', ?)",
+            (str(profile or ""),),
+        )
         con.commit()
     except Exception:
         con.close()
@@ -510,7 +593,8 @@ def _write_index_file(points: Iterable[Any], tmp_path: Path,
 
 
 def build_index(points: Iterable[Any], path: Optional[os.PathLike] = None,
-                collection: str = "", expected: Optional[int] = None) -> int:
+                collection: str = "", expected: Optional[int] = None,
+                hermes_home: Optional[Any] = None) -> int:
     """Baut den Index aus einer Punktliste und ersetzt die Datei atomar.
 
     Geschrieben wird in eine eindeutige Nachbardatei
@@ -527,11 +611,13 @@ def build_index(points: Iterable[Any], path: Optional[os.PathLike] = None,
 
     Rueckgabe: Anzahl der aufgenommenen Punkte.
     """
-    db_path = Path(path) if path is not None else default_db_path()
+    db_path = Path(path) if path is not None else default_db_path(hermes_home)
+    profile = _profile_key(hermes_home)
     db_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = _temp_path(db_path)
     started = time.monotonic()
-    count = _write_index_file(points, tmp_path, collection, expected)
+    count = _write_index_file(points, tmp_path, collection, expected,
+                              profile=profile)
     if expected is not None and count != int(expected):
         # Keine Gegenprobe bestanden: die bisherige Fassung bleibt im Dienst.
         try:
@@ -548,7 +634,8 @@ def build_index(points: Iterable[Any], path: Optional[os.PathLike] = None,
 
 
 def build_from_qdrant(qdrant: Any, collection: str,
-                      path: Optional[os.PathLike] = None) -> int:
+                      path: Optional[os.PathLike] = None,
+                      hermes_home: Optional[Any] = None) -> int:
     """Liest die Sammlung vollstaendig (seitenweise) und baut daraus den Index.
 
     Gemessen am 28.11.2026 an ``nexus_hf``: 68869 Punkte, Seiten der Groesse NEXUS_FTS_LIMIT (Vorgabe 5000),
@@ -587,20 +674,37 @@ def build_from_qdrant(qdrant: Any, collection: str,
             "ermittelbar", collection)
         return 0
     return build_index(records, path=path, collection=collection,
-                       expected=expected)
+                       expected=expected, hermes_home=hermes_home)
 
 
 class KeywordIndex:
     """Lesender Zugriff auf den FTS5-Index einer Sammlung."""
 
-    def __init__(self, path: Optional[os.PathLike] = None, collection: str = "") -> None:
-        self.path = Path(path) if path is not None else default_db_path()
+    def __init__(self, path: Optional[os.PathLike] = None, collection: str = "",
+                 hermes_home: Optional[Any] = None) -> None:
+        self.path = Path(path) if path is not None else default_db_path(hermes_home)
         self.collection = str(collection or "")
+        self.profile = _profile_key(hermes_home)
 
     def _connect(self) -> sqlite3.Connection:
         # Nur lesen: ein fehlender Index wird nicht versehentlich angelegt.
         uri = f"file:{self.path}?mode=ro"
         return sqlite3.connect(uri, uri=True)
+
+    def _stored_profile(self) -> str:
+        """Im Index vermerktes Profil (leer, wenn alt/fehlend/kaputt)."""
+        with _read_lock(self.path):
+            try:
+                con = self._connect()
+                try:
+                    row = con.execute(
+                        "SELECT value FROM scope WHERE key = 'profile'"
+                    ).fetchone()
+                finally:
+                    con.close()
+                return str(row[0]) if row else ""
+            except (sqlite3.Error, OSError):
+                return ""
 
     def meta(self) -> Dict[str, str]:
         """Gespeicherte Kopfdaten (Sammlung, Zeilenzahl); leer bei Fehlern."""
@@ -640,6 +744,8 @@ class KeywordIndex:
         info = self.meta()
         if info.get("collection") != self.collection:
             return False
+        if self._stored_profile() != self.profile:
+            return False
         if info.get("complete") == "0":
             return False
         if expected_count is None:
@@ -666,6 +772,17 @@ class KeywordIndex:
             try:
                 con = self._connect()
                 try:
+                    scope_row = con.execute(
+                        "SELECT value FROM scope WHERE key = 'profile'"
+                    ).fetchone()
+                    if (str(scope_row[0]) if scope_row else "") != self.profile:
+                        return []
+                    if self.collection:
+                        coll_row = con.execute(
+                            "SELECT value FROM meta WHERE key = 'collection'"
+                        ).fetchone()
+                        if coll_row is None or str(coll_row[0]) != self.collection:
+                            return []
                     rows = con.execute(
                         "SELECT d.doc_id, d.payload, bm25(docs_fts) AS score "
                         "FROM docs_fts JOIN docs d ON d.doc_id = docs_fts.doc_id "
@@ -688,14 +805,16 @@ class KeywordIndex:
 
 
 def upsert_points(points: Iterable[Any], path: Optional[os.PathLike] = None,
-                  collection: str = "") -> int:
+                  collection: str = "",
+                  hermes_home: Optional[Any] = None) -> int:
     """Zieht einen Batch Punkte in einer Transaktion in den Index nach.
 
     Schreibt nur in eine vorhandene, lesbare, vollstaendige Indexdatei derselben
     Sammlung; sonst bleibt der Index unveraendert (Rueckgabe 0). Laeuft unter
     der Schreibsperre, damit kein Leser mitten im Schreiben liest.
     """
-    db_path = Path(path) if path is not None else default_db_path()
+    db_path = Path(path) if path is not None else default_db_path(hermes_home)
+    profile = _profile_key(hermes_home)
     items = list(points)
     if not items or not db_path.exists():
         return 0
@@ -714,6 +833,12 @@ def upsert_points(points: Iterable[Any], path: Optional[os.PathLike] = None,
             ).fetchone()
             stored_collection = str(row[0]) if row else ""
             if collection and stored_collection != collection:
+                return 0
+            srow = con.execute(
+                "SELECT value FROM scope WHERE key = 'profile'"
+            ).fetchone()
+            stored_profile = str(srow[0]) if srow else ""
+            if stored_profile != profile:
                 return 0
             crow = con.execute(
                 "SELECT value FROM meta WHERE key = 'complete'"
@@ -752,7 +877,8 @@ def upsert_points(points: Iterable[Any], path: Optional[os.PathLike] = None,
 
 
 def upsert_point(point: Any, path: Optional[os.PathLike] = None,
-                 collection: str = "") -> bool:
+                 collection: str = "",
+                 hermes_home: Optional[Any] = None) -> bool:
     """Zieht einen Punkt nach einem erfolgreichen Schreiben in den Index nach.
 
     Der Index wird sonst nur aus einem vollstaendigen Lesen der Sammlung
@@ -765,7 +891,96 @@ def upsert_point(point: Any, path: Optional[os.PathLike] = None,
     darf das Schreiben davon nicht abhaengig machen: der Index ist eine Zugabe,
     sonst faellt die Einspielung auf die Aehnlichkeitssuche zurueck.
     """
-    return upsert_points([point], path=path, collection=collection) == 1
+    return upsert_points([point], path=path, collection=collection,
+                         hermes_home=hermes_home) == 1
+
+
+def remove_points(point_ids: Iterable[Any], path: Optional[os.PathLike] = None,
+                  collection: str = "",
+                  hermes_home: Optional[Any] = None,
+                  qdrant: Any = None) -> int:
+    """Entfernt geloeschte Punkte sofort aus dem Index und markiert ihn dirty.
+
+    Ein vergessener Punkt darf auch bis zum naechsten Worker-Aufbau nicht
+    ueber den Stichwortindex wieder auftauchen. Deshalb werden seine Zeilen
+    in ``docs`` und ``docs_fts`` unter der Schreibsperre entfernt, passende
+    noch wartende Schreibvorgaenge aus der Warteschlange gestrichen und der
+    Index fuer den Besitzer (Profil und Sammlung) als dirty vermerkt. Gehoert
+    die Datei einer anderen Sammlung oder einem anderen Profil, bleibt sie
+    unangetastet. Rueckgabe: Anzahl entfernter Indexzeilen.
+    """
+    ids = [str(pid) for pid in point_ids if pid is not None and str(pid)]
+    if not ids:
+        return 0
+    db_path = Path(path) if path is not None else default_db_path(hermes_home)
+    coll = str(collection or "")
+    profile = _profile_key(hermes_home)
+    state = _state_for(db_path, coll, hermes_home)
+    now = time.monotonic()
+    debounce = _env_float("NEXUS_FTS_DEBOUNCE", 2.0, 0.0, 3600.0)
+    with _STATE_LOCK:
+        if qdrant is not None:
+            state["qdrant"] = qdrant
+        state["queue"] = deque(
+            item for item in state["queue"]
+            if not (str(item.get("id", "")) in ids
+                    and str(item.get("collection", coll)) == coll
+                    and str(item.get("profile", profile)) == profile)
+        )
+        state["dirty"] = True
+        state["next_build_at"] = now + debounce
+        if state["next_verify_at"] > now:
+            state["next_verify_at"] = now
+    removed = 0
+    cleanup_failed = False
+    if db_path.exists():
+        with _write_lock(db_path):
+            if db_path.exists():
+                con = None
+                try:
+                    con = sqlite3.connect(str(db_path), timeout=2.0)
+                    row = con.execute(
+                        "SELECT value FROM meta WHERE key = 'collection'"
+                    ).fetchone()
+                    stored_collection = str(row[0]) if row else ""
+                    srow = con.execute(
+                        "SELECT value FROM scope WHERE key = 'profile'"
+                    ).fetchone()
+                    stored_profile = str(srow[0]) if srow else ""
+                    owns = ((not coll or stored_collection == coll)
+                            and stored_profile == profile)
+                    if owns:
+                        with con:
+                            for pid in ids:
+                                con.execute(
+                                    "DELETE FROM docs_fts WHERE doc_id = ?", (pid,)
+                                )
+                                cur = con.execute(
+                                    "DELETE FROM docs WHERE doc_id = ?", (pid,)
+                                )
+                                if cur.rowcount and cur.rowcount > 0:
+                                    removed += int(cur.rowcount)
+                            total = con.execute(
+                                "SELECT count(*) FROM docs"
+                            ).fetchone()
+                            con.execute(
+                                "INSERT OR REPLACE INTO meta (key, value) "
+                                "VALUES ('points', ?)",
+                                (str(int(total[0])),),
+                            )
+                except (sqlite3.Error, OSError, TypeError,
+                        ValueError, IndexError) as exc:
+                    cleanup_failed = True
+                    logger.warning(
+                        "Stichwortindex beim Loeschen nicht bereinigt: %s", exc
+                    )
+                finally:
+                    if con is not None:
+                        con.close()
+    if cleanup_failed:
+        _mark_incomplete(db_path, coll)
+    _maybe_start_worker()
+    return removed
 
 
 def collection_count(qdrant: Any, collection: str) -> Optional[int]:
@@ -802,7 +1017,7 @@ def _worker_loop() -> None:
     # Orphan-Aufraeumen beim Worker-Start fuer alle bekannten Indexdateien.
     try:
         with _STATE_LOCK:
-            known = [Path(p) for p in list(_STATES.keys())]
+            known = list({Path(p) for (p, _c, _pr) in _STATES.keys()})
         for path in known:
             _cleanup_orphans(path)
     except Exception as exc:  # noqa: BLE001 — Aufraeumen darf nie den Worker kippen
@@ -819,20 +1034,26 @@ def _worker_loop() -> None:
 
 
 def mark_dirty(collection: str, payload: Optional[Dict[str, Any]] = None,
-               path: Optional[os.PathLike] = None) -> None:
+               path: Optional[os.PathLike] = None,
+               hermes_home: Optional[Any] = None) -> None:
     """Meldet einen geschriebenen Punkt — ohne I/O, ohne Qdrant, < 1 ms.
 
     Setzt das Dirty-Flag, haengt den schlanken Payload an die Warteschlange
     (gedeckelt) und schiebt die Ruhefrist (Debounce) nach vorn. Den Rest macht
     der eine Worker: Upsert-Batch oder nach der Ruhefrist ein Vollaufbau.
+    Warteschlange und Zustand gehoeren zu Profil und Sammlung des Aufrufs;
+    jeder Eintrag traegt beides mit, damit spaetere Aufrufe fuer andere
+    Sammlungen ihn nicht umlenken koennen.
     """
-    db_path = Path(path) if path is not None else default_db_path()
-    state = _state_for(db_path)
+    db_path = Path(path) if path is not None else default_db_path(hermes_home)
+    coll = str(collection or "")
+    profile = _profile_key(hermes_home)
+    state = _state_for(db_path, coll, hermes_home)
     now = time.monotonic()
     debounce = _env_float("NEXUS_FTS_DEBOUNCE", 2.0, 0.0, 3600.0)
     with _STATE_LOCK:
-        if collection:
-            state["collection"] = str(collection)
+        state["collection"] = coll
+        state["profile"] = profile
         state["dirty"] = True
         if payload is not None and len(state["queue"]) >= _QUEUE_CAP:
             # Ueberlauf: nur dirty bleibt, kein Queue-Wachstum. Der Worker
@@ -850,7 +1071,12 @@ def mark_dirty(collection: str, payload: Optional[Dict[str, Any]] = None,
             else:
                 pid = getattr(payload, "id", None)
                 slim = _slim_payload(getattr(payload, "payload", None) or {})
-            state["queue"].append({"id": str(pid) if pid is not None else "", "payload": slim})
+            state["queue"].append({
+                "id": str(pid) if pid is not None else "",
+                "payload": slim,
+                "collection": coll,
+                "profile": profile,
+            })
         # Ruhefrist: erst nach der letzten Meldung + Debounce bauen.
         state["next_build_at"] = now + debounce
         if state["next_verify_at"] > now:
@@ -871,10 +1097,12 @@ def _recompute_dirty_after_upsert(state: Dict[str, Any], db_path: Path,
         # Verlorene Payloads holt nur ein vollstaendiger Neuaufbau nach.
         state["dirty"] = True
         return
-    info = KeywordIndex(db_path, state.get("collection", "")).meta()
+    index = KeywordIndex(db_path, state.get("collection", ""))
+    info = index.meta()
     collection_ok = info.get("collection") == state.get("collection", "")
+    profile_ok = index._stored_profile() == state.get("profile", "")
     complete_ok = bool(info) and info.get("complete") != "0"
-    if collection_ok and complete_ok:
+    if collection_ok and profile_ok and complete_ok:
         state["dirty"] = False
     else:
         state["dirty"] = True
@@ -921,142 +1149,158 @@ def _tick_state(db_path: Path, state: Dict[str, Any], now: float) -> None:
     if not state["tick_lock"].acquire(blocking=False):
         return
     try:
-        debounce = _env_float("NEXUS_FTS_DEBOUNCE", 2.0, 0.0, 3600.0)
-        verify_interval = _env_float("NEXUS_FTS_VERIFY_INTERVAL", 300.0, 0.1, 86400.0)
+        with _bound_profile(state.get("hermes_home")):
+            _tick_state_inner(db_path, state, now)
+    finally:
+        state["tick_lock"].release()
 
-        # 1. Queue abarbeiten, wenn nicht gebaut wird: ein Upsert-Batch.
-        if not state["building"] and state["queue"]:
-            with _STATE_LOCK:
-                batch = []
-                while state["queue"] and len(batch) < _UPSERT_BATCH:
-                    batch.append(state["queue"].popleft())
-                collection = state["collection"]
+
+def _tick_state_inner(db_path: Path, state: Dict[str, Any], now: float) -> None:
+    debounce = _env_float("NEXUS_FTS_DEBOUNCE", 2.0, 0.0, 3600.0)
+    verify_interval = _env_float("NEXUS_FTS_VERIFY_INTERVAL", 300.0, 0.1, 86400.0)
+
+    # 1. Queue abarbeiten, wenn nicht gebaut wird: ein Upsert-Batch.
+    if not state["building"] and state["queue"]:
+        with _STATE_LOCK:
+            batch = []
+            while state["queue"] and len(batch) < _UPSERT_BATCH:
+                batch.append(state["queue"].popleft())
+            collection = state["collection"]
+        applied = 0
+        if batch and db_path.exists():
+            # Jeder Eintrag behaelt die Sammlung, die ihn abgeschickt hat.
+            groups: Dict[str, List[Dict[str, Any]]] = {}
+            for item in batch:
+                item_coll = str(item.get("collection", collection) or collection)
+                groups.setdefault(item_coll, []).append(item)
+            for item_coll, items in groups.items():
+                applied += upsert_points(items, path=db_path,
+                                         collection=item_coll)
+        elif batch:
+            # Keine dienende Datei: der naechste Vollaufbau bringt die
+            # Punkte ohnehin mit; Warteschlange leeren, dirty bleibt.
             applied = 0
-            if batch and db_path.exists():
-                applied = upsert_points(batch, path=db_path, collection=collection)
-            elif batch:
-                # Keine dienende Datei: der naechste Vollaufbau bringt die
-                # Punkte ohnehin mit; Warteschlange leeren, dirty bleibt.
-                applied = 0
-            if batch:
-                _recompute_dirty_after_upsert(state, db_path, applied, len(batch))
+        if batch:
+            _recompute_dirty_after_upsert(state, db_path, applied, len(batch))
 
-        # 2. Gegenprobe gegen die Sammlung (Netz nur hier und im Build).
-        qdrant = state.get("qdrant")
-        collection = state.get("collection", "")
-        if (not state["building"] and qdrant is not None and collection
-                and (state["dirty"] or now >= float(state["next_verify_at"] or 0.0))):
-            expected = collection_count(qdrant, collection)
-            state["next_verify_at"] = now + verify_interval
-            if expected is None:
-                state["last_error"] = "Punktzahl der Sammlung nicht ermittelbar"
+    # 2. Gegenprobe gegen die Sammlung (Netz nur hier und im Build).
+    qdrant = state.get("qdrant")
+    collection = state.get("collection", "")
+    if (not state["building"] and qdrant is not None and collection
+            and (state["dirty"] or now >= float(state["next_verify_at"] or 0.0))):
+        expected = collection_count(qdrant, collection)
+        state["next_verify_at"] = now + verify_interval
+        if expected is None:
+            state["last_error"] = "Punktzahl der Sammlung nicht ermittelbar"
+        else:
+            index = KeywordIndex(db_path, collection)
+            info = index.meta()
+            current = (
+                info.get("collection") == collection
+                and info.get("complete") != "0"
+                and info.get("points") == str(expected)
+                and index._stored_profile() == state.get("profile", "")
+            )
+            if current:
+                state["dirty"] = False
+                state["expected"] = expected
+            elif expected == 0 and not db_path.exists():
+                # Leere Sammlung legt keine Datei an (alte Semantik).
+                state["dirty"] = False
+                state["expected"] = 0
             else:
-                info = KeywordIndex(db_path, collection).meta()
-                current = (
-                    info.get("collection") == collection
-                    and info.get("complete") != "0"
-                    and info.get("points") == str(expected)
-                )
-                if current:
-                    state["dirty"] = False
-                    state["expected"] = expected
-                elif expected == 0 and not db_path.exists():
-                    # Leere Sammlung legt keine Datei an (alte Semantik).
-                    state["dirty"] = False
-                    state["expected"] = 0
-                else:
-                    was_dirty = state["dirty"]
-                    state["dirty"] = True
-                    state["expected"] = expected
-                    if not was_dirty or state["next_build_at"] is None:
-                        state["next_build_at"] = now + debounce
+                was_dirty = state["dirty"]
+                state["dirty"] = True
+                state["expected"] = expected
+                if not was_dirty or state["next_build_at"] is None:
+                    state["next_build_at"] = now + debounce
 
-        # 3. Genau ein Build, wenn faellig und niemand sonst baut.
-        if (state["dirty"] and not state["building"]
-                and state.get("qdrant") is not None and collection):
-            if state["next_build_at"] is None:
-                state["next_build_at"] = now + debounce
-            if now >= float(state["next_build_at"]):
-                fd = _acquire_build_lock(db_path)
-                if fd is None:
-                    # Anderer Prozess baut bereits: nur Retry-Zeit setzen.
-                    state["next_build_at"] = now + max(debounce, 0.05)
-                else:
-                    state["building"] = True
-                    state["dirty"] = False
-                    build_started = time.monotonic()
-                    count: Optional[int] = None
-                    complete = False
-                    try:
-                        qdrant_obj = state["qdrant"]
-                        count = build_from_qdrant(qdrant_obj, collection, path=db_path)
-                        info = KeywordIndex(db_path, collection).meta()
-                        complete = (
-                            info.get("collection") == collection
-                            and info.get("complete") == "1"
-                            and info.get("points") == str(count)
-                        )
-                        if complete:
-                            state["attempts"] = 0
-                            state["last_error"] = ""
-                            state["overflow"] = False
-                            if state["queue"]:
-                                state["dirty"] = True
-                                state["next_build_at"] = time.monotonic() + debounce
-                            else:
-                                state["dirty"] = False
-                            if state["dirty"]:
-                                state["next_build_at"] = time.monotonic() + debounce
-                        else:
+    # 3. Genau ein Build, wenn faellig und niemand sonst baut.
+    if (state["dirty"] and not state["building"]
+            and state.get("qdrant") is not None and collection):
+        if state["next_build_at"] is None:
+            state["next_build_at"] = now + debounce
+        if now >= float(state["next_build_at"]):
+            fd = _acquire_build_lock(db_path)
+            if fd is None:
+                # Anderer Prozess baut bereits: nur Retry-Zeit setzen.
+                state["next_build_at"] = now + max(debounce, 0.05)
+            else:
+                state["building"] = True
+                state["dirty"] = False
+                build_started = time.monotonic()
+                count: Optional[int] = None
+                complete = False
+                try:
+                    qdrant_obj = state["qdrant"]
+                    count = build_from_qdrant(qdrant_obj, collection, path=db_path)
+                    built_index = KeywordIndex(db_path, collection)
+                    info = built_index.meta()
+                    complete = (
+                        info.get("collection") == collection
+                        and info.get("complete") == "1"
+                        and info.get("points") == str(count)
+                        and built_index._stored_profile() == state.get("profile", "")
+                    )
+                    if complete:
+                        state["attempts"] = 0
+                        state["last_error"] = ""
+                        state["overflow"] = False
+                        if state["queue"]:
                             state["dirty"] = True
-                            state["attempts"] = int(state["attempts"]) + 1
-                            state["last_error"] = (
-                                f"unvollstaendig: {count} von {state.get('expected')} Punkten"
-                            )
-                            backoff = min(30 * state["attempts"], 300)
-                            state["next_build_at"] = time.monotonic() + backoff
-                            logger.error(
-                                "Stichwortindex unvollstaendig: %d von %s Punkten "
-                                "geschrieben (Versuch %d, naechster in %d s); die "
-                                "vorherige Fassung bleibt im Dienst",
-                                count, state.get("expected"), state["attempts"], backoff,
-                            )
-                    except Exception as exc:  # noqa: BLE001 — Worker meldet, baut spaeter neu
+                            state["next_build_at"] = time.monotonic() + debounce
+                        else:
+                            state["dirty"] = False
+                        if state["dirty"]:
+                            state["next_build_at"] = time.monotonic() + debounce
+                    else:
                         state["dirty"] = True
                         state["attempts"] = int(state["attempts"]) + 1
-                        state["last_error"] = str(exc)
+                        state["last_error"] = (
+                            f"unvollstaendig: {count} von {state.get('expected')} Punkten"
+                        )
                         backoff = min(30 * state["attempts"], 300)
                         state["next_build_at"] = time.monotonic() + backoff
                         logger.error(
-                            "Stichwortindex-Aufbau fehlgeschlagen (Versuch %d, "
-                            "naechster in %d s): %s",
-                            state["attempts"], backoff, exc,
+                            "Stichwortindex unvollstaendig: %d von %s Punkten "
+                            "geschrieben (Versuch %d, naechster in %d s); die "
+                            "vorherige Fassung bleibt im Dienst",
+                            count, state.get("expected"), state["attempts"], backoff,
                         )
-                    finally:
-                        state["building"] = False
-                        _release_build_lock(fd)
-                        try:
-                            _cleanup_orphans(db_path)
-                        except Exception:  # noqa: BLE001
-                            pass
-                        if count is not None and complete:
-                            logger.info(
-                                "Stichwortindex gebaut: %d Punkte in %.1f s "
-                                "(rebuild_started=%d)",
-                                count, time.monotonic() - build_started,
-                                int(state.get("rebuild_started", 0)) + 1,
-                            )
-                            state["rebuild_started"] = (
-                                int(state.get("rebuild_started", 0)) + 1
-                            )
-    finally:
-        state["tick_lock"].release()
+                except Exception as exc:  # noqa: BLE001 — Worker meldet, baut spaeter neu
+                    state["dirty"] = True
+                    state["attempts"] = int(state["attempts"]) + 1
+                    state["last_error"] = str(exc)
+                    backoff = min(30 * state["attempts"], 300)
+                    state["next_build_at"] = time.monotonic() + backoff
+                    logger.error(
+                        "Stichwortindex-Aufbau fehlgeschlagen (Versuch %d, "
+                        "naechster in %d s): %s",
+                        state["attempts"], backoff, exc,
+                    )
+                finally:
+                    state["building"] = False
+                    _release_build_lock(fd)
+                    try:
+                        _cleanup_orphans(db_path)
+                    except Exception:  # noqa: BLE001
+                        pass
+                    if count is not None and complete:
+                        logger.info(
+                            "Stichwortindex gebaut: %d Punkte in %.1f s "
+                            "(rebuild_started=%d)",
+                            count, time.monotonic() - build_started,
+                            int(state.get("rebuild_started", 0)) + 1,
+                        )
+                        state["rebuild_started"] = (
+                            int(state.get("rebuild_started", 0)) + 1
+                        )
 
 
 def _tick_all(now: Optional[float] = None) -> None:
     ts = time.monotonic() if now is None else float(now)
     with _STATE_LOCK:
-        items = [(Path(p), st) for p, st in _STATES.items()]
+        items = [(Path(p), st) for (p, _c, _pr), st in _STATES.items()]
     for path, state in items:
         try:
             _tick_state(path, state, ts)
@@ -1069,10 +1313,11 @@ def _tick_for_test(now: Optional[float] = None) -> None:
     _tick_all(now)
 
 
-def _rebuild_in_background(qdrant: Any, collection: str, path: Path) -> None:
+def _rebuild_in_background(qdrant: Any, collection: str, path: Path,
+                           hermes_home: Optional[Any] = None) -> None:
     """Kompatibilitaets-Wrapper (alte Aufrufer/Tests): meldet Bedarf an."""
     db_path = Path(path)
-    state = _state_for(db_path)
+    state = _state_for(db_path, collection, hermes_home)
     with _STATE_LOCK:
         state["qdrant"] = qdrant
         state["collection"] = str(collection or state.get("collection", ""))
@@ -1085,7 +1330,8 @@ def _rebuild_in_background(qdrant: Any, collection: str, path: Path) -> None:
 
 
 def ensure_index(qdrant: Any, collection: str,
-                 path: Optional[os.PathLike] = None
+                 path: Optional[os.PathLike] = None,
+                 hermes_home: Optional[Any] = None
                  ) -> Optional[KeywordIndex]:
     """Liefert einen nutzbaren Index — ohne Netz und ohne Aufbau.
 
@@ -1095,24 +1341,26 @@ def ensure_index(qdrant: Any, collection: str,
     gebaut wird, entscheidet ausschliesslich der Worker (eine Pruefung pro
     ``NEXUS_FTS_VERIFY_INTERVAL`` oder nach einem Schreibhinweis).
     """
-    db_path = Path(path) if path is not None else default_db_path()
-    state = _state_for(db_path)
+    db_path = Path(path) if path is not None else default_db_path(hermes_home)
+    state = _state_for(db_path, collection, hermes_home)
     now = time.monotonic()
     with _STATE_LOCK:
         if qdrant is not None:
             state["qdrant"] = qdrant
-        if collection:
-            state["collection"] = str(collection)
+        state["collection"] = str(collection or "")
         if state["next_verify_at"] is None or state["next_verify_at"] == 0.0:
             state["next_verify_at"] = now
     _maybe_start_worker()
-    index = KeywordIndex(db_path, collection)
+    index = KeywordIndex(db_path, collection, hermes_home=hermes_home)
     try:
         info = index.meta()
         if not info:
             return None
         if info.get("collection") != str(collection):
             # Eine andere Sammlung teilt sich die Datei nicht; nicht ueberschreiben.
+            return None
+        if index._stored_profile() != index.profile:
+            # Ein anderes Profil besitzt diese Datei; nicht mitbenutzen.
             return None
         if info.get("complete") == "0":
             return None

@@ -2690,6 +2690,15 @@ class MemoryStore:
             collection_name=COLLECTION_NAME,
             points_selector=qmodels.PointIdsList(points=[memory_id]),
         )
+        # Der Stichwortindex ist eine Zugabe und darf das Loeschen nie
+        # verhindern; geloeschte Punkte muessen aber sofort daraus verschwinden.
+        try:
+            module = _keyword_index_module()
+            remover = getattr(module, "remove_points", None) if module is not None else None
+            if remover is not None:
+                remover([str(memory_id)], collection=COLLECTION_NAME)
+        except Exception as exc:
+            logging.debug(f"Stichwortindex beim Loeschen nicht entwertet: {exc}")
         return result.status == "completed"
 
     async def fact_history(self, memory_id: str, max_depth: int = 20) -> list[dict]:
