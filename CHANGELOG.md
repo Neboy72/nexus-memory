@@ -1,3 +1,11 @@
+## [0.22.112] - 2026-12-28
+
+**A shared HTTP service no longer falls back to the startup Paperless token when a request omits the `x-nexus-paperless-token` header.**
+
+Review fix requested on the Hermes catalog PR for 0.22.111: on the shared HTTP service (`/mcp`, `/embed`, `/write`, `/events`), a missing `x-nexus-paperless-token` header now counts the same as an explicit empty one. That request gets no Paperless token for resolving correspondent, document-type and tag names, and never falls back to `NEXUS_PAPERLESS_TOKEN` from the service's start environment, including for the profile that started the service. The start-environment token remains the fallback only in standalone use without an HTTP request (stdio, library and direct calls). **Behavior change:** existing profiles or clients on a shared service that do not send the header lose Paperless name resolution there until they send their token in the header on each request or run a separate service port per profile; archive search over the stored text still works without a token. The header value is never logged. No database or configuration migration is needed. No plugin or skill version change.
+
+Tests: expanded `tests/test_paperless_request_token.py` with two authorized callers (own token, then no header), the `/mcp` tool path, an explicit empty header and the standalone fallback, plus the existing Paperless, env-scoping, auth and release suites.
+
 ## [0.22.111] - 2026-12-23
 
 **The service and dashboard load only Nexus keys from `~/.hermes/.env`, the dashboard writes only Nexus settings instead of Hermes' config, and Paperless tokens can be scoped per request.**
