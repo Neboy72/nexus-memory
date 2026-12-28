@@ -49,7 +49,7 @@ These Nexus features Tencent does not have (as of 20.09.2026) — this remains o
 
 - **Source:** `hermes plugins` system of Hermes Agent; plugin passes `hermes plugins validate`.
 - **What:** Catalog entry `plugin-catalog/nexus.yaml` in `NousResearch/hermes-agent`, pinned to the exact commit and category `memory`, with logo and README.
-- **Status:** Listed. Initial catalog entry merged on 2026-10-07 (PR #132795). Update PR #173557 pins `v0.22.111` and is open, awaiting maintainer review; the catalog currently still pins an older release.
+- **Status:** Listed. Initial catalog entry merged on 2026-10-07 (PR #132795). Update PR #173557 pins `v0.22.112` (tag target `ea1efa3`) and is open, awaiting maintainer review; the catalog currently still pins an older release.
 
 ## 6. Dashboard Access: First Start, Change, Reset (set 24.10., execution open)
 

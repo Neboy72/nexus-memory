@@ -2,7 +2,7 @@
 
 One place for everything that still has to be done, and for what each release actually closed. It exists because findings otherwise live in chat transcripts and get lost between releases.
 
-Reviewed 2026-12-25 against release `0.22.111`.
+Reviewed 2026-12-28 against release `0.22.112`.
 
 ## Rules
 
@@ -16,7 +16,7 @@ Reviewed 2026-12-25 against release `0.22.111`.
 
 | # | Item | Found | By | Notes |
 |---|---|---|---|---|
-| 1 | Hermes catalog entry for the current release | 2026-11-27 | Ayosha | Open update PR #173557 pins `v0.22.111` (commit `6386434`) and waits for maintainer review. The catalog currently still pins an older release; the review request from `teknium1` is unchanged. |
+| 1 | Hermes catalog entry for the current release | 2026-11-27 | Ayosha | Open update PR #173557 pins `v0.22.112` (tag target `ea1efa3`) and waits for maintainer review. The catalog currently still pins an older release; the review request from `teknium1` is unchanged. |
 | 5 | Silent agent `ds5w6k` in the self-report | 2026-11-27 | Ayosha | Last seen 2026-11-22, more than 107 h. Decide whether to retire it or find out what it was. Internal operations note. |
 | 6 | Embed failure of 2026-11-26 14:48 still unexplained | 2026-11-26 | Ayosha | Four POSTs in 0.13 s, `/healthz` answering, no vector. Different from the 15 s timeouts (those were long texts under load). Since 0.22.78 every attempt logs chars, duration, status and thread — re-read on the next occurrence. |
 | 7 | Turn-budget guardrail: is 6 calls / 120 s right? | 2026-11-27 | Ayosha | Several blocks on 27 November, including two that stopped a release mid-way. Collect a week from `~/.ds-bot/logs/turn-budget.log`, then decide the limit — not silently. Internal operations note. |
@@ -39,6 +39,7 @@ Reviewed 2026-12-25 against release `0.22.111`.
 
 ## Released
 
+- **0.22.112** · 2026-12-28 · Hermes catalog review fix: on the shared HTTP service a missing `x-nexus-paperless-token` header counts the same as an empty one and never falls back to `NEXUS_PAPERLESS_TOKEN` from the service start environment; the startup token applies only to standalone use without an HTTP request. Regression tests cover two authorized callers, the `/mcp` path, an explicit empty header and the standalone fallback; README and skill docs updated. ClawHub: OpenClaw plugin `1.22.116` unchanged, Claude Code skill `0.1.22` republished with the updated docs. Hermes catalog PR #173557 pins `v0.22.112` (tag target `ea1efa3`) and waits for maintainer review.
 - **0.22.111** · 2026-12-23 · ClawHub package caught up: OpenClaw plugin `1.22.116` and Claude Code skill `0.1.21` are live, English, with a clean/benign scan and 0 findings (closes #2). Public texts and docs completed: all public docs English, 158-entry README release history, roadmap status refreshed, and the German heating-oil example replaced with plain English wording in the changelog and skill. Handbook refreshed (all seven pages plus the new `agents.html`, closes #15). Dependency: `transformers` in `uv.lock` moved from 5.17.0 to 5.27.1 (closes Dependabot alert #141).
 - **0.22.82–0.22.110** · 2026-11-28 to 2026-12-23 · 29 releases; see `CHANGELOG.md` for the full notes. Highlights: prefetch block with 15 short lines in 1,400 characters (0.22.82), self-check follows the embedding path the plugin really uses (0.22.83), service rows kept as services (0.22.84), one model form for both tiles (0.22.85), documents excluded from recall and searchable separately (0.22.87), umlaut-folded document search (0.22.89), flat-rate memory AI and reset counter (0.22.92), OpenCode/OpenBot plugin and corrected document-search wording (0.22.93–0.22.94), non-blocking keyword/BM25 rebuilds (0.22.97–0.22.99), OpenClaw security hardening and incident metadata opt-in (0.22.100–0.22.106), secret redaction before storage (0.22.107), and Hermes env/token scoping (0.22.109–0.22.111).
 - **0.22.81** · 2026-11-28 · the prefetch deadline covers the whole chain: one monotonic budget shared by embedding, retries and health checks, the rerank skipped below 4.0 s with one INFO line, "no time left" recorded apart from "no vector"; `scripts/scope_payload_index.py` fails closed on a `scope` index of the wrong type instead of warning and exiting 0. Closes both findings of the catalog review on PR 160888.

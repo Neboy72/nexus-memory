@@ -1,6 +1,6 @@
 ---
 name: nexus-memory
-version: 0.1.21
+version: 0.1.22
 description: >
   Persistent memory for Claude Code powered by Qdrant. Auto-Recall injects
   relevant memories before each prompt, Auto-Capture stores facts after each
