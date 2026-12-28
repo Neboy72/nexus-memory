@@ -749,10 +749,11 @@ def _scope_should(bundle: str) -> list:
 
 
 _PAPERLESS_CACHE: dict = {}
-#: Optional per-request Paperless token. Authenticated clients on a shared
-#: service can send their profile's token in this header; an explicitly
-#: present empty header means "this profile has none" and blocks the env
-#: fallback. The header value is never logged.
+#: Per-request Paperless token. Authenticated clients on a shared service send
+#: their profile's token in this header. Every authenticated HTTP request sets
+#: the ContextVar: a missing header is stored as "" exactly like an explicitly
+#: empty one, so no HTTP request can fall back to NEXUS_PAPERLESS_TOKEN from
+#: the service's start environment. The header value is never logged.
 PAPERLESS_TOKEN_HEADER = "x-nexus-paperless-token"
 _REQUEST_PAPERLESS_TOKEN: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar(
     "nexus_request_paperless_token", default=None)
@@ -764,12 +765,14 @@ def _request_paperless_token() -> Optional[str]:
 
 
 def _paperless_token_for_request() -> str:
-    """Token for this call: an explicit request value wins over the env.
+    """Token for this call: the request's value, or the env in standalone use.
 
-    ``None`` (no header) falls back to ``NEXUS_PAPERLESS_TOKEN`` of the
-    process, so stdio/library callers keep working. An explicitly present
-    header, even empty, is authoritative — a profile without a token cannot
-    borrow the token of the profile that started a shared service.
+    On an HTTP request the middleware always sets a string: the header value,
+    or "" when the header is missing. Missing and empty both mean "no Paperless
+    token for this request" and never fall back to the service's start
+    environment, including for the profile that started the service.
+    ``None`` only means no HTTP request at all (stdio, library, direct calls),
+    where ``NEXUS_PAPERLESS_TOKEN`` from the process stays the fallback.
     """
     request_token = _request_paperless_token()
     if request_token is not None:
@@ -5759,17 +5762,18 @@ def build_serve_app():
             # leak an old name into an entry.
             token = _REQUEST_AGENT_ID.set(agent_id) if agent_id else None
             kind_token = service_auth.set_request_key_kind(service_auth.KEY_KIND_OWN)
+            # Every authenticated HTTP request carries an explicit Paperless
+            # request value: the header when present, otherwise "". Missing
+            # and empty are the same, so this path never falls back to
+            # NEXUS_PAPERLESS_TOKEN from the service's start environment.
             paperless_raw = headers.get(PAPERLESS_TOKEN_HEADER.encode("ascii"))
-            paperless_token = (
-                _REQUEST_PAPERLESS_TOKEN.set(
-                    paperless_raw.decode("utf-8", "replace").strip())
-                if paperless_raw is not None else None
-            )
+            paperless_token = _REQUEST_PAPERLESS_TOKEN.set(
+                paperless_raw.decode("utf-8", "replace").strip()
+                if paperless_raw is not None else "")
             try:
                 await self.app(scope, receive, send)
             finally:
-                if paperless_token is not None:
-                    _REQUEST_PAPERLESS_TOKEN.reset(paperless_token)
+                _REQUEST_PAPERLESS_TOKEN.reset(paperless_token)
                 service_auth.reset_request_key_kind(kind_token)
                 if token is not None:
                     _REQUEST_AGENT_ID.reset(token)

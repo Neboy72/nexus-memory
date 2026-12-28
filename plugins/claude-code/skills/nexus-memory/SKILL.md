@@ -185,7 +185,10 @@ their digraph spellings (`ä`/`ae`, `ö`/`oe`, `ü`/`ue`, `ß`/`ss`), so either
 spelling finds the same papers, for example when searching for heating oil. Resolving correspondent, document
 type and tag names against the Paperless API needs `NEXUS_PAPERLESS_TOKEN`
 (with `NEXUS_PAPERLESS_URL`, default `http://127.0.0.1:8010`); without it the
-archive search still works on the stored text.
+archive search still works on the stored text. In standalone use the token comes
+from the start environment; on a shared HTTP service only the authenticated
+`x-nexus-paperless-token` request header counts, and a missing or empty header
+means no Paperless token (no fallback to the startup token).
 
 ## Backups
 
