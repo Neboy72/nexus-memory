@@ -32,6 +32,7 @@ import logging
 import os
 import re
 import sqlite3
+import sys
 import threading
 import time
 import uuid
@@ -117,12 +118,19 @@ def _active_hermes_home() -> str:
     von Hermes. Das Plugin reicht sein in ``initialize()`` gebundenes
     ``hermes_home`` ohnehin ausdruecklich durch.
     """
-    try:
-        from hermes_constants import get_hermes_home  # type: ignore
-        return str(get_hermes_home())
-    except Exception:
-        home = os.environ.get("HERMES_HOME", "").strip() or "~/.hermes"
-        return os.path.expanduser(home)
+    # Kein Importversuch auf dem heissen Schreibpfad: ein fehlschlagender
+    # Import von hermes_constants kostete unter Windows Millisekunden je
+    # mark_dirty. In Hermes ist das Modul bereits geladen; sonst gilt der
+    # HERMES_HOME-Startwert (der Provider reicht sein Profil ohnehin durch).
+    host = sys.modules.get("hermes_constants")
+    getter = getattr(host, "get_hermes_home", None)
+    if getter is not None:
+        try:
+            return str(getter())
+        except Exception:
+            pass
+    home = os.environ.get("HERMES_HOME", "").strip() or "~/.hermes"
+    return os.path.expanduser(home)
 
 
 def _profile_home(hermes_home: Optional[Any] = None) -> str:
@@ -135,10 +143,15 @@ def _profile_home(hermes_home: Optional[Any] = None) -> str:
     return _active_hermes_home()
 
 
+def _normalize_profile_key(home: str) -> str:
+    """Normalisierter Pfad eines bereits bestimmten Profil-Homes."""
+    raw = os.path.expanduser(home)
+    return os.path.normpath(os.path.abspath(raw))
+
+
 def _profile_key(hermes_home: Optional[Any] = None) -> str:
     """Stabiler Schluessel des besitzenden Profils (normalisierter Pfad)."""
-    raw = os.path.expanduser(_profile_home(hermes_home))
-    return os.path.normpath(os.path.abspath(raw))
+    return _normalize_profile_key(_profile_home(hermes_home))
 
 
 @contextmanager
@@ -344,7 +357,9 @@ def _write_lock(path: Path):
 
 
 def _state_for(path: Path, collection: Optional[str] = None,
-               hermes_home: Optional[str] = None) -> Dict[str, Any]:
+               hermes_home: Optional[str] = None,
+               profile: Optional[str] = None,
+               profile_home: Optional[str] = None) -> Dict[str, Any]:
     db_path = Path(path)
     key_path = str(db_path)
     with _STATE_LOCK:
@@ -362,7 +377,10 @@ def _state_for(path: Path, collection: Optional[str] = None,
                 return matches[0]
             collection = ""
         coll = str(collection or "")
-        profile = _profile_key(hermes_home)
+        if profile_home is None:
+            profile_home = _profile_home(hermes_home)
+        if profile is None:
+            profile = _normalize_profile_key(profile_home)
         key = (key_path, coll, profile)
         state = _STATES.get(key)
         if state is None:
@@ -376,7 +394,7 @@ def _state_for(path: Path, collection: Optional[str] = None,
                 "qdrant": None,
                 "collection": coll,
                 "profile": profile,
-                "hermes_home": _profile_home(hermes_home),
+                "hermes_home": profile_home,
                 "attempts": 0,
                 "last_error": "",
                 "expected": None,
@@ -1045,10 +1063,17 @@ def mark_dirty(collection: str, payload: Optional[Dict[str, Any]] = None,
     jeder Eintrag traegt beides mit, damit spaetere Aufrufe fuer andere
     Sammlungen ihn nicht umlenken koennen.
     """
-    db_path = Path(path) if path is not None else default_db_path(hermes_home)
+    profile_home = _profile_home(hermes_home)
+    profile = _normalize_profile_key(profile_home)
+    if path is not None:
+        db_path = Path(path)
+    else:
+        env_db = os.environ.get("NEXUS_FTS_DB", "").strip()
+        db_path = (Path(os.path.expanduser(env_db)) if env_db else
+                   Path(os.path.expanduser(profile_home)) / "state" / "nexus-fts.db")
     coll = str(collection or "")
-    profile = _profile_key(hermes_home)
-    state = _state_for(db_path, coll, hermes_home)
+    state = _state_for(db_path, coll, hermes_home=hermes_home,
+                       profile=profile, profile_home=profile_home)
     now = time.monotonic()
     debounce = _env_float("NEXUS_FTS_DEBOUNCE", 2.0, 0.0, 3600.0)
     with _STATE_LOCK:
